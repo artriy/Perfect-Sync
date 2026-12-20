@@ -1,0 +1,150 @@
+{
+  "asOf": "2026-12-20",
+  "releases": {
+    "NuclearPowered/Reactor": {
+      "tag": "2.5.1",
+      "publishedAt": "2026-06-09",
+      "downloads": 9518
+    },
+    "All-Of-Us-Mods/MiraAPI": {
+      "tag": "0.6.2",
+      "publishedAt": "2026-12-19",
+      "downloads": 52
+    },
+    "AU-Avengers/TOU-Mira": {
+      "tag": "1.8.0",
+      "publishedAt": "2026-12-19",
+      "downloads": 121
+    },
+    "TheOtherRolesAU/TheOtherRoles": {
+      "tag": "v4.8.0",
+      "publishedAt": "2025-02-23",
+      "downloads": 157597
+    },
+    "SubmergedAmongUs/Submerged": {
+      "tag": "v2025.11.20",
+      "publishedAt": "2025-11-20",
+      "downloads": 22940
+    },
+    "All-Of-Us-Mods/LaunchpadReloaded": {
+      "tag": "0.3.8",
+      "publishedAt": "2026-02-25",
+      "downloads": 676
+    },
+    "DigiWorm0/LevelImposter": {
+      "tag": "v1.0.2",
+      "publishedAt": "2026-08-20",
+      "downloads": 3657
+    },
+    "miniduikboot/Mini.RegionInstall": {
+      "tag": "v1.2.0",
+      "publishedAt": "2022-10-05",
+      "downloads": 3413
+    },
+    "DivaniNL/TownOfUsMiraDivaniModsAddOn": {
+      "tag": "v1.5.1",
+      "publishedAt": "2026-12-14",
+      "downloads": 226
+    },
+    "artriy/Perfect-Comms": {
+      "tag": "v4.1.13",
+      "publishedAt": "2026-11-14",
+      "downloads": 1202
+    },
+    "rewalo/TownOfUsMiraUnleashed": {
+      "tag": "v2.0.2",
+      "publishedAt": "2026-10-18",
+      "downloads": 1021
+    },
+    "idkimneil/DraftMode-TOUM": {
+      "tag": "v.dhf",
+      "publishedAt": "2026-10-23",
+      "downloads": 148
+    },
+    "tukasa0001/TownOfHost": {
+      "tag": "v5.1.14",
+      "publishedAt": "2025-10-13",
+      "downloads": 39185
+    },
+    "Gurge44/EndlessHostRoles": {
+      "tag": "v8.1.2",
+      "publishedAt": "2026-11-29",
+      "downloads": 3930
+    },
+    "Rabek009/MoreGamemodes": {
+      "tag": "2.1.1",
+      "publishedAt": "2025-09-24",
+      "downloads": 3112
+    },
+    "D1GQ/BetterAmongUs": {
+      "tag": "v1.3.4",
+      "publishedAt": "2026-09-29",
+      "downloads": 8698
+    },
+    "Mr-Fluuff/StellarRolesAU": {
+      "tag": "v2026.10.8",
+      "publishedAt": "2026-10-08",
+      "downloads": 292
+    },
+    "ApeMV/AmongUsRevamped": {
+      "tag": "2.4.0",
+      "publishedAt": "2026-12-13",
+      "downloads": 290
+    },
+    "Slok7565/FinalSuspect": {
+      "tag": "v1.5_20261025",
+      "publishedAt": "2026-10-24",
+      "downloads": 337
+    },
+    "yukieiji/ExtremeRoles": {
+      "tag": "v2026.12.20.0",
+      "publishedAt": "2026-12-20",
+      "downloads": 10
+    },
+    "SuperNewRoles/SuperNewRoles": {
+      "tag": "3.3.0.8",
+      "publishedAt": "2026-12-20",
+      "downloads": 10
+    },
+    "Brybry16/BetterPolus": {
+      "tag": "v1.2.3",
+      "publishedAt": "2026-02-11",
+      "downloads": 821
+    },
+    "ugackMiner53/PropHunt": {
+      "tag": "v2026.10.1",
+      "publishedAt": "2026-10-01",
+      "downloads": 258
+    },
+    "xChipseq/VanillaEnhancements": {
+      "tag": "1.2.1",
+      "publishedAt": "2025-12-27",
+      "downloads": 2415
+    },
+    "xChipseq/ModExplorer": {
+      "tag": "1.0.0",
+      "publishedAt": "2025-12-30",
+      "downloads": 1595
+    },
+    "RaresHonour/HostGuard": {
+      "tag": "hg-v3.2.1",
+      "publishedAt": "2026-11-03",
+      "downloads": 236
+    },
+    "AtomicTyler1/MinimumLevel": {
+      "tag": "1.1.0",
+      "publishedAt": "2025-11-27",
+      "downloads": 1375
+    },
+    "raspberrygitq/Populoused": {
+      "tag": "v1.3.0",
+      "publishedAt": "2026-12-04",
+      "downloads": 2
+    },
+    "TwistAU/Submerged": {
+      "tag": "1.0.3",
+      "publishedAt": "2026-06-26",
+      "downloads": 866
+    }
+  }
+}

@@ -31,7 +31,9 @@ import {
   recordSupportEvent,
 } from "./supportLog";
 
-import { fileTrust, isTou, isTouProvider, satisfiesRequirement, touAssetMatches } from "./bundles";
+import { fileTrust, isTou, isTouProvider, parseStableVersion, satisfiesRequirement, touAssetMatches } from "./bundles";
+import { bundledEntry, catalogRelease, profileCatalogIndex } from "./catalogDiscovery";
+import { buildReview } from "./installReview";
 import { gamePathKey } from "./gamePath";
 
 /** True when running inside the Tauri shell (vs a plain browser via `pnpm dev`). */
@@ -189,7 +191,7 @@ export interface GhRelease {
 
 function fixtureVersions(repo: string): string[] {
   const versions = new Set<string>();
-  const catalogVersion = browserCatalog.find((item) => item.repo === repo || item.id === repo)?.latest;
+  const catalogVersion = browserCatalog.find((item) => item.repo === repo || item.id === repo)?.latest || catalogRelease(repo)?.tag;
   if (catalogVersion && catalogVersion !== "latest") versions.add(catalogVersion);
   for (const profile of browserProfiles) {
     const mod = profile.mods.find((item) => item.repo === repo || item.packageId === repo);
@@ -211,11 +213,11 @@ export async function listReleases(repo: string): Promise<GhRelease[]> {
   if (!parsed) throw new Error("Enter a valid GitHub repository or URL.");
   const normalized = `${parsed[1]}/${parsed[2]}`;
   const assetStem = parsed[2].replace(/\.git$/i, "") || "mod";
-  const assetNames = isTou(normalized)
-    ? ["TownOfUsMira.dll"]
-    : normalized.toLowerCase() === "theotherrolesau/theotherroles"
-      ? ["TheOtherRoles.zip"]
-      : [`${assetStem}.dll`];
+  const entry = browserCatalog.find((item) => item.repo.toLowerCase() === normalized.toLowerCase());
+  const dll = entry && bundledEntry(entry)?.assetRules.dllName;
+  const assetNames = normalized.toLowerCase() === "theotherrolesau/theotherroles"
+    ? ["TheOtherRoles.zip"]
+    : [dll ?? `${assetStem}.dll`];
   return fixtureVersions(normalized).map((version) => ({
     tag_name: version,
     assets: assetNames.map((name) => ({
@@ -332,6 +334,45 @@ export async function installAsset(
       ? profile.mods.map((candidate) => (candidate === existing ? mod : candidate))
       : [mod, ...profile.mods],
   });
+}
+
+type RecommendedInstall = { kind: "installed"; profile: Profile } | { kind: "review"; reason: string };
+
+export async function installRecommended(
+  profile: Profile,
+  item: CatalogItem,
+  onProgress: ProgressHandler,
+): Promise<RecommendedInstall> {
+  if (inTauri) {
+    return invoke<RecommendedInstall>("install_recommended", {
+      profileId: profile.id,
+      gameInstanceId: profile.gameInstanceId,
+      id: item.id,
+      repo: item.repo,
+      onProgress: progressChannel(onProgress),
+    });
+  }
+  const { rows, errors } = buildReview([item], browserCatalog, profile.mods);
+  if (errors.length) return { kind: "review", reason: errors[0] };
+  const { installed } = profileCatalogIndex(profile.mods);
+  const selections: ModInstallSelection[] = [];
+  for (const row of rows) {
+    const entry = bundledEntry(row.item);
+    if (entry?.trust !== "trusted" || row.item.trust !== "trusted" || !entry.assetRules.dllName) {
+      return { kind: "review", reason: `Choose the exact file for ${row.item.name}.` };
+    }
+    if (row.installed || entry.provides?.some((id) => installed.has(id.toLowerCase()))) {
+      return { kind: "review", reason: "This install would change a mod already in this profile." };
+    }
+    const { id, name, repo } = row.item;
+    const options = await listInstallOptions(repo, profile.id);
+    const option = options.find((file) => file.preferred && parseStableVersion(file.tag) &&
+      fileTrust(repo, file.assetName) === "trusted" && row.requirements.every((version) => satisfiesRequirement(file.tag, version)) &&
+      row.existingRequirements.every(({ version }) => satisfiesRequirement(file.tag, version)));
+    if (!option) return { kind: "review", reason: `No recommended stable release matches ${name}. Choose a file to continue.` };
+    selections.push({ id, name, repo, tag: option.tag, assetName: option.assetName, managed: row.managed });
+  }
+  return { kind: "installed", profile: await installAssets(profile, selections, true, onProgress) };
 }
 
 /** Install an exact, reviewed set of release assets as one profile mutation. */

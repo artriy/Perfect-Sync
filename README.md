@@ -87,9 +87,16 @@ and local DLLs stay on this device when you share the resulting profile.
    runtime. Select the exact folder for this profile, even when other installations
    have the same name. Use the default storage location or an empty folder on another
    drive. Source files, mods and settings have separate locations.
-3. **Add mods.** Browse the catalog or enter an exact HTTPS GitHub repository URL,
-   then choose a release asset. Unknown repositories and assets require explicit
-   confirmation before native code is installed.
+3. **Add mods.** Combine search terms with who needs the mod, category, trust and
+   profile status. Sort by name, release date or downloads. The dated GitHub
+   snapshot counts downloads of all files in each latest stable release, not
+   players. Entries without release data sort last.
+   **Install** adds a trusted recommendation and its required dependencies to the
+   named profile. **Versions** lets you choose files instead. Check several mods
+   and choose **Review selection** to install together. Conflicts, uncertain file
+   choices and community entries need review. Unknown repositories and assets
+   require explicit approval. You can still paste an HTTPS GitHub URL or choose
+   a local DLL.
 4. **Manage.** Toggle mods, change versions, create or switch profiles, and assign a
    game source to each profile. Profile-owned DLLs and mutable BepInEx configuration
    live under application data, never in the selected source.

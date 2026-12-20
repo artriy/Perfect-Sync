@@ -37,6 +37,11 @@ For the renderer regression checks, run `pnpm dev` and open
 against a disposable IPC fixture. It reports pass or failure in the page title and
 browser console. It does not launch games or access native settings.
 
+Run `node scripts/refresh-discovery.mjs` to update the optional release statistics
+in `catalog/discovery.json` before a release. This uses one public GitHub API
+request per catalog repository. Browsing and building use the checked-in snapshot;
+installation resolves files independently.
+
 ## Local packaged builds
 
 The Windows-only quick path builds the frontend and Rust application, creates an

@@ -25,6 +25,7 @@ import { CREW } from "./lib/palette";
 import { parseGithubUrl } from "./lib/github";
 import { gamePathKey } from "./lib/gamePath";
 import { isTou } from "./lib/bundles";
+import { profileCatalogIndex } from "./lib/catalogDiscovery";
 import { afterDialogsClose } from "./lib/useModalFocus";
 import { findMainMods, type MainMod, type MainModCandidate } from "./lib/mainMods";
 import type {
@@ -182,10 +183,9 @@ export function App() {
 
   const [addOpen, setAddOpen] = useState(false);
   const [selectedCatalogIds, setSelectedCatalogIds] = useState<string[]>([]);
-  const [batchTargets, setBatchTargets] = useState<CatalogItem[]>([]);
+  const [batchReview, setBatchReview] = useState<{ items: CatalogItem[]; reason?: string } | null>(null);
   const [mapsOpen, setMapsOpen] = useState(false);
   const [updateReviewOpen, setUpdateReviewOpen] = useState(false);
-  const [mapsReturnToAdd, setMapsReturnToAdd] = useState(false);
   const [lobbyOpen, setLobbyOpen] = useState(false);
   const [lobbyCode, setLobbyCode] = useState<string | undefined>(undefined);
   const [settingsOpen, setSettingsOpen] = useState(false);
@@ -1088,12 +1088,17 @@ export function App() {
     );
   };
 
-  const reviewCatalogSelection = () => {
-    const selected = new Set(selectedCatalogIds);
-    const targets = catalog.filter((item) => selected.has(item.id));
-    if (targets.length === 0) return;
-    setBatchTargets(targets);
-    setAddOpen(false);
+  const pruneInstalledSelections = (profile: Profile) => {
+    if (!selectedCatalogIds.length) return;
+    const { installed, provided } = profileCatalogIndex(profile.mods);
+    setSelectedCatalogIds((current) => current.filter((id) =>
+      !installed.has(id.toLowerCase()) && !provided.has(id.toLowerCase())));
+  };
+
+  const reviewCatalogSelection = (target?: CatalogItem) => {
+    if (operationRef.current) return;
+    const items = target ? [target] : catalog.filter((item) => selectedCatalogIds.includes(item.id));
+    if (items.length) setBatchReview({ items });
   };
 
   const addUrl = async (url: string): Promise<void> => {
@@ -1151,54 +1156,60 @@ export function App() {
     }
   };
 
-  const installSelectedMods = async (selections: ModInstallSelection[]): Promise<void> => {
-    const currentProfile = profiles.find((candidate) => candidate.id === active.id);
+  const installCatalogMods = async (request: CatalogItem | ModInstallSelection[]): Promise<void> => {
+    const reviewed = Array.isArray(request);
+    const label = reviewed ? `${request.length} mod${request.length === 1 ? "" : "s"}` : request.name;
     const confirmed = await requestMainModConfirmation(
-      currentProfile?.mods.filter((mod) => mod.enabled) ?? [],
-      selections,
+      active.mods.filter((mod) => mod.enabled),
+      reviewed ? request : [request],
       "Install anyway",
     );
     if (!confirmed) return;
-    try {
-      await trackedExclusive(
-        {
-          scope: "mods",
-          title: `Installing ${selections.length} mod${selections.length === 1 ? "" : "s"}`,
-          message: "Preparing the reviewed versions and files",
-        },
-        async (report) => {
-          const profile = profiles.find((candidate) => candidate.id === active.id);
-          const instance = gameForProfile(profile);
-          if (!profile || !instance) throw new Error("Assign an Among Us source before installing mods.");
-          const installed = await bridge.installAssets(profile, selections, true, report);
-          const warnings: string[] = [];
-          patchProfile(installed);
-          report({ phase: "finalizing", message: "Checking the BepInEx loader" });
-          const loaderWarning = await ensureLoaderInternal(installed);
-          if (loaderWarning) warnings.push(loaderWarning);
-          report({ phase: "finalizing", message: "Refreshing the trusted catalog" });
-          try {
-            catalogRequest.current += 1;
-            setCatalog(await bridge.loadCatalog());
-          } catch (error) {
-            warnings.push(`Catalog reload failed: ${messageFrom(error)}`);
+    await trackedExclusive(
+      {
+        scope: "mods",
+        title: `Installing ${label}`,
+        message: reviewed ? "Preparing the reviewed versions and files" : "Checking the recommended release and required mods",
+      },
+      async (report) => {
+        const profile = profilesRef.current.find((candidate) => candidate.id === active.id);
+        if (activeIdRef.current !== active.id || !profile || !activeGame || profile.gameInstanceId !== activeGame.id) {
+          throw new Error("The target profile or game source changed. Reopen the catalog and try again.");
+        }
+        let installed: Profile;
+        if (reviewed) {
+          installed = await bridge.installAssets(profile, request, true, report);
+        } else {
+          const recommendation = await bridge.installRecommended(profile, request, report);
+          if (recommendation.kind === "review") {
+            setBatchReview({ items: [request], reason: recommendation.reason });
+            return;
           }
-          setBatchTargets([]);
-          setSelectedCatalogIds([]);
-          const count = selections.length;
-          notify(
-            warnings.length > 0
-              ? `Installed ${count} mod${count === 1 ? "" : "s"}. ${warnings.join(" ")}`
-              : `Installed ${count} mod${count === 1 ? "" : "s"}`,
-            warnings.length > 0 ? "error" : "success",
-          );
-          refreshProfileUpdatesInBackground(installed, "Background update refresh failed");
-        },
-      );
-    } catch (error) {
-      if (error !== OPERATION_BUSY) notify(messageFrom(error), "error");
-      throw error;
-    }
+          installed = recommendation.profile;
+        }
+        patchProfile(installed);
+        setBatchReview(null);
+        pruneInstalledSelections(installed);
+        const warnings: string[] = [];
+        report({ phase: "finalizing", message: "Checking the BepInEx loader" });
+        try {
+          const warning = await ensureLoaderInternal(installed, report);
+          if (warning) warnings.push(warning);
+        } catch (error) {
+          warnings.push(`Loader setup failed: ${messageFrom(error)}`);
+        }
+        report({ phase: "finalizing", message: "Refreshing the trusted catalog" });
+        try {
+          catalogRequest.current += 1;
+          setCatalog(await bridge.loadCatalog());
+        } catch (error) {
+          warnings.push(`Catalog reload failed: ${messageFrom(error)}`);
+        }
+        const success = `Installed ${label} in ${installed.name}`;
+        notify(warnings.length ? `${success}. ${warnings.join(" ")}` : success, warnings.length ? "error" : "success");
+        refreshProfileUpdatesInBackground(installed, "Background update refresh failed");
+      },
+    );
   };
 
   const installSelectedMaps = async (maps: LevelImposterMap[]): Promise<void> => {
@@ -1243,8 +1254,7 @@ export function App() {
           }
           refreshProfileUpdatesInBackground(installed, "Background map update refresh failed");
           setMapsOpen(false);
-          setMapsReturnToAdd(false);
-          setSelectedCatalogIds([]);
+          pruneInstalledSelections(installed);
           const mapFolder = "BepInEx\\plugins\\LevelImposter";
           notify(
             syncError
@@ -2049,7 +2059,6 @@ export function App() {
               if (!busy) setUpdateReviewOpen(true);
             }}
             onBrowseMaps={() => {
-              setMapsReturnToAdd(false);
               if (!busy) setMapsOpen(true);
             }}
             onSetup={() => void setupMods(active)}
@@ -2065,11 +2074,12 @@ export function App() {
       <AddModPanel
         open={addOpen}
         profileId={active.id}
-        busy={operationBusy}
+        busy={busy}
         catalogError={catalogError}
         profileName={active.name}
         catalog={catalog}
-        installedIds={active.mods.flatMap((mod) => [mod.packageId, mod.repo ?? mod.packageId])}
+        installedMods={active.mods}
+        onInstall={installCatalogMods}
         selectedIds={selectedCatalogIds}
         onClose={() => {
           if (!operationRef.current) {
@@ -2080,11 +2090,7 @@ export function App() {
         onToggleCatalog={toggleCatalogSelection}
         onReview={reviewCatalogSelection}
         onBrowseMaps={() => {
-          if (!operationRef.current) {
-            setMapsReturnToAdd(true);
-            setAddOpen(false);
-            setMapsOpen(true);
-          }
+          if (!busy) setMapsOpen(true);
         }}
         onAddUrl={addUrl}
         onAddLocal={addLocalMod}
@@ -2098,37 +2104,23 @@ export function App() {
         levelImposterInstalled={active.mods.some((mod) => mod.packageId.toLowerCase() === "digiworm0/levelimposter")}
         busy={operationBusy}
         onClose={() => {
-          if (!operationRef.current) {
-            setMapsOpen(false);
-            if (mapsReturnToAdd) setAddOpen(true);
-            setMapsReturnToAdd(false);
-          }
+          if (!operationRef.current) setMapsOpen(false);
         }}
         onInstall={installSelectedMaps}
         onRemove={removeInstalledMaps}
       />
       <BatchInstallReview
         key={`${active.id}:${active.gameInstanceId}`}
-        open={batchTargets.length > 0}
+        open={!!batchReview}
         profileId={active.id}
         profileName={active.name}
-        items={batchTargets}
+        items={batchReview?.items ?? []}
+        reviewReason={batchReview?.reason}
         catalog={catalog}
         installedMods={active.mods}
-        busy={operationBusy}
-        onBack={() => {
-          if (!operationRef.current) {
-            setBatchTargets([]);
-            setAddOpen(true);
-          }
-        }}
-        onClose={() => {
-          if (!operationRef.current) {
-            setBatchTargets([]);
-            setSelectedCatalogIds([]);
-          }
-        }}
-        onInstall={installSelectedMods}
+        busy={busy}
+        onClose={() => setBatchReview(null)}
+        onInstall={installCatalogMods}
       />
       <LobbyCodeModal
         key={`lobby:${active.id}:${active.gameInstanceId}`}

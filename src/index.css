@@ -192,6 +192,26 @@ html[data-input-modality="pointer"] .ring-focus:focus {
   }
 }
 
+.catalog-search:has(input:focus-visible) {
+  outline: 2px solid var(--color-accent-2);
+  outline-offset: 2px;
+}
+
+.catalog-search input:focus-visible {
+  outline: none;
+}
+
+@media (max-width: 640px), (max-height: 520px) {
+  .catalog-panel {
+    height: 100%;
+    overflow-y: auto;
+  }
+
+  .catalog-results {
+    flex: 1 0 170px;
+  }
+}
+
 @media (prefers-contrast: more) {
   .glass,
   .glass-2 {

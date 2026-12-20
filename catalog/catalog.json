@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "updated": "2026-07-27",
+  "updated": "2026-12-20",
   "loader": {
     "buildsUrl": "https://builds.bepinex.dev/projects/bepinex_be",
     "thunderstoreApi": "https://thunderstore.io/api/experimental/package/BepInEx/BepInExPack_AmongUs/"
@@ -236,7 +236,8 @@
       "name": "Better Among Us",
       "summary": "Client-side quality-of-life, host controls, and anti-cheat tools for vanilla-compatible lobbies.",
       "repo": "D1GQ/BetterAmongUs",
-      "tags": ["host-only"],
+      "tags": [],
+      "clientOnly": true,
       "dependencies": [],
       "assetRules": { "perArch": {}, "dllName": "BetterAmongUs.dll" },
       "trust": "community"
@@ -328,7 +329,8 @@
       "name": "Vanilla Enhancements",
       "summary": "Client quality-of-life tools including dark mode, muting, commands, and task tracking.",
       "repo": "xChipseq/VanillaEnhancements",
-      "tags": ["host-only"],
+      "tags": [],
+      "clientOnly": true,
       "dependencies": ["NuclearPowered/Reactor"],
       "assetRules": { "perArch": {}, "dllName": "VanillaEnhancements.dll" },
       "trust": "community"
@@ -338,7 +340,8 @@
       "name": "Mod Explorer",
       "summary": "In-game installed-mod browser with plugin details and live configuration controls.",
       "repo": "xChipseq/ModExplorer",
-      "tags": ["cosmetic"],
+      "tags": [],
+      "clientOnly": true,
       "dependencies": [],
       "assetRules": { "perArch": {}, "dllName": "ModExplorer.dll" },
       "trust": "community"
@@ -380,6 +383,7 @@
       "summary": "Client-side cosmetic, account, chat, framerate, and quality-of-life unlocks.",
       "repo": "astra1dev/AUnlocker",
       "tags": ["cosmetic"],
+      "clientOnly": true,
       "dependencies": [],
       "assetRules": {},
       "trust": "trusted"

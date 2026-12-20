@@ -36,6 +36,8 @@ use std::sync::{Arc, LazyLock, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{ipc::Channel, AppHandle, Manager};
 
+pub(crate) mod recommended;
+
 const BUNDLED_CATALOG: &str = include_str!("../../catalog/catalog.json");
 
 const DEFAULT_CATALOG_URL: &str =
@@ -1831,11 +1833,11 @@ fn failed_profile_commit(
     }
 }
 
-fn profile_transaction<T>(
+fn profile_transaction<T, E: From<String>>(
     root: &Path,
     id: &str,
-    operation: impl FnOnce(&Path, &ProfileStore) -> Result<T, String>,
-) -> Result<T, String> {
+    operation: impl FnOnce(&Path, &ProfileStore) -> Result<T, E>,
+) -> Result<T, E> {
     let started = Instant::now();
     validate_profile_id(id)?;
     recover_profile_transactions(root)?;
@@ -1847,25 +1849,25 @@ fn profile_transaction<T>(
     let old_exists = match fs::symlink_metadata(&final_dir) {
         Ok(metadata) if is_reparse(&metadata) || !metadata.is_dir() => {
             let _ = fs::remove_dir(&paths.stage_root);
-            return Err("profile is not a regular directory".into());
+            return Err("profile is not a regular directory".to_string().into());
         }
         Ok(_) => match stage_profile_tree(&final_dir, &stage_dir) {
             Ok(()) => true,
             Err(error) => {
                 let _ = fs::remove_dir_all(&paths.stage_root);
-                return Err(error);
+                return Err(error.into());
             }
         },
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             if let Err(error) = fs::create_dir(&stage_dir) {
                 let _ = fs::remove_dir_all(&paths.stage_root);
-                return Err(error.to_string());
+                return Err(error.to_string().into());
             }
             false
         }
         Err(error) => {
             let _ = fs::remove_dir_all(&paths.stage_root);
-            return Err(error.to_string());
+            return Err(error.to_string().into());
         }
     };
     let stage_store = ProfileStore::new(&paths.stage_root);
@@ -1874,11 +1876,11 @@ fn profile_transaction<T>(
             Ok(Some(_)) => {}
             Ok(None) => {
                 let _ = fs::remove_dir_all(&paths.stage_root);
-                return Err("existing profile has no manifest".into());
+                return Err("existing profile has no manifest".to_string().into());
             }
             Err(error) => {
                 let _ = fs::remove_dir_all(&paths.stage_root);
-                return Err(error.to_string());
+                return Err(error.to_string().into());
             }
         }
     }
@@ -1895,7 +1897,7 @@ fn profile_transaction<T>(
         .and_then(|record| record.ok_or("staged profile has no manifest".to_string()))
     {
         let _ = fs::remove_dir_all(&paths.stage_root);
-        return Err(error);
+        return Err(error.into());
     }
     let _recovery_guard = PROFILE_RECOVERY_LOCK
         .lock()
@@ -1911,7 +1913,7 @@ fn profile_transaction<T>(
         {
             let _ = fs::remove_dir_all(&paths.stage_root);
             let _ = fs::remove_dir(&paths.backup_root);
-            return Err(error);
+            return Err(error.into());
         }
         fs::rename(&final_dir, &backup).map_err(|error| {
             format!(
@@ -1924,7 +1926,7 @@ fn profile_transaction<T>(
     if let Err(error) = fs::rename(&stage_dir, &final_dir) {
         if !old_exists {
             let _ = fs::remove_dir_all(&paths.stage_root);
-            return Err(format!("could not commit staged profile: {error}"));
+            return Err(format!("could not commit staged profile: {error}").into());
         }
         if let Err(journal_error) =
             write_profile_recovery_journal(&paths.journal, id, ProfileRecoveryAction::Rollback)
@@ -1933,13 +1935,14 @@ fn profile_transaction<T>(
                 "could not commit staged profile ({error}) or record rollback intent \
                  ({journal_error}); recovery evidence was retained at {}",
                 paths.journal.display()
-            ));
+            )
+            .into());
         }
         let rollback = fs::rename(&backup, &final_dir).map_err(|rollback| rollback.to_string());
         if rollback.is_ok() {
             let _ = remove_profile_recovery_artifacts(&paths);
         }
-        return Err(failed_profile_commit(&backup, &error, rollback));
+        return Err(failed_profile_commit(&backup, &error, rollback).into());
     }
     if old_exists {
         remove_profile_recovery_artifacts(&paths)
@@ -9883,7 +9886,7 @@ mod tests {
         let error = profile_transaction(&root, "stable", |stage_root, _| {
             profile::remove_plugin(stage_root, "stable", "Owned.dll").unwrap();
             profile::install_plugin_bytes(stage_root, "stable", "Owned.dll", b"new").unwrap();
-            Err::<(), _>("injected failure".into())
+            Err::<(), String>("injected failure".into())
         })
         .unwrap_err();
 
@@ -10122,7 +10125,7 @@ mod tests {
         assert!(error.contains(&backup.display().to_string()));
     }
 
-    fn epic_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
+    pub(super) fn epic_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
         let mut writer = zip::ZipWriter::new(Cursor::new(Vec::new()));
         for (name, bytes) in entries {
             writer

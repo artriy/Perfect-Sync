@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- Combine catalog search with who needs the mod, category, trust and profile
+  filters. Sort by name, release date or downloads.
+- Install a trusted recommended release and required dependencies directly from
+  search results. Use Versions for exact files or check multiple mods for review.
+  Going back from review keeps the search, filters and selections.
+
 ## v0.1.7 (experimental)
 
 > [!IMPORTANT]

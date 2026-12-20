@@ -893,6 +893,27 @@ fn fetch_latest_release_with_freshness(
     }
 }
 
+pub fn fetch_latest_release_tag_strict(
+    http: &dyn Http,
+    repo: &str,
+) -> Result<String, ResolveError> {
+    let repo = canonical_repo(repo)?;
+    let latest = format!("https://github.com/{repo}/releases/latest");
+    let response = match http.get_text_with_url(&latest) {
+        Err(ResolveError::HttpStatus(404)) => {
+            return Err(ResolveError::NoRelease(format!(
+                "{repo} has no published stable release."
+            )))
+        }
+        response => response?,
+    };
+    release_tag_from_url(&repo, &response.final_url).ok_or_else(|| {
+        ResolveError::NoRelease(format!(
+            "GitHub did not identify a stable release for {repo}."
+        ))
+    })
+}
+
 pub fn fetch_latest_release(http: &dyn Http, repo: &str) -> Result<Release, ResolveError> {
     fetch_latest_release_with_freshness(http, repo, false)
 }
@@ -1276,6 +1297,29 @@ mod tests {
                 "fresh assets"
             ]
         );
+    }
+
+    #[test]
+    fn strict_latest_does_not_use_tag_links_or_an_atom_fallback() {
+        let mut http = RecordingHttp {
+            status: 200,
+            body: r#"<a href="/A/Repo/releases/tag/1.0.0">1.0.0</a>"#.into(),
+            urls: RefCell::new(Vec::new()),
+        };
+        assert!(matches!(
+            fetch_latest_release_tag_strict(&http, "A/Repo"),
+            Err(ResolveError::NoRelease(_))
+        ));
+        http.status = 503;
+        assert!(matches!(
+            fetch_latest_release_tag_strict(&http, "A/Repo"),
+            Err(ResolveError::HttpStatus(503))
+        ));
+        assert!(http
+            .urls
+            .borrow()
+            .iter()
+            .all(|url| url.ends_with("/latest")));
     }
 
     #[test]

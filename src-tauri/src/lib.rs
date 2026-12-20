@@ -132,6 +132,7 @@ pub fn run() {
             commands::list_install_options,
             commands::list_tou_setup_options,
             commands::install_assets,
+            commands::recommended::install_recommended,
             commands::install_local_mod,
             commands::search_levelimposter_maps,
             commands::fetch_levelimposter_banner,

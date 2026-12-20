@@ -60,6 +60,7 @@ let extras = scenario === "unmanaged" ? [
   { path: "Custom.dll", name: "Custom.dll", size: 89324, sha256: "1".repeat(64), importable: true },
   { path: "Old/Other.dll", name: "Other.dll", size: 1234, sha256: "2".repeat(64), importable: false },
 ] : [];
+let reviewRecommended = false;
 let failedLaunch = false;
 let lateProgress;
 let checkFailed = scenario === "unknown";
@@ -104,11 +105,39 @@ mockIPC(async (cmd, args = {}) => {
       Object.assign(settings, args.settings);
       return clone(settings);
     case "list_tou_setup_options": return [{ tag: "1.7.3", assetName: "TouMira.v1.7.3-x86-steam-itch.zip", preferred: true, size: 67000000 }];
-    case "list_install_options": return [{ tag: "1.7.3", assetName: "TouMira.v1.7.3-x86-steam-itch.zip", preferred: true, size: 67000000 }];
+    case "list_install_options":
+      if (args.repo === "astra1dev/AUnlocker") return [{ tag: "v1.0.0", assetName: "Other.dll", preferred: false, size: 2000 }];
+      if (args.repo === "DigiWorm0/LevelImposter") return [{ tag: "v1.0.2", assetName: "LevelImposter.dll", preferred: true, size: 3456 }];
+      if (args.repo === "xChipseq/ModExplorer") return [{ tag: "v2.0.0", assetName: "ModExplorer.dll", preferred: true, size: 9876 }];
+      return [{ tag: "1.7.3", assetName: "TouMira.v1.7.3-x86-steam-itch.zip", preferred: true, size: 67000000 }];
+    case "install_recommended": {
+      if (reviewRecommended) return { kind: "review", reason: "The recommended release is ambiguous. Choose the file manually." };
+      const mod = CATALOG.find((entry) => entry.id === args.id && entry.repo === args.repo);
+      if (!mod || mod.repo !== "DigiWorm0/LevelImposter" || profile.gameInstanceId !== args.gameInstanceId) throw new Error("Wrong target");
+      profile.mods.push({
+        packageId: mod.id,
+        name: mod.name,
+        repo: mod.repo,
+        version: "v1.0.2",
+        versions: ["v1.0.2"],
+        enabled: true,
+        source: "catalog",
+        tags: mod.tags,
+        file: "LevelImposter.dll",
+      });
+      return { kind: "installed", profile: clone(profile) };
+    }
+    case "install_assets":
+      for (const chosen of args.selections) {
+        profile.mods.push({ packageId: chosen.id, repo: chosen.repo, name: chosen.name, enabled: true, source: "catalog", tags: [], version: chosen.tag, versions: [chosen.tag], asset: chosen.assetName });
+      }
+      return clone(profile);
     case "ensure_loader": return null;
     case "loader_status": return { gameFound: true, winhttp: true, current: true, preloader: true, dotnet: true, steamAppid: true, profilePlugins: 0, gamePlugins: 0, runtime: "native", runtimeReady: true, workspaceReady: true };
     case "list_profiles": return clone(profiles);
     case "get_catalog": return clone(CATALOG);
+    case "list_levelimposter_maps":
+    case "search_levelimposter_maps": return [];
     case "detect_games": return [{ ...game, sourceClean: true, sourceModArtifacts: [], writable: true }];
     case "refresh_catalog":
       if (scenario === "offline") throw new Error("Catalog unavailable (HTTP 403)");
@@ -181,6 +210,100 @@ const dismiss = async () => {
   document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
   await frame();
 };
+
+async function exerciseCatalog() {
+  await click("Add mod");
+  const search = await until(() => document.querySelector('input[aria-label="Search catalog"]'), "Missing catalog search");
+  const facet = async (label, value) => {
+    const input = document.querySelector(`select[aria-label="${label}"]`);
+    input.value = value;
+    input.dispatchEvent(new Event("change", { bubbles: true }));
+    await frame();
+  };
+  const names = () => Array.from(document.querySelectorAll('.catalog-results h3'), (node) => node.textContent);
+  const selected = () => document.querySelector('input[aria-label^="Select Mod Explorer"]');
+  const review = "Review LevelImposter versions and files";
+  const install = "Install LevelImposter";
+  assert(document.activeElement === search, "Catalog search was not focused");
+  await facet("Profile status", "disabled");
+  assert(names().join() === "Submerged" && !button("Install Submerged"), "Disabled mod offered a second installation");
+  await facet("Profile status", "installed");
+  assert(names().includes("Reactor") && !button("Install Reactor"), "Bundled provider offered a duplicate plugin");
+  await click("Reset catalog filters");
+  await click("Host only");
+  await facet("Mod category", "role");
+  await facet("Trust level", "trusted");
+  assert(names().includes("Town of Host") && !names().includes("Among Us Revamped") && !names().includes("The Other Roles"), "Audience and trust did not intersect");
+  await click("Install Town of Host - Enhanced");
+  await until(() => document.querySelector('[role="alertdialog"]'), "Missing main mod warning");
+  assert(!button("Install anyway"), "Main mod conflict skipped acknowledgement");
+  await dismiss();
+  assert(!count("install_recommended") && !count("install_assets"), "Canceled conflict installed a mod");
+  await click("Client only");
+  await click("Show all mods");
+  await click("Client only");
+  await until(() => selected(), "Client tools absent");
+  assert(names().includes("AUnlocker") && !names().includes("The Other Roles") && !button("Install AUnlocker") && !button("Install Mod Explorer"), "Unverified files bypassed review");
+  selected().click();
+  await click("Review AUnlocker versions and files");
+  await until(() => document.querySelector('[aria-labelledby="install-review-title"] input[type="checkbox"]'), "No file approval");
+  assert(!button("Install 1 mod") && !count("install_assets"), "Unapproved file was installable");
+  await click("Back");
+  await until(() => selected()?.checked && button("Client only")?.ariaPressed === "true", "Review lost filters or multi-selection");
+  await click("Browse LevelImposter maps");
+  await click("Close map browser");
+  await until(() => selected()?.checked && button("Client only")?.ariaPressed === "true", "Map browser lost catalog state");
+  await facet("Profile status", "selected");
+  assert(names().join() === "Mod Explorer", "Selected filter exposed unrelated mods");
+  await click("Reset catalog filters");
+  await facet("Sort catalog", "downloads");
+  const counts = Array.from(document.querySelectorAll(".catalog-results .font-mono"), (node) =>
+    node.parentElement.textContent.match(/([\d,.\s]+) downloads$/)?.[1]).filter(Boolean).map((value) => Number(value.replace(/\D/g, "")));
+  assert(counts.length > 1 && counts.every((n, i) => !i || n <= counts[i - 1]), "Download sort failed");
+  await facet("Sort catalog", "recent");
+  const dates = Array.from(document.querySelectorAll(".catalog-results .font-mono"), (node) =>
+    node.parentElement.textContent.match(/ · (\d{4}-\d{2}-\d{2}) · /)?.[1]).filter(Boolean);
+  assert(dates.length > 1 && dates.every((day, i) => !i || day <= dates[i - 1]), "Release date sort failed");
+  await facet("Mod category", "map");
+  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set.call(search, "DIGIWORM0   reactor");
+  search.dispatchEvent(new Event("input", { bubbles: true }));
+  await until(() => names().join() === "LevelImposter", "Search did not combine repository and dependency");
+  await click("Manage catalog order and entries");
+  await until(() => names()[0] === CATALOG[0].name && names().length === CATALOG.length, "Manage used a filtered or sorted subset");
+  await click("Finish managing catalog");
+  await until(() => button(install) && names().join() === "LevelImposter", "Manage discarded filters");
+  const unavailable = holds("install_recommended");
+  const quick = button(install);
+  quick.click();
+  quick.click();
+  await until(() => !gates.has("install_recommended"), "No install request");
+  unavailable.reject(new Error("Release service unavailable"));
+  await until(() => button(install) && document.body.innerText.includes("Release service unavailable"), "Failed install was not retryable");
+  assert(count("install_recommended") === 1 && !count("install_assets"), "Rapid activation submitted twice");
+  reviewRecommended = true;
+  await click(install);
+  await until(() => document.body.innerText.includes("The recommended release is ambiguous") && button("Install 1 mod"), "Missing review explanation");
+  assert(!count("install_assets") && !first.mods.some((mod) => mod.name === "LevelImposter"), "Review fallback changed the profile");
+  await click("Back");
+  reviewRecommended = false;
+  await until(() => button(review), "Could not return to the single filtered result");
+  const options = count("list_install_options");
+  const pending = holds("install_recommended");
+  await click(install);
+  await until(() => !gates.has("install_recommended"), "Missing retry");
+  pending.resolve();
+  await until(() => button("Review selection") && !button(install) && document.querySelector(".catalog-results")?.innerText.includes("Installed"), "One-click result not installed");
+  const [, issued] = calls.findLast(([cmd]) => cmd === "install_recommended");
+  assert(issued.profileId === first.id && issued.gameInstanceId === first.gameInstanceId && issued.repo === "DigiWorm0/LevelImposter", "Install targeted the wrong profile or repository");
+  assert(count("install_recommended") === 3 && count("list_install_options") === options && !count("install_assets"), "Recommended install needed a manual step");
+  await click("Review selection");
+  await click("Install 1 mod");
+  await until(() => count("install_assets") === 1 && button("Close add mod panel"), "Manual selection was lost");
+  const [, batch] = calls.find(([cmd]) => cmd === "install_assets");
+  assert(batch.confirmed && batch.selections.length === 1 && batch.selections[0].repo === "xChipseq/ModExplorer" && batch.selections[0].assetName === "ModExplorer.dll", "Single install changed another selection or file");
+  await click("Close add mod panel");
+  await until(() => button("Add mod") && !document.querySelector('[role="dialog"]'), "Catalog remained open");
+}
 
 async function exercise() {
   await until(() => button("Apply only"), "Cold link missing");
@@ -260,6 +383,7 @@ async function exercise() {
   await until(() => !gates.has("set_mod_enabled"), "Pending toggle not submitted");
   failure.reject(new Error("Read-only disk"));
   await until(() => toggle().ariaChecked === "false" && button("Settings"), "Failed change not rolled back");
+  await exerciseCatalog();
   await click("Settings");
   await click("Close settings");
   await until(() => button("Settings"), "Settings did not close");

@@ -14,6 +14,7 @@ const MAIN_MODS: readonly MainMod[] = [
   { id: "au-avengers/tou-mira", name: "Town of Us - Mira" },
   { id: "all-of-us-mods/launchpadreloaded", name: "Launchpad Reloaded" },
   { id: "tukasa0001/townofhost", name: "Town of Host" },
+  { id: "enhancednetwork/townofhost-enhanced", name: "Town of Host - Enhanced" },
   { id: "gurge44/endlesshostroles", name: "Endless Host Roles" },
   { id: "mr-fluuff/stellarrolesau", name: "Stellar Roles" },
   { id: "apemv/amongusrevamped", name: "Among Us Revamped" },
