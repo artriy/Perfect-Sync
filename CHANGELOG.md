@@ -4,12 +4,15 @@
 
 Perfect Sync now uses the same charcoal interface and segmented controls as Perfect Comms. Pick a profile on the left, choose a game and mod versions on the right, and launch from the bottom bar.
 
+- Watch downloads, game copies and file verification progress during setup and mod installs. When there is no total, the activity bar keeps moving without inventing a percentage.
+- Browse older compatible releases beyond GitHub’s ten-entry feed. Release lists reuse cached results, and AUnlocker now points to its new GitHub owner.
+- Refresh Windows desktop and Start menu shortcuts with the new Perfect Sync icon.
 - Find mods by who needs them, category, trust or profile status. Sort by name, release date or downloads. Install trusted recommendations and dependencies in one click, or review exact versions and files together.
 - Review shared lobby files and personal additions separately. A new logo, installer artwork and illustrated setup guide match the redesigned desktop app.
 - Improve CrossOver startup and process tracking, support the revised Town of Us archive, and add optional diagnostic logs under **Settings > Support**.
 - Update dependencies and remove the optional UnityDoorstop patch. Previously patched profiles use their selected pack’s bootstrap the next time you prepare them.
 
-**Upgrading:** Close the game and update in place. Back up profiles and settings before upgrading. A full Windows NSIS uninstall removes local app data. Keep original game folders available for any profile that needs rebuilding.
+**Already on 0.1.8?** Download the refreshed installer manually. The updater won’t offer the same version again. Close the game, back up your profiles and install in place. Do not uninstall first: a full Windows NSIS uninstall removes local app data.
 
 **Downloads:** Choose the x64 setup EXE or MSI on Windows, AppImage, DEB or RPM on Linux, and the aarch64 (Apple Silicon) or x64 (Intel) DMG on macOS. Windows is the primary target. Linux and macOS game launches remain experimental. The Windows installers are unsigned and the Mac app is not notarized. Updater packages carry separate signatures.
 

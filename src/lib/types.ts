@@ -91,7 +91,7 @@ export interface ModInstallSelection {
 }
 
 export interface OperationProgress {
-  phase: "preparing" | "resolving" | "downloading" | "copying" | "finalizing";
+  phase: "preparing" | "resolving" | "downloading" | "copying" | "verifying" | "installing" | "finalizing";
   message: string;
   bytesReceived?: number;
   bytesTotal?: number;

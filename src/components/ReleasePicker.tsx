@@ -68,7 +68,9 @@ function ReleaseFiles({
   const filesRef = useRef<HTMLDivElement>(null);
   const pickingRef = useRef(false);
   const pinned = !!requestedTag || !!requestedAsset;
-  const [limit, setLimit] = useState(pinned ? 50 : 10);
+  const [recentCount, setRecentCount] = useState<number | null>(null);
+  const firstOlder = useRef<HTMLDivElement>(null);
+  const limit = pinned || recentCount !== null ? 50 : 10;
   const [attempt, setAttempt] = useState(0);
   const [options, setOptions] = useState<ModInstallOption[]>([]);
   const [loading, setLoading] = useState(true);
@@ -105,6 +107,10 @@ function ReleaseFiles({
       });
     return () => { active = false; };
   }, [repo, profileId, requestedTag, requestedAsset, limit, attempt]);
+
+  useEffect(() => {
+    if (!loading && !loadError) firstOlder.current?.scrollIntoView({ block: "start" });
+  }, [loading, loadError, options]);
 
   const confirm = async () => {
     if (!choice || controlsBusy || pickingRef.current) return;
@@ -186,7 +192,7 @@ function ReleaseFiles({
           )}
           {!loading && !loadError && !options.length && <p role="status" className="pb-5 text-ink-muted">{pinned ? "The requested release or file was not found for this profile in the last 50 releases. Check the link. No other file was substituted." : "No installable DLL or ZIP files were found for this profile in these releases."}</p>}
           {options.map((file, index) => (
-            <div key={`${file.tag}\n${file.assetName}`}>
+            <div key={`${file.tag}\n${file.assetName}`} ref={index === recentCount ? firstOlder : undefined}>
               {options[index - 1]?.tag !== file.tag && (
                 <div className="flex flex-wrap items-center gap-3 border-t border-line pt-3 text-sm">
                   <bdi className="font-mono text-base font-bold">{file.tag}</bdi>
@@ -212,7 +218,14 @@ function ReleaseFiles({
           ))}
         </div>
         <footer className="mx-5 flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-line py-4">
-          {limit < 50 && !loadError && !loading && <button type="button" disabled={controlsBusy} onClick={() => { filesRef.current?.focus(); setLimit(50); }} className="ring-focus mr-auto min-h-9 rounded-md px-2 py-2 font-semibold text-ink-dim hover:bg-control hover:text-ink disabled:opacity-45">Check older releases</button>}
+          {limit < 50 && !loadError && !loading && <button type="button" disabled={controlsBusy} onClick={() => { filesRef.current?.focus(); setRecentCount(options.length); }} className="ring-focus mr-auto min-h-9 rounded-md px-2 py-2 font-semibold text-ink-dim hover:bg-control hover:text-ink disabled:opacity-45">Check older releases</button>}
+          {recentCount !== null && !loading && !loadError && options.length > 0 && (
+            <p role="status" className="mr-auto text-sm text-ink-dim">
+              {options.length > recentCount
+                ? `Showing ${options.length - recentCount} more compatible ${options.length - recentCount === 1 ? "file" : "files"}.`
+                : "No older compatible files for this game."}
+            </p>
+          )}
           <button type="button" onClick={close} className={secondary} disabled={controlsBusy}>Cancel</button>
         </footer>
       </motion.div>

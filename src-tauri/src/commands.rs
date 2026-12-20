@@ -2016,12 +2016,24 @@ fn bundled_catalog() -> Catalog {
     parse(BUNDLED_CATALOG).expect("bundled catalog parses")
 }
 
+static INSTALL_CATALOG: LazyLock<Catalog> = LazyLock::new(bundled_catalog);
+
+fn release_repo(input: &str) -> Option<String> {
+    let repo = resolver::parse_repo(input)?;
+    if let Some(renamed) = INSTALL_CATALOG
+        .get(&repo)
+        .and_then(|entry| renamed_bundled_repo(entry, &repo))
+    {
+        return Some(renamed.to_owned());
+    }
+    Some(repo)
+}
+
 /// Dependency graphs and asset selection are executable install policy. Bundled
 /// entries therefore override stale hosted/cache policy while descriptive data stays live.
 fn apply_bundled_install_policy(active: &mut Catalog) {
-    let bundled = bundled_catalog();
     for entry in &mut active.mods {
-        if let Some(authoritative) = bundled.get(&entry.id) {
+        if let Some(authoritative) = INSTALL_CATALOG.get(&entry.id) {
             if let Some(repo) =
                 renamed_bundled_repo(authoritative, entry.repo.as_deref().unwrap_or(&entry.id))
             {
@@ -2041,18 +2053,12 @@ fn renamed_bundled_repo<'a>(
     current: &str,
 ) -> Option<&'a str> {
     let repo = entry.repo.as_deref()?;
-    let (owner, _) = repo.split_once('/')?;
-    let (old_owner, _) = current.split_once('/')?;
-    (current.eq_ignore_ascii_case(&entry.id)
-        && !repo.eq_ignore_ascii_case(current)
-        && owner.eq_ignore_ascii_case(old_owner))
-    .then_some(repo)
+    (current.eq_ignore_ascii_case(&entry.id) && !repo.eq_ignore_ascii_case(current)).then_some(repo)
 }
 
 fn apply_bundled_display_policy(list: &mut [CatalogListItem]) {
-    let bundled = bundled_catalog();
     for item in list {
-        if let Some(authoritative) = bundled.get(&item.id) {
+        if let Some(authoritative) = INSTALL_CATALOG.get(&item.id) {
             if let Some(repo) = renamed_bundled_repo(authoritative, &item.repo) {
                 item.repo = repo.to_owned();
             }
@@ -2115,36 +2121,41 @@ fn http() -> Result<UreqHttp, String> {
 }
 
 fn fetch_releases_bounded(
-    client: &UreqHttp,
+    client: &(impl Http + Sync),
     repo: &str,
     limit: u32,
 ) -> Result<Vec<Release>, String> {
+    use resolver::ResolveError;
     let started = Instant::now();
-    let tags =
-        resolver::fetch_release_tags(client, repo, limit).map_err(|error| error.to_string())?;
-    let mut releases = Vec::with_capacity(tags.len());
-    for chunk in tags.chunks(4) {
-        let resolved = std::thread::scope(|scope| {
-            chunk
-                .iter()
-                .map(|tag| {
-                    let client = client.clone();
-                    let repo = repo.to_string();
-                    let tag = tag.clone();
-                    scope.spawn(move || {
-                        resolver::fetch_release_by_tag(&client, &repo, &tag)
-                            .map_err(|error| error.to_string())
-                    })
-                })
-                .map(|handle| {
-                    handle
-                        .join()
-                        .map_err(|_| "release metadata worker panicked".to_string())?
-                })
-                .collect::<Result<Vec<_>, String>>()
-        })?;
-        releases.extend(resolved);
-    }
+    let releases = match resolver::fetch_releases(client, repo, limit) {
+        Ok(releases) => releases,
+        Err(ResolveError::HttpStatus(403 | 429 | 500..=599) | ResolveError::Http(_)) => {
+            let tags = resolver::fetch_release_tags(client, repo, limit)
+                .map_err(|error| error.to_string())?;
+            let mut releases = Vec::with_capacity(tags.len());
+            for chunk in tags.chunks(4) {
+                std::thread::scope(|scope| {
+                    let workers: Vec<_> = chunk
+                        .iter()
+                        .map(|tag| {
+                            scope.spawn(move || resolver::fetch_release_by_tag(client, repo, tag))
+                        })
+                        .collect();
+                    for worker in workers {
+                        releases.push(
+                            worker
+                                .join()
+                                .map_err(|_| "release metadata worker panicked".to_string())?
+                                .map_err(|error| error.to_string())?,
+                        );
+                    }
+                    Ok::<_, String>(())
+                })?;
+            }
+            releases
+        }
+        Err(error) => return Err(error.to_string()),
+    };
     log_perf("release_metadata", started, releases.len(), 0);
     Ok(releases)
 }
@@ -4129,7 +4140,7 @@ pub fn preview_code(code: String, installed: Vec<(String, String)>) -> Result<Pr
 #[tauri::command]
 pub async fn list_releases(repo: String) -> Result<Vec<Release>, String> {
     blocking(move || {
-        let repo = resolver::parse_repo(&repo).ok_or("invalid repo or URL")?;
+        let repo = release_repo(&repo).ok_or("invalid repo or URL")?;
         fetch_releases_bounded(&http()?, &repo, 20)
     })
     .await
@@ -4222,7 +4233,6 @@ pub struct OperationProgress {
     bytes_total: Option<u64>,
 }
 
-#[derive(Clone)]
 struct ProgressReporter {
     channel: Channel<OperationProgress>,
 }
@@ -4247,15 +4257,6 @@ impl ProgressReporter {
         });
     }
 
-    fn download(&self, message: &str, bytes_received: u64, bytes_total: Option<u64>) {
-        let _ = self.channel.send(OperationProgress {
-            phase: "downloading".into(),
-            message: message.to_string(),
-            bytes_received: Some(bytes_received),
-            bytes_total,
-        });
-    }
-
     fn transfer(&self, phase: &str, message: &str, bytes_received: u64, bytes_total: Option<u64>) {
         let _ = self.channel.send(OperationProgress {
             phase: phase.to_string(),
@@ -4266,18 +4267,43 @@ impl ProgressReporter {
     }
 }
 
-struct ProgressHttp {
-    inner: UreqHttp,
-    reporter: ProgressReporter,
+fn progress_due(last_emit: &mut Option<Instant>, received: u64, total: Option<u64>) -> bool {
+    let now = Instant::now();
+    if received == 0
+        || total == Some(received)
+        || last_emit.is_none_or(|last| now.duration_since(last) >= Duration::from_millis(100))
+    {
+        *last_emit = Some(now);
+        return true;
+    }
+    false
 }
 
-impl ProgressHttp {
-    fn new(inner: UreqHttp, reporter: ProgressReporter) -> Self {
+fn workspace_progress(
+    reporter: Option<&ProgressReporter>,
+) -> impl FnMut(&str, &str, u64, u64) + '_ {
+    let mut last_emit = None;
+    move |phase, message, received, total| {
+        if let Some(reporter) = reporter {
+            if progress_due(&mut last_emit, received, Some(total)) {
+                reporter.transfer(phase, message, received, Some(total));
+            }
+        }
+    }
+}
+
+struct ProgressHttp<'a> {
+    inner: UreqHttp,
+    reporter: Option<&'a ProgressReporter>,
+}
+
+impl<'a> ProgressHttp<'a> {
+    fn new(inner: UreqHttp, reporter: Option<&'a ProgressReporter>) -> Self {
         Self { inner, reporter }
     }
 }
 
-impl Http for ProgressHttp {
+impl Http for ProgressHttp<'_> {
     fn get_text(&self, url: &str) -> Result<String, perfect_sync_core::resolver::ResolveError> {
         self.inner.get_text(url)
     }
@@ -4307,8 +4333,11 @@ impl Http for ProgressHttp {
         &self,
         url: &str,
         output: &mut dyn Write,
-        _on_progress: &mut dyn FnMut(u64, Option<u64>),
+        on_progress: &mut dyn FnMut(u64, Option<u64>),
     ) -> Result<u64, perfect_sync_core::resolver::ResolveError> {
+        let Some(reporter) = self.reporter else {
+            return self.inner.download_to(url, output, on_progress);
+        };
         let label = url::Url::parse(url)
             .ok()
             .and_then(|parsed| {
@@ -4321,31 +4350,18 @@ impl Http for ProgressHttp {
             .unwrap_or_else(|| "download".into())
             .replace("%20", " ");
         let message = format!("Downloading {label}");
+        reporter.transfer("downloading", &message, 0, None);
         let mut last_emit = None;
-        let mut last_received = 0_u64;
-        let mut last_total = None;
-        let result = self.inner.download_to(url, output, &mut |received, total| {
-            let now = Instant::now();
-            let should_emit = received == 0
-                || total.is_some_and(|expected| received >= expected)
-                || last_emit.is_none_or(|last: Instant| {
-                    now.duration_since(last) >= Duration::from_millis(100)
-                });
-            last_received = received;
-            last_total = total;
-            if should_emit {
-                self.reporter.download(&message, received, total);
-                last_emit = Some(now);
-            }
-        });
-        if let Ok(received) = result {
-            if received != last_received {
-                self.reporter.download(&message, received, last_total);
-            }
-            Ok(received)
-        } else {
-            result
-        }
+        let received = self
+            .inner
+            .download_to(url, output, &mut |received, total| {
+                on_progress(received, total);
+                if progress_due(&mut last_emit, received, total) {
+                    reporter.transfer("downloading", &message, received, total);
+                }
+            })?;
+        reporter.stage("verifying", "Checking the downloaded files");
+        Ok(received)
     }
 }
 
@@ -4363,7 +4379,7 @@ pub async fn list_install_options(
         validate_profile_id(&profile_id)?;
         let arch = profile_arch(&profile_id)?;
         let (store, runtime) = profile_store_runtime(&profile_id)?;
-        let repo = resolver::parse_repo(&repo).ok_or("invalid repo or URL")?;
+        let repo = release_repo(&repo).ok_or("invalid repo or URL")?;
         let catalog = catalog()?;
         let rules = catalog_entry_for(&catalog, &repo)
             .map(|entry| entry.asset_rules.clone())
@@ -5401,7 +5417,7 @@ fn install_asset_impl(
         return Err("Among Us architecture changed. Review the selected file again.".into());
     }
     let (store, runtime) = profile_store_runtime(&profile_id)?;
-    let repo = resolver::parse_repo(&repo).ok_or("invalid repo or URL")?;
+    let repo = release_repo(&repo).ok_or("invalid repo or URL")?;
     let catalog = catalog()?;
     let root_entry = catalog_entry_for(&catalog, &repo).cloned();
     let (ordered, requirements) = match root_entry.as_ref() {
@@ -5429,7 +5445,7 @@ fn install_asset_impl(
         }
         validate_authoritative_dependencies(&catalog, &explicit_roots)?;
         reporter.stage("resolving", "Resolving exact release files");
-        let http = ProgressHttp::new(http()?, reporter.clone());
+        let http = ProgressHttp::new(http()?, Some(reporter));
         let install = InstallContext {
             stage_root,
             profile_id: &profile_id,
@@ -5518,7 +5534,7 @@ fn install_assets_impl(
     let mut prepared = Vec::with_capacity(selections.len());
     let mut selected_catalog_roots = Vec::new();
     for selection in selections {
-        let repo = resolver::parse_repo(&selection.repo).ok_or("invalid repo or URL")?;
+        let repo = release_repo(&selection.repo).ok_or("invalid repo or URL")?;
         if !seen.insert(repo.to_ascii_lowercase()) {
             return Err(format!("Repository {repo} was selected more than once."));
         }
@@ -5602,7 +5618,7 @@ fn install_assets_impl(
         }
         validate_authoritative_dependencies(&catalog, &explicit_roots)?;
         reporter.stage("resolving", "Resolving exact releases and dependencies");
-        let http = ProgressHttp::new(http()?, reporter.clone());
+        let http = ProgressHttp::new(http()?, Some(reporter));
         let install = InstallContext {
             stage_root,
             profile_id: &profile_id,
@@ -6016,7 +6032,7 @@ fn install_levelimposter_maps_impl(
     );
     let normalized = normalize_levelimposter_map_ids(map_ids)?;
 
-    let http = ProgressHttp::new(http()?, reporter.clone());
+    let http = ProgressHttp::new(http()?, Some(reporter));
     let downloads = download_levelimposter_maps(&http, &normalized)?;
 
     let arch = profile_arch(&profile_id)?;
@@ -6149,7 +6165,7 @@ fn add_mod_impl(profile_id: String, repo: String, arch: String) -> Result<Profil
         return Err("Among Us architecture changed. Review the selected file again.".into());
     }
     let (store, runtime) = profile_store_runtime(&profile_id)?;
-    let repo = resolver::parse_repo(&repo).ok_or("invalid repo or URL")?;
+    let repo = release_repo(&repo).ok_or("invalid repo or URL")?;
     let catalog = catalog()?;
     let root_entry = catalog_entry_for(&catalog, &repo).cloned();
     let (ordered, requirements) = match root_entry.as_ref() {
@@ -6345,8 +6361,8 @@ fn set_mod_version_impl(
         let repo = existing
             .repo
             .as_deref()
-            .and_then(resolver::parse_repo)
-            .or_else(|| resolver::parse_repo(&package_id))
+            .and_then(release_repo)
+            .or_else(|| release_repo(&package_id))
             .ok_or("cannot resolve source")?;
         let rules = catalog_entry_for(&catalog, &package_id)
             .map(|entry| entry.asset_rules.clone())
@@ -6448,8 +6464,8 @@ pub async fn check_mod_updates(profile_id: String, arch: String) -> Result<Updat
             let Some(repo) = installed
                 .repo
                 .as_deref()
-                .and_then(resolver::parse_repo)
-                .or_else(|| resolver::parse_repo(&installed.package_id))
+                .and_then(release_repo)
+                .or_else(|| release_repo(&installed.package_id))
             else {
                 continue;
             };
@@ -6550,7 +6566,7 @@ pub async fn apply_mod_updates(
                 .load(&profile_id)
                 .map_err(|error| error.to_string())?
                 .ok_or("profile not found")?;
-            let progress_http = ProgressHttp::new(http()?, reporter.clone());
+            let progress_http = ProgressHttp::new(http()?, Some(&reporter));
             for (index, update) in updates.iter().enumerate() {
                 let package_id = &update.package_id;
                 let position = record
@@ -6583,6 +6599,7 @@ pub async fn apply_mod_updates(
                 if !repo.eq_ignore_ascii_case(&update.repo) {
                     return Err("The mod repository changed. Review the update again.".into());
                 }
+                let repo = release_repo(&repo).ok_or("invalid repo or URL")?;
                 let rules = catalog_entry_for(&catalog, &existing.package_id)
                     .map(|entry| &entry.asset_rules);
                 reporter.stage(
@@ -6819,7 +6836,7 @@ fn apply_lobby_code_impl(
             return Err(format!("The lobby requests {id} more than once."));
         }
     }
-    let http = ProgressHttp::new(client()?, reporter.clone());
+    let http = ProgressHttp::new(client()?, Some(reporter));
     profile_transaction(&root, &id, |stage_root, stage_store| {
         let marker = stage_store
             .profile_dir(&id)
@@ -7330,6 +7347,7 @@ fn load_tou_package_bytes(
     arch: &str,
     store: Store,
     runtime: Runtime,
+    reporter: Option<&ProgressReporter>,
 ) -> Result<Vec<u8>, String> {
     let asset_name = installed
         .asset
@@ -7358,7 +7376,7 @@ fn load_tou_package_bytes(
     let rules = catalog_entry_for(&catalog, &repo)
         .map(|entry| entry.asset_rules.clone())
         .ok_or("Town of Us is missing its authoritative catalog rules")?;
-    let http = http()?;
+    let http = ProgressHttp::new(http()?, reporter);
     let resolved = selected_release_asset(
         &http,
         &repo,
@@ -7452,7 +7470,11 @@ fn cached_profile_ready(
         && loader::installed_version(&active).as_deref() == Some(desired))
 }
 
-fn cached_loader_pack(arch: &str, profile_root: &Path) -> Result<(PathBuf, String), String> {
+fn cached_loader_pack(
+    arch: &str,
+    profile_root: &Path,
+    reporter: Option<&ProgressReporter>,
+) -> Result<(PathBuf, String), String> {
     let version = managed_instance::preferred_loader_version(profile_root)?
         .unwrap_or_else(|| PINNED_LOADER_VERSION.to_string());
     let cache = loader::loader_cache_dir(&settings::cache_dir(), &version, arch)
@@ -7466,7 +7488,12 @@ fn cached_loader_pack(arch: &str, profile_root: &Path) -> Result<(PathBuf, Strin
         ));
     }
     let (_, url) = pinned_loader(arch)?;
-    let bytes = http()?.get_bytes(&url).map_err(|error| error.to_string())?;
+    let bytes = ProgressHttp::new(http()?, reporter)
+        .get_bytes(&url)
+        .map_err(|error| error.to_string())?;
+    if let Some(reporter) = reporter {
+        reporter.stage("installing", "Unpacking BepInEx");
+    }
     let root = loader::publish_pack_cache(&bytes, &cache).map_err(|error| error.to_string())?;
     Ok((root, version))
 }
@@ -7549,6 +7576,9 @@ fn prepare_profile_with_guard(
         });
         return Ok(warning);
     }
+    if let Some(reporter) = reporter {
+        reporter.stage("verifying", "Checking the original Among Us files");
+    }
     let source_record =
         managed_instance::source_for_rebuild(&instance, profile.game_build.as_deref())?;
     managed_instance::ensure_source_build_allows_launch(&source_record)?;
@@ -7569,17 +7599,21 @@ fn prepare_profile_with_guard(
     let shadowed_plugin_files = tou_shadowed_plugin_files(&profile);
     let tou_package = active_tou
         .map(|installed| {
+            if let Some(reporter) = reporter {
+                reporter.stage("verifying", "Checking the Town of Us package");
+            }
             load_tou_package_bytes(
                 profile_id,
                 installed,
                 &source_arch,
                 instance.store,
                 instance.runtime,
+                reporter,
             )
         })
         .transpose()?;
     let loader_pack = if active_tou.is_none() {
-        Some(cached_loader_pack(&source_arch, &profile_root)?)
+        Some(cached_loader_pack(&source_arch, &profile_root, reporter)?)
     } else {
         None
     };
@@ -7591,8 +7625,22 @@ fn prepare_profile_with_guard(
         );
     }
     process_guard()?;
-    let stage = managed_instance::begin_workspace(&source_record, profile_id)?;
+    let stage = managed_instance::begin_workspace(
+        &source_record,
+        profile_id,
+        workspace_progress(reporter),
+    )?;
     let result = (|| {
+        if let Some(reporter) = reporter {
+            reporter.stage(
+                "installing",
+                if tou_package.is_some() {
+                    "Installing Town of Us and its bundled loader"
+                } else {
+                    "Installing BepInEx in the profile"
+                },
+            );
+        }
         if let Some(bytes) = tou_package.as_deref() {
             loader::install_tou_package(
                 bytes,
@@ -7609,6 +7657,9 @@ fn prepare_profile_with_guard(
                 .as_ref()
                 .ok_or("BepInEx loader package is missing")?;
             loader::install_pack(pack_root, &stage, version).map_err(|error| error.to_string())?;
+        }
+        if let Some(reporter) = reporter {
+            reporter.stage("installing", "Applying profile mods, maps and settings");
         }
         loader::sync_profile_plugins_shadowing(
             &profiles_root,
@@ -7665,6 +7716,7 @@ fn prepare_profile_with_guard(
 fn prepare_vanilla(
     game_path: &str,
     workspace_id: &str,
+    reporter: &ProgressReporter,
 ) -> Result<(PathBuf, settings::GameInstance), String> {
     workspace_is_stopped(workspace_id)?;
     managed_instance::migrate_direct_source_storage()?;
@@ -7680,7 +7732,12 @@ fn prepare_vanilla(
     if managed_instance::active_matches(&source, "_vanilla", &revision, &revision, workspace_id)? {
         managed_instance::ensure_source_build_allows_launch(&source)?;
     } else {
-        let stage = managed_instance::begin_workspace(&source, workspace_id)?;
+        let stage = managed_instance::begin_workspace(
+            &source,
+            workspace_id,
+            workspace_progress(Some(reporter)),
+        )?;
+        reporter.stage("finalizing", "Publishing the private vanilla workspace");
         let result = workspace_is_stopped(workspace_id)
             .and_then(|_| ensure_plugins_reviewed(workspace_id))
             .and_then(|_| {
@@ -8194,7 +8251,7 @@ pub async fn launch_vanilla(
             "preparing",
             "Creating or validating the private vanilla workspace",
         );
-        let (game_dir, instance) = prepare_vanilla(&game_path, &profile_id)?;
+        let (game_dir, instance) = prepare_vanilla(&game_path, &profile_id, &reporter)?;
         workspace_is_stopped(&profile_id)?;
         reporter.stage(
             "finalizing",
@@ -10154,6 +10211,25 @@ mod tests {
     }
 
     #[test]
+    fn renamed_repo_preserves_existing_profiles_and_only_replaces_the_original_identity() {
+        let id = "astra1dev/AUnlocker";
+        let current = "AstralKitsune/AUnlocker";
+        let mut stale = bundled_catalog();
+        let entry = stale.mods.iter_mut().find(|entry| entry.id == id).unwrap();
+        entry.repo = Some(id.into());
+        let mut item = catalog_item(entry.clone());
+        apply_bundled_display_policy(std::slice::from_mut(&mut item));
+        apply_bundled_install_policy(&mut stale);
+        assert_eq!(item.repo, current);
+        assert_eq!(stale.get(id).unwrap().repo.as_deref(), Some(current));
+        assert_eq!(release_repo(id).as_deref(), Some(current));
+        assert_eq!(catalog_entry_for(&stale, current).unwrap().id, id);
+        item.repo = "Unrelated/AUnlocker".into();
+        apply_bundled_display_policy(std::slice::from_mut(&mut item));
+        assert_eq!(item.repo, "Unrelated/AUnlocker");
+    }
+
+    #[test]
     fn bundled_install_policy_overrides_stale_town_of_us_policy() {
         let mut stale = parse(
             r#"{"schema":1,"mods":[{"id":"NuclearPowered/Reactor","name":"Reactor","summary":"","repo":"NuclearPowered/Reactor","tags":[],"trust":"trusted","dependencies":[],"assetRules":{}},{"id":"AU-Avengers/TOU-Mira","name":"Town of Us - Mira","summary":"stale","repo":"AU-Avengers/TOU-Mira","tags":[],"trust":"trusted","dependencies":["NuclearPowered/Reactor"],"assetRules":{"perArch":{},"dllName":"Wrong.dll","bundlesLoader":false}}]}"#,
@@ -11004,6 +11080,54 @@ mod tests {
     }
 
     #[test]
+    fn rate_limited_release_history_keeps_older_compatible_files_and_ignores_foreign_sources() {
+        struct Limited(u16);
+
+        impl Http for Limited {
+            fn get_text(&self, url: &str) -> Result<String, resolver::ResolveError> {
+                if url.starts_with("https://api.github.com/") {
+                    return Err(resolver::ResolveError::HttpStatus(self.0));
+                }
+                let repo = "AU-Avengers/TOU-Mira";
+                if let Some(page) = url.split_once("?page=").map(|(_, page)| page) {
+                    let (version, next) = match page {
+                        "1" => ("new", r#"<a rel="next">Next</a>"#),
+                        "2" => ("older", ""),
+                        _ => panic!("Requested a page past the end: {page}"),
+                    };
+                    return Ok(format!(
+                        r#"<include-fragment src="https://github.com/Other/TOU-Mira/releases/expanded_assets/foreign"></include-fragment>
+                           <include-fragment src="https://github.com/{repo}/releases/expanded_assets/{version}"></include-fragment>{next}"#
+                    ));
+                }
+                let tag = url.rsplit('/').next().unwrap();
+                Ok(format!(
+                    r#"<a href="/{repo}/releases/download/{tag}/TouMira-{tag}-x86-steam-itch.zip">Download</a>"#
+                ))
+            }
+
+            fn get_bytes(&self, _: &str) -> Result<Vec<u8>, resolver::ResolveError> {
+                panic!("Browsing release history must not download a package")
+            }
+        }
+
+        for status in [403, 429] {
+            let releases = fetch_releases_bounded(&Limited(status), TOU_MIRA_ID, 50).unwrap();
+            let options = install_options_for_profile(
+                releases,
+                TOU_MIRA_ID,
+                &default_rules(),
+                "x86",
+                Store::Steam,
+                Runtime::Native,
+            )
+            .unwrap();
+            assert_eq!(options.len(), 2);
+            assert_eq!(options[1].asset_name, "TouMira-older-x86-steam-itch.zip");
+        }
+    }
+
+    #[test]
     fn operation_progress_channel_uses_frontend_contract() {
         let (sender, receiver) = std::sync::mpsc::channel::<serde_json::Value>();
         let channel = Channel::new(move |body| {
@@ -11015,7 +11139,7 @@ mod tests {
         let reporter = ProgressReporter::new(channel);
 
         reporter.stage("preparing", "Checking profile");
-        reporter.download("Downloading Reactor.dll", 64, Some(128));
+        reporter.transfer("downloading", "Downloading Reactor.dll", 64, Some(128));
 
         let events: Vec<_> = receiver.try_iter().collect();
         assert_eq!(events.len(), 2);
@@ -11188,10 +11312,27 @@ mod tests {
         let (source, fingerprint) = disposable_game(&root);
         let game = source.to_str().unwrap();
         let profile = "profile-1";
-        let prepare = |force| prepare_profile_with_guard(game, profile, None, force, || Ok(()));
+        let (sender, receiver) = std::sync::mpsc::channel::<serde_json::Value>();
+        let reporter = ProgressReporter::new(Channel::new(move |body| {
+            sender.send(body.deserialize().unwrap()).unwrap();
+            Ok(())
+        }));
+        let prepare =
+            |force| prepare_profile_with_guard(game, profile, Some(&reporter), force, || Ok(()));
         let start = Instant::now();
         prepare(false).unwrap();
         let first = start.elapsed();
+        let mut stages = receiver.try_iter();
+        for phase in ["copying", "verifying"] {
+            let start = stages.find(|event| event["phase"] == phase).unwrap();
+            let total = start["bytesTotal"].as_u64().unwrap();
+            assert!(total > 0);
+            assert_eq!(start["bytesReceived"], 0);
+            assert!(stages.any(|event| event["phase"] == phase && event["bytesReceived"] == total));
+        }
+        assert!(stages.any(|event| event["phase"] == "installing"
+            && event["message"].as_str().unwrap().contains("BepInEx")));
+        assert!(stages.any(|event| event["phase"] == "finalizing"));
         let active = managed_instance::workspace_game_dir(profile).unwrap();
         let before = fs::metadata(active.join(process::GAME_EXE))
             .unwrap()
@@ -12077,6 +12218,7 @@ mod tests {
                 &arch,
                 instance.store,
                 instance.runtime,
+                None,
             )
             .unwrap();
             let mut archive = zip::ZipArchive::new(Cursor::new(package)).unwrap();

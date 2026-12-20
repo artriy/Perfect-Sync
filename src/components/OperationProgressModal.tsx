@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import { CircleNotch, Clock, DownloadSimple } from "@phosphor-icons/react";
+import { CircleNotch, Clock } from "@phosphor-icons/react";
 import type { OperationProgress } from "../lib/types";
 import { useModalFocus } from "../lib/useModalFocus";
 
@@ -11,6 +11,7 @@ export interface OperationActivity extends OperationProgress {
   scope: OperationScope;
   title: string;
   startedAt: number;
+  reportedAt: number;
 }
 
 interface OperationProgressModalProps {
@@ -22,6 +23,8 @@ const PHASE_LABELS: Record<OperationProgress["phase"], string> = {
   resolving: "Finding releases",
   downloading: "Downloading",
   copying: "Copying files",
+  verifying: "Verifying files",
+  installing: "Installing",
   finalizing: "Finishing",
 };
 
@@ -51,12 +54,9 @@ export function OperationProgressModal({ activity }: OperationProgressModalProps
 
   const bytesReceived = activity?.bytesReceived ?? 0;
   const bytesTotal = activity?.bytesTotal ?? 0;
-  const hasByteTotal = bytesTotal > 0;
-  const percentage = hasByteTotal
-    ? bytesReceived >= bytesTotal
-      ? 100
-      : Math.max(0, Math.floor((bytesReceived / bytesTotal) * 100))
-    : null;
+  const fraction = bytesTotal > 0 ? Math.min(1, bytesReceived / bytesTotal) : null;
+  const percentage = fraction === null ? null : Math.floor(fraction * 100);
+  const quietFor = activity ? now - activity.reportedAt : 0;
 
   return (
     <AnimatePresence>
@@ -87,16 +87,15 @@ export function OperationProgressModal({ activity }: OperationProgressModalProps
           >
             <header className="flex min-w-0 items-center gap-4 border-b border-line pb-4">
               <div className="grid size-10 shrink-0 place-items-center">
-                {activity.phase === "downloading" ? (
-                  <DownloadSimple size={23} weight="bold" aria-hidden="true" />
-                ) : (
-                  <CircleNotch size={23} weight="bold" className={reduce ? "" : "animate-spin"} aria-hidden="true" />
-                )}
+                <CircleNotch size={26} weight="bold" className="motion-safe:animate-spin" aria-hidden="true" />
               </div>
 
               <div className="min-w-0 flex-1">
                 <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1">
-                  <span className="text-[15px] text-ink-dim">{PHASE_LABELS[activity.phase]}</span>
+                  <span className="text-[15px] text-ink-dim">
+                    {PHASE_LABELS[activity.phase]}
+                    {reduce && <span aria-hidden="true" className="inline-block w-4">{".".repeat(1 + Math.floor(now / 1000) % 3)}</span>}
+                  </span>
                   <span className="flex shrink-0 items-center gap-1.5 text-[14px] text-ink-muted tabular-nums" aria-label={`${formatElapsed(now - activity.startedAt)} elapsed`}>
                     <Clock size={13} aria-hidden="true" /> {formatElapsed(now - activity.startedAt)}
                   </span>
@@ -113,40 +112,33 @@ export function OperationProgressModal({ activity }: OperationProgressModalProps
               </p>
 
               <div
-                className="relative mt-4 h-1.5 overflow-hidden rounded-lg bg-control"
+                className="operation-track relative isolate mt-4 h-2 overflow-hidden rounded-lg bg-control"
                 role="progressbar"
                 aria-label={activity.message}
                 aria-valuemin={0}
-                aria-valuemax={hasByteTotal ? 100 : undefined}
+                aria-valuemax={percentage === null ? undefined : 100}
                 aria-valuenow={percentage ?? undefined}
-                aria-valuetext={percentage === null ? PHASE_LABELS[activity.phase] : `${percentage}% of this transfer`}
+                aria-valuetext={percentage === null ? PHASE_LABELS[activity.phase] : `${percentage}% of this step`}
               >
-                {percentage === null ? (
-                  <motion.div
-                    aria-hidden="true"
-                    className="absolute inset-y-0 w-[42%] bg-accent"
-                    initial={{ x: "-110%" }}
-                    animate={reduce ? { x: "70%" } : { x: ["-110%", "245%"] }}
-                    transition={reduce ? { duration: 0.01 } : { duration: 1.35, repeat: Infinity, ease: [0.65, 0, 0.35, 1] }}
-                  />
-                ) : (
+                {fraction !== null && (
                   <div
+                    key={activity.message}
                     aria-hidden="true"
-                    className="h-full bg-accent"
-                    style={{ width: `${percentage}%` }}
+                    className="h-full origin-left bg-accent motion-safe:transition-transform motion-safe:duration-100 motion-safe:ease-linear"
+                    style={{ transform: `scaleX(${fraction})` }}
                   />
                 )}
+                <div aria-hidden="true" className="operation-sweep absolute inset-y-0 left-0 w-1/4 rounded-full bg-accent" />
               </div>
 
-              <div className="mt-2 flex min-h-5 items-center justify-between gap-4 text-[14px] text-ink-muted tabular-nums">
-                {activity.bytesReceived !== undefined ? (
+              <div className="mt-2 flex min-h-5 flex-wrap items-center gap-x-3 gap-y-1 text-[14px] text-ink-muted tabular-nums">
+                {activity.bytesReceived !== undefined && (
                   <span>
                     {formatBytes(activity.bytesReceived)}{activity.bytesTotal ? ` / ${formatBytes(activity.bytesTotal)}` : " received"}
                   </span>
-                ) : (
-                  <span />
                 )}
-                <span>{percentage === null ? "Still working" : `${percentage}%`}</span>
+                {quietFor >= 3000 && <span>Last update {formatElapsed(quietFor)} ago</span>}
+                <span className="ml-auto font-semibold text-ink">{percentage === null ? "In progress" : `${percentage}%`}</span>
               </div>
             </div>
 

@@ -27,6 +27,7 @@ interface OptionState {
   approved?: boolean;
   loading?: boolean;
   fullyLoaded?: boolean;
+  olderFiles?: number;
   error?: string;
 }
 
@@ -73,6 +74,7 @@ async function loadOptions(row: ReviewRow, profileId: string, previous?: OptionS
       chosen,
       fullyLoaded,
       approved: !!previous?.approved && chosen?.size === previous.chosen?.size,
+      olderFiles: previous?.options.length ? Math.max(0, options.length - previous.options.length) : undefined,
     };
   } catch (reason: unknown) {
     return {
@@ -336,6 +338,11 @@ function InstallReview({
                               </div>
                             )}
                             {state.error && <p className="text-sm text-danger" role="alert">{state.options.length ? "Could not load older versions: " : ""}{state.error}</p>}
+                            {state.olderFiles !== undefined && !state.error && !state.loading && (
+                              <p role="status" className="text-sm text-ink-dim">
+                                {state.olderFiles ? "Older files are available under Version." : "No older compatible files for this game."}
+                              </p>
+                            )}
                             {(!state.fullyLoaded || state.error) && (
                               <button
                                 type="button"

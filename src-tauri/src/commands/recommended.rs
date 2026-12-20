@@ -83,7 +83,7 @@ pub async fn install_recommended(
                             .into(),
                     ));
                 }
-                let client = ProgressHttp::new(http()?, reporter.clone());
+                let client = ProgressHttp::new(http()?, Some(&reporter));
                 let install = InstallContext {
                     stage_root: stage,
                     profile_id: &profile_id,
@@ -558,7 +558,7 @@ mod tests {
             ("artriy/Perfect-Comms", "artriy/Perfect-Comms"),
             (REACTOR, "Other/Reactor"),
             (REACTOR, "https://github.com/NuclearPowered/Reactor"),
-            ("astra1dev/AUnlocker", "astra1dev/AUnlocker"),
+            ("astra1dev/AUnlocker", "AstralKitsune/AUnlocker"),
         ] {
             assert!(matches!(
                 trusted_entry(&catalog, id, Some(repo)),

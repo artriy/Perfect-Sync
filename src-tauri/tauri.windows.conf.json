@@ -1,0 +1,7 @@
+{
+  "bundle": {
+    "resources": {
+      "icons/icon.ico": "PerfectSync.ico"
+    }
+  }
+}

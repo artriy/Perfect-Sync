@@ -354,16 +354,16 @@ export function App() {
   ): Promise<T> => {
     if (!beginOperation()) throw OPERATION_BUSY;
     const id = ++operationActivityId.current;
+    const operation = { id, scope: descriptor.scope, title: descriptor.title, startedAt: Date.now() };
     setOperationActivity({
-      id,
-      scope: descriptor.scope,
-      title: descriptor.title,
+      ...operation,
       phase: "preparing",
       message: descriptor.message,
-      startedAt: Date.now(),
+      reportedAt: operation.startedAt,
     });
     const report = (progress: OperationProgress) => {
-      setOperationActivity((current) => current?.id === id ? { ...current, bytesTotal: undefined, bytesReceived: undefined, ...progress } : current);
+      const reportedAt = Date.now();
+      setOperationActivity((current) => current?.id === id ? { ...operation, ...progress, reportedAt } : current);
     };
     try {
       return await action(report);
@@ -1901,12 +1901,12 @@ export function App() {
               report,
             );
             patchProfile(savedProfile);
-            report({ phase: "finalizing", message: "Preparing Town of Us in the managed copy" });
+            report({ phase: "preparing", message: "Preparing Town of Us in the managed copy" });
             const warning = await syncAuthoritativeProfile(savedProfile, selectedInstance, report);
             if (warning) throw new Error(warning);
           }
           if (selection?.kind === "bepinex" && selectedInstance) {
-            report({ phase: "finalizing", message: "Installing BepInEx into the direct profile instance" });
+            report({ phase: "preparing", message: "Preparing the profile for BepInEx" });
             const warning = await bridge.ensureLoader(
               selectedInstance.path,
               savedProfile.id,

@@ -11,8 +11,9 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::io::{Read, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, thiserror::Error)]
 pub enum ResolveError {
@@ -282,6 +283,7 @@ struct CachedTextResponse {
 struct MetadataCache {
     state: Mutex<MetadataCacheState>,
     ready: Condvar,
+    github_api_reset: AtomicU64,
 }
 
 const MAX_DOWNLOAD: u64 = 300 * 1024 * 1024;
@@ -373,12 +375,27 @@ impl UreqHttp {
     }
 
     fn call_method(&self, method: &str, url: &str) -> Result<ureq::Response, ResolveError> {
-        self.request(method, url)?
-            .call()
-            .map_err(|error| match error {
-                ureq::Error::Status(status, _) => ResolveError::HttpStatus(status),
-                ureq::Error::Transport(error) => ResolveError::Http(error.to_string()),
-            })
+        let github_api = url.starts_with("https://api.github.com/");
+        let now = || {
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_secs()
+        };
+        if github_api && self.metadata_cache.github_api_reset.load(Ordering::Relaxed) > now() {
+            return Err(ResolveError::HttpStatus(429));
+        }
+        let response = match self.request(method, url)?.call() {
+            Ok(response) | Err(ureq::Error::Status(_, response)) => response,
+            Err(error) => return Err(ResolveError::Http(error.to_string())),
+        };
+        if github_api {
+            self.metadata_cache.observe_github_limit(&response, now());
+        }
+        if response.status() >= 400 {
+            return Err(ResolveError::HttpStatus(response.status()));
+        }
+        Ok(response)
     }
 
     fn call(&self, url: &str) -> Result<ureq::Response, ResolveError> {
@@ -413,6 +430,24 @@ impl UreqHttp {
 }
 
 impl MetadataCache {
+    fn observe_github_limit(&self, response: &ureq::Response, now: u64) {
+        let seconds = |name| response.header(name).and_then(|s| s.parse::<u64>().ok());
+        let mut reset = 0;
+        if response.header("x-ratelimit-remaining") == Some("0") {
+            reset = seconds("x-ratelimit-reset").unwrap_or(now + 60);
+        }
+        if matches!(response.status(), 403 | 429) {
+            if let Some(delay) = seconds("retry-after") {
+                reset = reset.max(now.saturating_add(delay));
+            } else if response.status() == 429 && reset == 0 {
+                reset = now + 60;
+            }
+        }
+        if reset > now {
+            self.github_api_reset.fetch_max(reset, Ordering::Relaxed);
+        }
+    }
+
     fn get_or_fetch(
         &self,
         url: &str,
@@ -770,14 +805,34 @@ fn release_tag_from_response(repo: &str, response: &TextResponse) -> Option<Stri
     })
 }
 
+fn release_asset_name(repo: &str, tag: &str, url: &str) -> Result<Option<String>, ResolveError> {
+    let parsed = parsed_https_url(url)?;
+    if parsed.host_str() != Some("github.com") || parsed.port().is_some() {
+        return Ok(None);
+    }
+    let (owner, name) = repo
+        .split_once('/')
+        .ok_or_else(|| ResolveError::InvalidRepo(repo.to_string()))?;
+    let mut path = parsed
+        .path_segments()
+        .ok_or_else(|| ResolveError::Parse("release asset URL has no path".into()))?;
+    if !path.next().is_some_and(|s| s.eq_ignore_ascii_case(owner))
+        || !path.next().is_some_and(|s| s.eq_ignore_ascii_case(name))
+        || path.next() != Some("releases")
+        || path.next() != Some("download")
+        || decoded_segment(path.next().unwrap_or_default())? != tag
+    {
+        return Ok(None);
+    }
+    let file = decoded_segment(path.next().unwrap_or_default())?;
+    Ok((!file.is_empty() && path.next().is_none()).then_some(file))
+}
+
 fn parse_expanded_assets(repo: &str, tag: &str, html: &str) -> Result<Vec<Asset>, ResolveError> {
     let link_pattern = Regex::new(r#"href="([^"]*/releases/download/[^"]+)""#)
         .map_err(|error| ResolveError::Parse(error.to_string()))?;
     let digest_pattern = Regex::new(r#"sha256:[^"'<>\s]*"#)
         .map_err(|error| ResolveError::Parse(error.to_string()))?;
-    let (owner, name) = repo
-        .split_once('/')
-        .ok_or_else(|| ResolveError::InvalidRepo(repo.to_string()))?;
     let mut seen = HashSet::new();
     let mut assets = Vec::new();
 
@@ -788,30 +843,9 @@ fn parse_expanded_assets(repo: &str, tag: &str, html: &str) -> Result<Vec<Asset>
         } else {
             format!("https://github.com{href}")
         };
-        let parsed = parsed_https_url(&absolute)?;
-        if !parsed
-            .host_str()
-            .is_some_and(|host| host.eq_ignore_ascii_case("github.com"))
-        {
+        let Some(asset_name) = release_asset_name(repo, tag, &absolute)? else {
             continue;
-        }
-        let segments: Vec<&str> = parsed
-            .path_segments()
-            .ok_or_else(|| ResolveError::Parse("release asset URL has no path".into()))?
-            .collect();
-        if segments.len() != 6
-            || !segments[0].eq_ignore_ascii_case(owner)
-            || !segments[1].eq_ignore_ascii_case(name)
-            || segments[2] != "releases"
-            || segments[3] != "download"
-            || decoded_segment(segments[4])? != tag
-        {
-            continue;
-        }
-        let asset_name = decoded_segment(segments[5])?;
-        if asset_name.is_empty() {
-            continue;
-        }
+        };
         if !seen.insert(asset_name.to_ascii_lowercase()) {
             return Err(ResolveError::NoAsset(format!(
                 "{repo} release {tag} has conflicting asset names for {asset_name}"
@@ -1021,14 +1055,47 @@ fn no_asset_err(repo: &str, rel: &Release) -> ResolveError {
     }
 }
 
-/// List a repo's recent release tags from its API-free Atom feed.
 pub fn fetch_release_tags(
     http: &dyn Http,
     repo: &str,
     per_page: u32,
 ) -> Result<Vec<String>, ResolveError> {
     let repo = canonical_repo(repo)?;
-    fetch_release_tags_with_freshness(http, &repo, per_page, false)
+    if per_page <= 10 {
+        return fetch_release_tags_with_freshness(http, &repo, per_page, false);
+    }
+    if per_page > 100 {
+        return Err(ResolveError::Parse("release limit exceeds 100".into()));
+    }
+    let pattern = Regex::new(&format!(
+        r#"<include-fragment\b[^>]*\bsrc="https://github\.com/(?i:{})/releases/expanded_assets/([^"?#]+)""#,
+        regex::escape(&repo)
+    ))
+    .map_err(|error| ResolveError::Parse(error.to_string()))?;
+    let mut tags = Vec::new();
+    for page in 1..=per_page.div_ceil(10) {
+        let html = http.get_text(&format!("https://github.com/{repo}/releases?page={page}"))?;
+        let before = tags.len();
+        for capture in pattern.captures_iter(&html) {
+            let tag = decoded_segment(&capture[1])?;
+            validate_tag(&tag)?;
+            if !tags.contains(&tag) {
+                tags.push(tag);
+                if tags.len() == per_page as usize {
+                    return Ok(tags);
+                }
+            }
+        }
+        if tags.len() == before {
+            return Err(ResolveError::NoRelease(format!(
+                "GitHub did not return release files for {repo} on page {page}."
+            )));
+        }
+        if !html.contains(r#"rel="next""#) {
+            break;
+        }
+    }
+    Ok(tags)
 }
 
 fn fetch_release_tags_with_freshness(
@@ -1070,17 +1137,37 @@ fn fetch_release_tags_with_freshness(
     Ok(tags)
 }
 
-/// List a repo's recent releases from its API-free Atom feed.
 pub fn fetch_releases(
     http: &dyn Http,
     repo: &str,
     per_page: u32,
 ) -> Result<Vec<Release>, ResolveError> {
     let repo = canonical_repo(repo)?;
-    fetch_release_tags(http, &repo, per_page)?
-        .into_iter()
-        .map(|tag| fetch_expanded_release(http, &repo, &tag, false))
-        .collect()
+    if !(1..=100).contains(&per_page) {
+        return Err(ResolveError::Parse(
+            "per_page must be between 1 and 100".into(),
+        ));
+    }
+    let url = format!("https://api.github.com/repos/{repo}/releases?per_page=100");
+    let mut releases: Vec<Release> = serde_json::from_str(&http.get_text(&url)?)
+        .map_err(|error| ResolveError::Parse(error.to_string()))?;
+    releases.retain(|release| !release.draft);
+    releases.truncate(per_page as usize);
+    for release in &releases {
+        validate_tag(&release.tag)?;
+        let mut seen = HashSet::new();
+        for asset in &release.assets {
+            if release_asset_name(&repo, &release.tag, &asset.url)?.as_deref() != Some(&asset.name)
+                || !seen.insert(asset.name.to_ascii_lowercase())
+            {
+                return Err(ResolveError::NoAsset(format!(
+                    "GitHub returned an unexpected or duplicate file for {repo} {}: {}",
+                    release.tag, asset.name
+                )));
+            }
+        }
+    }
+    Ok(releases)
 }
 
 #[cfg(test)]
@@ -1144,6 +1231,52 @@ mod tests {
             assets,
             draft: false,
             prerelease: false,
+        }
+    }
+
+    #[test]
+    fn release_history_fetches_sizes_and_older_tags_together_without_drafts_or_probes() {
+        let releases: Vec<_> = (0..=15)
+            .map(|i| {
+                serde_json::json!({
+                    "tag_name": format!("v{i}"),
+                    "draft": i == 0,
+                    "prerelease": i == 1,
+                    "assets": [{"name":"Mod.dll", "size":1234,
+                        "browser_download_url":format!("https://github.com/A/Repo/releases/download/v{i}/Mod.dll")}]
+                })
+            })
+            .collect();
+        let http = RecordingHttp {
+            status: 200,
+            body: serde_json::to_string(&releases).unwrap(),
+            urls: RefCell::new(Vec::new()),
+        };
+        let history = fetch_releases(&http, "A/Repo", 12).unwrap();
+        assert!(history[0].prerelease);
+        assert_eq!(history[0].tag, "v1");
+        assert_eq!(history.last().unwrap().tag, "v12");
+        assert_eq!(history[11].assets[0].size.bytes(), 1234);
+        assert_eq!(http.urls.borrow().len(), 1);
+        assert_eq!(fetch_releases(&http, "A/Repo", 10).unwrap(), history[..10]);
+    }
+
+    #[test]
+    fn history_rejects_assets_that_do_not_belong_to_the_selected_repo_tag_and_file() {
+        for path in [
+            "Other/Repo/releases/download/v1/Mod.dll",
+            "A/Repo/releases/download/V1/Mod.dll",
+            "A/Repo/releases/download/v1/Other.dll",
+        ] {
+            let http = MockHttp {
+                body: format!(
+                    r#"[{{"tag_name":"v1","assets":[{{"name":"Mod.dll","size":50,"browser_download_url":"https://github.com/{path}"}}]}}]"#
+                ),
+            };
+            assert!(matches!(
+                fetch_releases(&http, "A/Repo", 10),
+                Err(ResolveError::NoAsset(_))
+            ));
         }
     }
 
@@ -1356,6 +1489,39 @@ mod tests {
         let release = fetch_latest_release(&http, "A/Repo").unwrap();
         assert_eq!(release.tag, "beta");
         assert!(release.prerelease);
+    }
+
+    #[test]
+    fn rate_limits_pause_new_api_requests_but_keep_cached_history_available() {
+        let http = UreqHttp::new(None);
+        let url = "https://api.github.com/repos/A/Repo/releases?per_page=100";
+        http.metadata_cache
+            .get_or_fetch(url, None, || {
+                Ok(TextResponse {
+                    final_url: url.into(),
+                    body: r#"[{"tag_name":"v1"}]"#.into(),
+                })
+            })
+            .unwrap();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        for headers in [
+            "429 Too Many Requests\r\nRetry-After: 120".to_string(),
+            format!(
+                "403 Forbidden\r\nX-RateLimit-Remaining: 0\r\nX-RateLimit-Reset: {}",
+                now + 300
+            ),
+        ] {
+            let response = format!("HTTP/1.1 {headers}\r\n\r\n").parse().unwrap();
+            http.metadata_cache.observe_github_limit(&response, now);
+            assert_eq!(fetch_releases(&http, "A/Repo", 10).unwrap()[0].tag, "v1");
+            assert!(matches!(
+                http.get_text_with_url_fresh(url),
+                Err(ResolveError::HttpStatus(429))
+            ));
+        }
     }
 
     #[test]

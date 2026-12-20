@@ -278,6 +278,38 @@ html[data-input-modality="pointer"] .ring-focus:focus {
   }
 }
 
+@keyframes operation-sweep {
+  to { transform: translateX(300%); }
+}
+
+.operation-sweep {
+  animation: operation-sweep 1.15s ease-in-out infinite alternate;
+}
+
+.operation-track[aria-valuenow] .operation-sweep {
+  background: linear-gradient(90deg, transparent, #aaa, transparent);
+  mix-blend-mode: difference;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .operation-sweep { display: none; }
+
+  .operation-track:not([aria-valuenow]) {
+    background: repeating-linear-gradient(120deg, var(--color-control) 0 6px, var(--color-ink-muted) 6px 9px);
+  }
+}
+
+@media (forced-colors: active) {
+  .operation-track {
+    forced-color-adjust: none;
+    background: Canvas;
+    outline: 1px solid CanvasText;
+  }
+
+  .operation-track > div { background: Highlight; }
+  .operation-track[aria-valuenow] .operation-sweep { background: CanvasText; }
+}
+
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after {
     animation-duration: 0.001ms !important;

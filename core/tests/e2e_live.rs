@@ -14,6 +14,26 @@ use std::path::Path;
 
 const BUNDLED_CATALOG: &str = include_str!("../../catalog/catalog.json");
 
+#[test]
+#[ignore]
+fn live_release_history_includes_older_mira_packs_and_aunlocker_files() {
+    let http = resolver::UreqHttp::new(None);
+    let history = resolver::fetch_releases(&http, "AU-Avengers/TOU-Mira", 50).unwrap();
+    let old_pack = history.iter().skip(10).find_map(|release| {
+        tou_cosmetics::select_release_asset(release, "x86", Store::Steam, Runtime::Native).unwrap()
+    });
+    assert!(old_pack.unwrap().size.bytes() > 0);
+    let catalog = catalog::parse(BUNDLED_CATALOG).unwrap();
+    let entry = catalog.get("astra1dev/AUnlocker").unwrap();
+    let repo = entry.repo.as_deref().unwrap();
+    let versions = resolver::fetch_releases(&http, repo, 50).unwrap();
+    let latest = &versions[0];
+    let exact = resolver::fetch_release_by_tag(&http, repo, &latest.tag).unwrap();
+    assert!(exact.assets.iter().any(|file| {
+        file.name.ends_with(".dll") && latest.assets.iter().any(|asset| asset.url == file.url)
+    }));
+}
+
 /// LIVE: resolve + download the BepInEx IL2CPP pack from GitHub (no Thunderstore)
 /// and install the Doorstop bootstrap + framework into a temp game + profile.
 #[test]

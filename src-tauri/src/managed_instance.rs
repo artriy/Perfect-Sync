@@ -323,7 +323,11 @@ fn sha256_bytes(bytes: &[u8]) -> String {
     hex_digest(Sha256::digest(bytes))
 }
 
-fn sha256_file(path: &Path, expected_size: Option<u64>) -> Result<String, String> {
+fn sha256_file(
+    path: &Path,
+    expected_size: Option<u64>,
+    mut on_chunk: impl FnMut(u64),
+) -> Result<String, String> {
     let metadata = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
     if is_reparse(&metadata) || !metadata.is_file() {
         return Err(format!("{} is not a regular non-link file", path.display()));
@@ -350,6 +354,7 @@ fn sha256_file(path: &Path, expected_size: Option<u64>) -> Result<String, String
             .filter(|total| *total <= metadata.len())
             .ok_or("managed file grew while it was hashed")?;
         hasher.update(&buffer[..count]);
+        on_chunk(count as u64);
     }
     let after = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
     if read != metadata.len()
@@ -471,7 +476,11 @@ fn require_exact_source(source: &Path) -> Result<(), String> {
     ))
 }
 
-fn copy_file_hashed(source: &Path, destination: &Path) -> Result<ManifestFile, String> {
+fn copy_file_hashed(
+    source: &Path,
+    destination: &Path,
+    on_chunk: impl FnMut(u64),
+) -> Result<ManifestFile, String> {
     let metadata = fs::symlink_metadata(source).map_err(|error| error.to_string())?;
     if is_reparse(&metadata) || !metadata.is_file() {
         return Err(format!(
@@ -483,7 +492,7 @@ fn copy_file_hashed(source: &Path, destination: &Path) -> Result<ManifestFile, S
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
     let input = File::open(source).map_err(|error| error.to_string())?;
-    write_hashed_copy(source, destination, metadata, input)
+    write_hashed_copy(source, destination, metadata, input, on_chunk)
 }
 
 fn write_hashed_copy(
@@ -491,6 +500,7 @@ fn write_hashed_copy(
     destination: &Path,
     metadata: fs::Metadata,
     mut input: impl Read,
+    mut on_chunk: impl FnMut(u64),
 ) -> Result<ManifestFile, String> {
     let mut output = OpenOptions::new()
         .create_new(true)
@@ -513,6 +523,7 @@ fn write_hashed_copy(
         output
             .write_all(&buffer[..count])
             .map_err(|error| error.to_string())?;
+        on_chunk(count as u64);
     }
     output.sync_all().map_err(|error| error.to_string())?;
     let final_metadata = fs::symlink_metadata(source).map_err(|error| error.to_string())?;
@@ -541,10 +552,14 @@ fn copy_source_tree(source: &Path, destination: &Path) -> Result<Vec<ManifestFil
         return Err("Among Us source must be a regular non-link directory".into());
     }
     fs::create_dir(destination).map_err(|error| error.to_string())?;
-    copy_into_directory(source, destination)
+    copy_into_directory(source, destination, |_| {})
 }
 
-fn copy_into_directory(source: &Path, destination: &Path) -> Result<Vec<ManifestFile>, String> {
+fn copy_into_directory(
+    source: &Path,
+    destination: &Path,
+    mut on_chunk: impl FnMut(u64),
+) -> Result<Vec<ManifestFile>, String> {
     let mut pending = vec![(
         source.to_path_buf(),
         destination.to_path_buf(),
@@ -581,7 +596,7 @@ fn copy_into_directory(source: &Path, destination: &Path) -> Result<Vec<Manifest
                 .checked_add(metadata.len())
                 .filter(|total| *total <= MAX_BYTES)
                 .ok_or("Among Us source exceeds the managed storage limit")?;
-            let mut copied = copy_file_hashed(&source_path, &target)?;
+            let mut copied = copy_file_hashed(&source_path, &target, &mut on_chunk)?;
             copied.path = portable;
             files.push(copied);
         }
@@ -768,7 +783,7 @@ fn preserve_workspace_changes(
         return Err("a preserved workspace already occupies the recovery path".into());
     }
     fs::rename(old, &preserved).map_err(|error| error.to_string())?;
-    if sha256_file(&preserved.join(INSTANCE_MARKER), None)? != marker_digest {
+    if sha256_file(&preserved.join(INSTANCE_MARKER), None, |_| {})? != marker_digest {
         return Err("workspace marker changed during publication".into());
     }
     verify_workspace_executable(&preserved, marker)?;
@@ -803,7 +818,7 @@ fn preserve_workspace_changes(
             };
             if metadata.is_file()
                 && metadata.len() == file.size
-                && sha256_file(&path, Some(file.size))? == file.sha256
+                && sha256_file(&path, Some(file.size), |_| {})? == file.sha256
             {
                 fs::remove_file(&path).map_err(|error| error.to_string())?;
                 for ancestor in path.ancestors().skip(1) {
@@ -1068,7 +1083,7 @@ pub fn record_source(instance: &GameInstance) -> Result<ManagedSource, String> {
     }
     settings::validate_source_location(&source)?;
     require_exact_source(&source)?;
-    let files = collect_tree(&source, false)?;
+    let files = collect_tree(&source, false, |_| {})?;
     if !files
         .iter()
         .any(|file| file.path.eq_ignore_ascii_case("Among Us.exe"))
@@ -1098,7 +1113,7 @@ pub fn record_source(instance: &GameInstance) -> Result<ManagedSource, String> {
         files,
     };
     require_exact_source(&source)?;
-    verify_source_fingerprint(&source, &record)?;
+    verify_source_fingerprint(&source, &record, |_| {})?;
     if game::exe_arch(&source.join("Among Us.exe")) != Some(instance.arch)
         || game::store_for_path(&source, instance.store) != instance.store
         || game::detect_build(&source) != instance.build
@@ -1130,7 +1145,7 @@ pub fn rebind_source_record(
     }
     settings::validate_source_location(&canonical)?;
     require_exact_source(&canonical)?;
-    verify_source_fingerprint(&canonical, &existing.record)?;
+    verify_source_fingerprint(&canonical, &existing.record, |_| {})?;
     let mut record = existing.record;
     if game::store_for_path(&canonical, record.store) != record.store {
         return Err("The moved Among Us source belongs to a different store".into());
@@ -1262,8 +1277,12 @@ fn exact_source_path(source: &ManagedSource) -> Result<PathBuf, String> {
     Ok(canonical)
 }
 
-fn verify_source_fingerprint(source: &Path, record: &SourceRecord) -> Result<(), String> {
-    let files = collect_tree(source, false)?;
+fn verify_source_fingerprint(
+    source: &Path,
+    record: &SourceRecord,
+    on_chunk: impl FnMut(u64),
+) -> Result<(), String> {
+    let files = collect_tree(source, false, on_chunk)?;
     let bytes = files
         .iter()
         .try_fold(0_u64, |total, file| {
@@ -1287,7 +1306,7 @@ fn verify_source_fingerprint(source: &Path, record: &SourceRecord) -> Result<(),
 
 pub fn ensure_exact_source_available(source: &ManagedSource) -> Result<(), String> {
     let source_path = exact_source_path(source)?;
-    verify_source_fingerprint(&source_path, &source.record)
+    verify_source_fingerprint(&source_path, &source.record, |_| {})
 }
 
 #[derive(Debug)]
@@ -1320,9 +1339,24 @@ impl WorkspaceStage {
     }
 }
 
+fn workspace_phase(
+    phase: &'static str,
+    message: &'static str,
+    total: u64,
+    mut progress: impl FnMut(&str, &str, u64, u64),
+) -> impl FnMut(u64) {
+    let mut completed = 0;
+    progress(phase, message, completed, total);
+    move |bytes| {
+        completed += bytes;
+        progress(phase, message, completed, total);
+    }
+}
+
 pub fn begin_workspace(
     source: &ManagedSource,
     workspace_id: &str,
+    mut progress: impl FnMut(&str, &str, u64, u64),
 ) -> Result<WorkspaceStage, String> {
     let source_dir = exact_source_path(source)?;
     let workspace = workspace_root(workspace_id)?;
@@ -1337,7 +1371,12 @@ pub fn begin_workspace(
         source_record_id: source_record_id(&source.record),
     };
     let result = (|| {
-        let copied_files = copy_into_directory(&source_dir, &stage)?;
+        let total = source.record.byte_count;
+        let copied_files = copy_into_directory(
+            &source_dir,
+            &stage,
+            workspace_phase("copying", "Copying Among Us files", total, &mut progress),
+        )?;
         let copied_bytes = copied_files
             .iter()
             .try_fold(0_u64, |total, file| {
@@ -1353,9 +1392,27 @@ pub fn begin_workspace(
         {
             return Err("The copied Among Us files do not match the selected source record".into());
         }
-        verify_source_fingerprint(&stage, &source.record)
-            .map_err(|_| "The staged Among Us copy failed fingerprint verification".to_string())?;
-        verify_source_fingerprint(&source_dir, &source.record)?;
+        verify_source_fingerprint(
+            &stage,
+            &source.record,
+            workspace_phase(
+                "verifying",
+                "Verifying the workspace copy",
+                total,
+                &mut progress,
+            ),
+        )
+        .map_err(|_| "The staged Among Us copy failed fingerprint verification".to_string())?;
+        verify_source_fingerprint(
+            &source_dir,
+            &source.record,
+            workspace_phase(
+                "verifying",
+                "Rechecking the original Among Us files",
+                total,
+                &mut progress,
+            ),
+        )?;
         Ok(())
     })();
     if let Err(error) = result {
@@ -1371,7 +1428,11 @@ pub fn discard_workspace(stage: &WorkspaceStage, workspace_id: &str) -> Result<(
     remove_tree(stage)
 }
 
-fn collect_tree(root: &Path, excluded_mutable: bool) -> Result<Vec<ManifestFile>, String> {
+fn collect_tree(
+    root: &Path,
+    excluded_mutable: bool,
+    mut on_chunk: impl FnMut(u64),
+) -> Result<Vec<ManifestFile>, String> {
     let metadata = fs::symlink_metadata(root).map_err(|error| error.to_string())?;
     if is_reparse(&metadata) || !metadata.is_dir() {
         return Err(format!("{} is not a regular directory", root.display()));
@@ -1414,7 +1475,7 @@ fn collect_tree(root: &Path, excluded_mutable: bool) -> Result<Vec<ManifestFile>
                 files.push(ManifestFile {
                     path: portable,
                     size: metadata.len(),
-                    sha256: sha256_file(&source, Some(metadata.len()))?,
+                    sha256: sha256_file(&source, Some(metadata.len()), &mut on_chunk)?,
                 });
             } else {
                 return Err(format!(
@@ -1486,7 +1547,7 @@ fn managed_delta(source_record: &SourceRecord, stage: &Path) -> Result<Vec<Manif
             if let Some(expected) = source_files.get(&key) {
                 seen_source.insert(key);
                 if metadata.len() != expected.size
-                    || sha256_file(&source, Some(expected.size))? != expected.sha256
+                    || sha256_file(&source, Some(expected.size), |_| {})? != expected.sha256
                 {
                     return Err(format!(
                         "source file was replaced while building the workspace: {}",
@@ -1498,7 +1559,7 @@ fn managed_delta(source_record: &SourceRecord, stage: &Path) -> Result<Vec<Manif
             managed.push(ManifestFile {
                 path: portable,
                 size: metadata.len(),
-                sha256: sha256_file(&source, Some(metadata.len()))?,
+                sha256: sha256_file(&source, Some(metadata.len()), |_| {})?,
             });
         }
     }
@@ -1544,8 +1605,8 @@ pub fn publish_workspace(
             fs::create_dir_all(&target).map_err(|error| error.to_string())?;
             let target = target.join(loader::UNMANAGED_QUARANTINE_DIR);
             let copied = copy_source_tree(&quarantine, &target)?;
-            if copied != collect_tree(&target, false)?
-                || copied != collect_tree(&quarantine, false)?
+            if copied != collect_tree(&target, false, |_| {})?
+                || copied != collect_tree(&quarantine, false, |_| {})?
             {
                 return Err(
                     "The plugin quarantine changed while copying. The previous workspace was kept."
@@ -1553,7 +1614,7 @@ pub fn publish_workspace(
                 );
             }
         }
-        let digest = sha256_file(&active.join(INSTANCE_MARKER), None)?;
+        let digest = sha256_file(&active.join(INSTANCE_MARKER), None, |_| {})?;
         Some((previous_source.record, previous, digest))
     } else {
         None
@@ -1630,7 +1691,7 @@ fn legacy_base_for_marker(marker: &LegacyWorkspaceMarker) -> Result<LegacyBase, 
     for expected in &legacy.record.files {
         let path = game.join(relative_path(&expected.path)?);
         check_managed_directory(path.parent().ok_or("legacy file has no parent")?)?;
-        if sha256_file(&path, Some(expected.size))? != expected.sha256 {
+        if sha256_file(&path, Some(expected.size), |_| {})? != expected.sha256 {
             return Err(format!("immutable base file changed: {}", expected.path));
         }
     }
@@ -1682,7 +1743,7 @@ fn validate_legacy_workspace(
         if is_reparse(&metadata)
             || !metadata.is_file()
             || metadata.len() != expected.size
-            || sha256_file(&path, Some(expected.size))? != expected.sha256
+            || sha256_file(&path, Some(expected.size), |_| {})? != expected.sha256
         {
             return Err(format!(
                 "legacy workspace source file does not match its verified base: {}",
@@ -1837,7 +1898,7 @@ fn owned_legacy_base(
             return Ok(false);
         }
     }
-    Ok(collect_tree(&root.join("game"), false)? == record.files)
+    Ok(collect_tree(&root.join("game"), false, |_| {})? == record.files)
 }
 
 fn all_bases_owned(sources: &[SourceRecord]) -> Result<bool, String> {
@@ -1942,7 +2003,7 @@ fn cleanup_obsolete_bases(sources: &[SourceRecord]) -> Result<bool, String> {
         {
             return Err("obsolete base storage failed canonical source containment checks".into());
         }
-        if verify_source_fingerprint(&canonical, source).is_err() {
+        if verify_source_fingerprint(&canonical, source, |_| {}).is_err() {
             return Ok(false);
         }
         verified_paths.push(canonical);
@@ -2288,7 +2349,7 @@ fn verified_managed_path(
     if is_reparse(&metadata)
         || !metadata.is_file()
         || metadata.len() != expected.size
-        || sha256_file(&path, Some(expected.size))? != expected.sha256
+        || sha256_file(&path, Some(expected.size), |_| {})? != expected.sha256
     {
         return Ok(None);
     }
@@ -2463,7 +2524,7 @@ pub fn active_matches(
         if is_reparse(&metadata)
             || !metadata.is_file()
             || metadata.len() != expected.size
-            || sha256_file(&path, Some(expected.size))? != expected.sha256
+            || sha256_file(&path, Some(expected.size), |_| {})? != expected.sha256
         {
             return Ok(false);
         }
@@ -2595,7 +2656,7 @@ pub fn profile_revisions(profile_root: &Path) -> Result<(String, String), String
     let mut material_revision = Sha256::new();
     let mut files = 0_usize;
     let mut bytes = 0_u64;
-    for file in collect_tree(profile_root, false)? {
+    for file in collect_tree(profile_root, false, |_| {})? {
         if file.path.eq_ignore_ascii_case("profile.json")
             || file.path.eq_ignore_ascii_case(PROFILE_REVISION_RECORD)
         {
@@ -2680,7 +2741,7 @@ fn config_manifest(root: &Path) -> Result<Option<Vec<ManifestFile>>, String> {
             manifest.push(ManifestFile {
                 path: safe_relative(&relative)?,
                 size: metadata.len(),
-                sha256: sha256_file(&path, Some(metadata.len()))?,
+                sha256: sha256_file(&path, Some(metadata.len()), |_| {})?,
             });
         }
     }
@@ -2741,7 +2802,7 @@ fn merge_config(
     let result = (|| {
         for (root, expected) in merged.values() {
             let relative = relative_path(&expected.path)?;
-            let copied = copy_file_hashed(&root.join(&relative), &stage.join(relative))?;
+            let copied = copy_file_hashed(&root.join(&relative), &stage.join(relative), |_| {})?;
             if copied.size != expected.size || copied.sha256 != expected.sha256 {
                 return Err(
                     "Profile configuration changed while copying. Retry after the game closes."
@@ -2879,6 +2940,7 @@ pub fn overlay_profile_config(profile_root: &Path, game_dir: &Path) -> Result<()
         copy_file_hashed(
             &source.join(profile::TOU_BUNDLE_MARKER),
             &target.join(profile::TOU_BUNDLE_MARKER),
+            |_| {},
         )?;
     }
     let source = source.join("config");
@@ -2939,7 +3001,7 @@ mod tests {
     }
 
     fn source_record(root: &Path, build: Option<&str>) -> SourceRecord {
-        let files = collect_tree(root, false).unwrap();
+        let files = collect_tree(root, false, |_| {}).unwrap();
         SourceRecord {
             schema: SOURCE_RECORD_SCHEMA,
             fingerprint: manifest_digest(&files).unwrap(),
@@ -3085,8 +3147,44 @@ mod tests {
         let copied = copy_source_tree(source.path(), &destination).unwrap();
 
         assert_eq!(copied, record.files);
-        verify_source_fingerprint(&destination, &record).unwrap();
-        verify_source_fingerprint(source.path(), &record).unwrap();
+        verify_source_fingerprint(&destination, &record, |_| {}).unwrap();
+        verify_source_fingerprint(source.path(), &record, |_| {}).unwrap();
+    }
+
+    #[test]
+    fn workspace_streams_copy_and_verification_progress_for_large_files() {
+        with_managed_root(|_| {
+            let game = game_tree();
+            let executable = fs::read(game.path().join("Among Us.exe")).unwrap();
+            let asset = "Among Us_Data/data.unity3d";
+            let contents = vec![0xa5; 2 * 1024 * 1024 + 17];
+            fs::write(game.path().join(asset), &contents).unwrap();
+            let source = record_source(&game_instance(game.path(), "source", None)).unwrap();
+            let expected_total = (executable.len() + contents.len()) as u64;
+            let mut events = Vec::new();
+            let stage = begin_workspace(&source, "crew", |phase, message, bytes, total| {
+                assert_eq!(total, expected_total);
+                assert!(!message.is_empty() && !message.contains(['/', '\\']));
+                events.push((phase.to_owned(), message.to_owned(), bytes));
+            })
+            .unwrap();
+
+            let mut passes = events.chunk_by(|left, right| left.1 == right.1);
+            for phase in ["copying", "verifying", "verifying"] {
+                let pass = passes.next().unwrap();
+                assert!(pass.iter().all(|event| event.0 == phase));
+                assert_eq!(pass[0].2, 0);
+                assert_eq!(pass.last().unwrap().2, expected_total);
+                assert!(pass.windows(2).all(|pair| pair[0].2 < pair[1].2));
+                assert!(pass.iter().any(|&(_, _, bytes)| {
+                    bytes > executable.len() as u64 && bytes < contents.len() as u64
+                }));
+            }
+            assert!(passes.next().is_none());
+            assert_eq!(fs::read(stage.join("Among Us.exe")).unwrap(), executable);
+            assert_eq!(fs::read(stage.join(asset)).unwrap(), contents);
+            discard_workspace(&stage, "crew").unwrap();
+        });
     }
 
     #[test]
@@ -3098,7 +3196,7 @@ mod tests {
         copy_source_tree(source.path(), &destination).unwrap();
         fs::write(destination.join("Among Us.exe"), b"changed").unwrap();
 
-        let error = verify_source_fingerprint(&destination, &record).unwrap_err();
+        let error = verify_source_fingerprint(&destination, &record, |_| {}).unwrap_err();
         assert!(error.contains("fingerprint changed"));
     }
 
@@ -3113,8 +3211,14 @@ mod tests {
         stream.read_exact(&mut first).unwrap();
         fs::write(&source, b"replacement game data").unwrap();
         let mixed = first.as_slice().chain(stream);
-        let error = write_hashed_copy(&source, &destination.path().join("data"), metadata, mixed)
-            .unwrap_err();
+        let error = write_hashed_copy(
+            &source,
+            &destination.path().join("data"),
+            metadata,
+            mixed,
+            |_| {},
+        )
+        .unwrap_err();
         assert!(error.contains("changed while it was copied"));
         assert_eq!(fs::read(source).unwrap(), b"replacement game data");
     }
@@ -3127,7 +3231,7 @@ mod tests {
         copy_source_tree(source.path(), &destination_parent.path().join("stage")).unwrap();
         fs::write(source.path().join("Among Us_Data/data.unity3d"), b"changed").unwrap();
 
-        let error = verify_source_fingerprint(source.path(), &record).unwrap_err();
+        let error = verify_source_fingerprint(source.path(), &record, |_| {}).unwrap_err();
         assert!(error.contains("fingerprint changed"));
     }
 
@@ -3161,7 +3265,7 @@ mod tests {
         fs::write(source.path().join("Among Us_Data/data.unity3d"), b"changed").unwrap();
 
         assert!(observed_build_matches(&record, Some("2026.8.4")));
-        assert!(verify_source_fingerprint(source.path(), &record).is_err());
+        assert!(verify_source_fingerprint(source.path(), &record, |_| {}).is_err());
     }
 
     #[test]
@@ -3493,7 +3597,10 @@ mod tests {
             let records = load_instance_source_records(&instance.id).unwrap();
             assert_eq!(records.len(), 1);
             assert_eq!(records[0].path, original.record.path);
-            assert_eq!(collect_tree(&inside, false).unwrap(), original.record.files);
+            assert_eq!(
+                collect_tree(&inside, false, |_| {}).unwrap(),
+                original.record.files
+            );
         });
     }
 
@@ -3504,7 +3611,7 @@ mod tests {
             let instance = game_instance(game.path(), "source", None);
             let source = record_source(&instance).unwrap();
             let revision = "e".repeat(64);
-            let stage = begin_workspace(&source, "crew").unwrap();
+            let stage = begin_workspace(&source, "crew", |_, _, _, _| {}).unwrap();
             let active =
                 publish_workspace(&stage, &source, "crew", &revision, &revision, "crew").unwrap();
             let executable = active.join(process::GAME_EXE);
@@ -3514,7 +3621,7 @@ mod tests {
             assert!(bound_profile_workspace("crew").is_err());
             assert!(capture_workspace_config(&settings::profiles_root(), "crew").is_err());
             assert_eq!(
-                collect_tree(game.path(), false).unwrap(),
+                collect_tree(game.path(), false, |_| {}).unwrap(),
                 source.record.files
             );
         });
@@ -3528,7 +3635,7 @@ mod tests {
             let source = record_source(&instance).unwrap();
             let revision = "e".repeat(64);
             for profile in ["missing", "modified"] {
-                let stage = begin_workspace(&source, profile).unwrap();
+                let stage = begin_workspace(&source, profile, |_, _, _, _| {}).unwrap();
                 let active =
                     publish_workspace(&stage, &source, profile, &revision, &revision, profile)
                         .unwrap();
@@ -3550,7 +3657,7 @@ mod tests {
                     fs::read(profiles.join(profile).join("BepInEx/config/mod.cfg")).unwrap(),
                     b"personal"
                 );
-                let stage = begin_workspace(&source, profile).unwrap();
+                let stage = begin_workspace(&source, profile, |_, _, _, _| {}).unwrap();
                 publish_workspace(&stage, &source, profile, &revision, &revision, profile).unwrap();
                 assert_eq!(bound_profile_workspace(profile).unwrap().unwrap(), active);
                 if profile == "modified" {
@@ -3575,7 +3682,7 @@ mod tests {
         with_managed_root(|root| {
             let source = game_tree();
             let instance = game_instance(source.path(), "source", None);
-            let before = collect_tree(source.path(), false).unwrap();
+            let before = collect_tree(source.path(), false, |_| {}).unwrap();
             let original = settings::managed_data_dir();
             settings::set_managed_data_dir(fs::canonicalize(source.path()).unwrap()).unwrap();
             assert!(record_source(&instance).is_err());
@@ -3586,7 +3693,7 @@ mod tests {
             let abandoned = workspace.join(".stage.personal");
             fs::create_dir_all(&abandoned).unwrap();
             fs::write(abandoned.join("only-copy"), b"keep").unwrap();
-            let stage = begin_workspace(&managed, "crew").unwrap();
+            let stage = begin_workspace(&managed, "crew", |_, _, _, _| {}).unwrap();
             let current = workspace.join("current");
             fs::create_dir(&current).unwrap();
             fs::write(current.join("unowned"), b"keep").unwrap();
@@ -3597,7 +3704,7 @@ mod tests {
             discard_workspace(&stage, "crew").unwrap();
             assert_eq!(fs::read(abandoned.join("only-copy")).unwrap(), b"keep");
             assert_eq!(fs::read(current.join("unowned")).unwrap(), b"keep");
-            assert_eq!(collect_tree(source.path(), false).unwrap(), before);
+            assert_eq!(collect_tree(source.path(), false, |_| {}).unwrap(), before);
             let outside = root.join("outside");
             fs::rename(&current, &outside).unwrap();
             fs::write(
@@ -3605,7 +3712,7 @@ mod tests {
                 b"new bytes",
             )
             .unwrap();
-            assert!(begin_workspace(&managed, "crew").is_err());
+            assert!(begin_workspace(&managed, "crew", |_, _, _, _| {}).is_err());
             assert_eq!(fs::read(outside.join("unowned")).unwrap(), b"keep");
         });
     }
@@ -3617,7 +3724,7 @@ mod tests {
             let instance = game_instance(game.path(), "selected", None);
             let managed = record_source(&instance).unwrap();
             let revision = "b".repeat(64);
-            let stage = begin_workspace(&managed, "crew").unwrap();
+            let stage = begin_workspace(&managed, "crew", |_, _, _, _| {}).unwrap();
             let current =
                 publish_workspace(&stage, &managed, "crew", &revision, &revision, "crew").unwrap();
             let batch = current.join("BepInEx/.perfectsync-quarantine/batch");
@@ -3648,13 +3755,13 @@ mod tests {
             different = selected.clone();
             different.store = Store::Epic;
             assert!(cached(&different).is_none());
-            let stage = begin_workspace(&refreshed, "crew").unwrap();
+            let stage = begin_workspace(&refreshed, "crew", |_, _, _, _| {}).unwrap();
             publish_workspace(&stage, &refreshed, "_vanilla", &revision, &revision, "crew")
                 .unwrap();
             assert_eq!(fs::read(batch.join("user.dll")).unwrap(), b"quarantined");
             assert!(bound_profile_workspace("crew").unwrap().is_none());
             fs::write(current.join("personal.txt"), b"only copy").unwrap();
-            let stage = begin_workspace(&refreshed, "crew").unwrap();
+            let stage = begin_workspace(&refreshed, "crew", |_, _, _, _| {}).unwrap();
             publish_workspace(&stage, &refreshed, "crew", &revision, &revision, "crew").unwrap();
             assert!(fs::read_dir(current.parent().unwrap())
                 .unwrap()
@@ -3714,7 +3821,7 @@ mod tests {
             instance.store = Store::Epic;
             let managed = record_source(&instance).unwrap();
             let revision = "a".repeat(64);
-            let stage = begin_workspace(&managed, "crew").unwrap();
+            let stage = begin_workspace(&managed, "crew", |_, _, _, _| {}).unwrap();
             let splash = stage.join(SPLASH_SCREEN_ORIGINAL);
             fs::create_dir_all(splash.parent().unwrap()).unwrap();
             fs::write(splash, b"splash").unwrap();
@@ -3737,7 +3844,7 @@ mod tests {
             fs::remove_file(log.with_extension("dll")).unwrap();
             fs::write(active.join(SPLASH_SCREEN_RUNTIME_NAME), b"edited").unwrap();
             assert!(!active_matches(&managed, "crew", &revision, &revision, "crew").unwrap());
-            let stage = begin_workspace(&managed, "crew").unwrap();
+            let stage = begin_workspace(&managed, "crew", |_, _, _, _| {}).unwrap();
             publish_workspace(&stage, &managed, "_vanilla", &revision, &revision, "crew").unwrap();
             assert!(fs::read_dir(active.parent().unwrap())
                 .unwrap()
@@ -3782,11 +3889,11 @@ mod tests {
             let instance = game_instance(game.path(), "source", None);
             let managed = record_source(&instance).unwrap();
             let revision = "a".repeat(64);
-            let initial = begin_workspace(&managed, "crew").unwrap();
+            let initial = begin_workspace(&managed, "crew", |_, _, _, _| {}).unwrap();
             let active =
                 publish_workspace(&initial, &managed, "crew", &revision, &revision, "crew")
                     .unwrap();
-            let stage = begin_workspace(&managed, "crew").unwrap();
+            let stage = begin_workspace(&managed, "crew", |_, _, _, _| {}).unwrap();
             fs::write(game.path().join("Among Us_Data/data.unity3d"), b"new bytes").unwrap();
             assert!(publish_workspace(
                 &stage,
@@ -3893,7 +4000,7 @@ mod tests {
                 let root = profiles.join(id);
                 let config = root.join("BepInEx/config");
                 let (revision, material) = profile_revisions(&root).unwrap();
-                let stage = begin_workspace(&source, id).unwrap();
+                let stage = begin_workspace(&source, id, |_, _, _, _| {}).unwrap();
                 if id != "disabled" {
                     loader::install_tou_package(&package, &stage, "ab", "be.999", Runtime::Native)
                         .unwrap();
@@ -3919,7 +4026,7 @@ mod tests {
                 );
                 assert_eq!(fs::read(config.join("saved.cfg")).unwrap(), b"profile only");
                 let (revision, material) = profile_revisions(&root).unwrap();
-                let next = begin_workspace(&source, id).unwrap();
+                let next = begin_workspace(&source, id, |_, _, _, _| {}).unwrap();
                 overlay_profile_config(&root, &next).unwrap();
                 publish_workspace(&next, &source, id, &revision, &material, id).unwrap();
                 assert!(!runtime.join("at.duikbo.regioninstall.cfg").exists());
@@ -3953,7 +4060,7 @@ mod tests {
             let package = tou_package(b"old");
             profile::install_tou_bundle_zip_bytes(&profiles, "crew", &package).unwrap();
             let (revision, material) = profile_revisions(&root).unwrap();
-            let stage = begin_workspace(&source, "crew").unwrap();
+            let stage = begin_workspace(&source, "crew", |_, _, _, _| {}).unwrap();
             loader::install_tou_package(&package, &stage, "ab", "be.999", Runtime::Native).unwrap();
             overlay_profile_config(&root, &stage).unwrap();
             let active =
@@ -3982,7 +4089,7 @@ mod tests {
             let instance = game_instance(game.path(), "source", None);
             let managed = record_source(&instance).unwrap();
             let revision = "c".repeat(64);
-            let stage = begin_workspace(&managed, "crew").unwrap();
+            let stage = begin_workspace(&managed, "crew", |_, _, _, _| {}).unwrap();
             assert!(discard_workspace(&stage, "other").is_err());
             assert!(stage.join("Among Us.exe").is_file());
             let config = stage.join("BepInEx/config");
@@ -4026,7 +4133,7 @@ mod tests {
             fs::create_dir_all(&outside).unwrap();
             fs::create_dir_all(workspaces_root()).unwrap();
             std::os::unix::fs::symlink(&outside, workspaces_root().join("crew")).unwrap();
-            assert!(begin_workspace(&managed, "crew").is_err());
+            assert!(begin_workspace(&managed, "crew", |_, _, _, _| {}).is_err());
             assert!(active_marker("crew").is_err());
             assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
         });
@@ -4149,7 +4256,7 @@ mod tests {
             let managed = record_source(&instance).unwrap();
             let revision = "a".repeat(64);
             let material_revision = "b".repeat(64);
-            let stage = begin_workspace(&managed, "profile-1").unwrap();
+            let stage = begin_workspace(&managed, "profile-1", |_, _, _, _| {}).unwrap();
             fs::create_dir_all(stage.join("BepInEx/plugins")).unwrap();
             fs::write(stage.join("BepInEx/plugins/mod.dll"), b"profile mod").unwrap();
             let active = publish_workspace(
@@ -4204,7 +4311,7 @@ mod tests {
             assert!(ensure_exact_source_available(&managed)
                 .unwrap_err()
                 .contains("source is unavailable"));
-            assert!(begin_workspace(&managed, "profile-1")
+            assert!(begin_workspace(&managed, "profile-1", |_, _, _, _| {})
                 .unwrap_err()
                 .contains("source is unavailable"));
             return;
@@ -4298,7 +4405,7 @@ mod tests {
             let managed_file = ManifestFile {
                 path: "BepInEx/plugins/mod.dll".into(),
                 size: fs::metadata(&plugin).unwrap().len(),
-                sha256: sha256_file(&plugin, None).unwrap(),
+                sha256: sha256_file(&plugin, None, |_| {}).unwrap(),
             };
             let revision = "c".repeat(64);
             write_json(

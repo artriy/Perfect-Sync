@@ -381,7 +381,7 @@
       "id": "astra1dev/AUnlocker",
       "name": "AUnlocker",
       "summary": "Client-side cosmetic, account, chat, framerate, and quality-of-life unlocks.",
-      "repo": "astra1dev/AUnlocker",
+      "repo": "AstralKitsune/AUnlocker",
       "tags": ["cosmetic"],
       "clientOnly": true,
       "dependencies": [],

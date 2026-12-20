@@ -72,11 +72,24 @@ const holds = (name) => {
   return gate;
 };
 const updateCheck = !scenario && holds("check_mod_updates");
+const touRelease = { tag: "1.7.3", assetName: "TouMira.v1.7.3-x86-steam-itch.zip", preferred: true, size: 67000000 };
+const supportsTou = (target) => target?.arch === game.arch && target.store === game.store && target.runtime === game.runtime;
+const prepared = new Set(settings.setupComplete ? profiles.map((profile) => profile.id) : []);
+
+async function setupTransfer(channel, phase, message, bytesTotal) {
+  for (let chunk = 0; chunk <= 64; chunk++) {
+    channel.onmessage({ phase, message, bytesReceived: Math.floor(bytesTotal * chunk / 64), bytesTotal });
+    await frame();
+  }
+  channel.onmessage({ phase: "finalizing", message: "Verifying files" });
+  await frame();
+}
 
 mockWindows("main");
 mockIPC(async (cmd, args = {}) => {
   calls.push([cmd, args]);
   const profile = profiles.find((p) => p.id === args.profileId);
+  const source = profile && settings.gameInstances.find((instance) => instance.id === profile.gameInstanceId);
   const snapshot = cmd === "check_mod_updates" ? clone(profile) : null;
   const status = session;
   const gate = gates.get(cmd);
@@ -103,13 +116,32 @@ mockIPC(async (cmd, args = {}) => {
     case "inspect_game": return { ...game, path: args.gamePath, sourceClean: true, sourceModArtifacts: [], writable: true };
     case "save_settings":
       Object.assign(settings, args.settings);
+      settings.gameInstances = settings.gameInstances.map((instance) =>
+        instance.path === game.path ? { ...instance, sourceFingerprint: game.sourceFingerprint } : instance);
       return clone(settings);
-    case "list_tou_setup_options": return [{ tag: "1.7.3", assetName: "TouMira.v1.7.3-x86-steam-itch.zip", preferred: true, size: 67000000 }];
+    case "list_tou_setup_options": return supportsTou(args) ? [touRelease] : [];
     case "list_install_options":
-      if (args.repo === "astra1dev/AUnlocker") return [{ tag: "v1.0.0", assetName: "Other.dll", preferred: false, size: 2000 }];
+      if (args.repo === "AstralKitsune/AUnlocker") {
+        const versions = args.limit > 10 ? ["v1.3.2", "v1.1.0"] : ["v1.3.2"];
+        return versions.map((tag) => ({ tag, assetName: `AUnlocker_${tag}.dll`, preferred: false, size: 2000 }));
+      }
       if (args.repo === "DigiWorm0/LevelImposter") return [{ tag: "v1.0.2", assetName: "LevelImposter.dll", preferred: true, size: 3456 }];
       if (args.repo === "xChipseq/ModExplorer") return [{ tag: "v2.0.0", assetName: "ModExplorer.dll", preferred: true, size: 9876 }];
-      return [{ tag: "1.7.3", assetName: "TouMira.v1.7.3-x86-steam-itch.zip", preferred: true, size: 67000000 }];
+      return [touRelease];
+    case "install_asset": {
+      const mod = CATALOG.find((entry) => entry.repo === args.repo);
+      if (!args.confirmed || mod?.id !== "AU-Avengers/TOU-Mira" || args.tag !== touRelease.tag ||
+        args.assetName !== touRelease.assetName || !supportsTou(source) || source.arch !== args.arch) {
+        throw new Error("Wrong Town of Us release or target");
+      }
+      await setupTransfer(args.onProgress, "downloading", `Downloading ${args.assetName}`, touRelease.size);
+      profile.mods = profile.mods.filter((entry) => entry.packageId !== mod.id);
+      profile.mods.unshift({
+        packageId: mod.id, name: mod.name, repo: mod.repo, version: args.tag, versions: [args.tag],
+        enabled: true, source: "catalog", tags: mod.tags, asset: args.assetName, file: "TownOfUsMira.dll",
+      });
+      return clone(profile);
+    }
     case "install_recommended": {
       if (reviewRecommended) return { kind: "review", reason: "The recommended release is ambiguous. Choose the file manually." };
       const mod = CATALOG.find((entry) => entry.id === args.id && entry.repo === args.repo);
@@ -132,8 +164,19 @@ mockIPC(async (cmd, args = {}) => {
         profile.mods.push({ packageId: chosen.id, repo: chosen.repo, name: chosen.name, enabled: true, source: "catalog", tags: [], version: chosen.tag, versions: [chosen.tag], asset: chosen.assetName });
       }
       return clone(profile);
-    case "ensure_loader": return null;
-    case "loader_status": return { gameFound: true, winhttp: true, current: true, preloader: true, dotnet: true, steamAppid: true, profilePlugins: 0, gamePlugins: 0, runtime: "native", runtimeReady: true, workspaceReady: true };
+    case "ensure_loader":
+    case "sync_profile":
+      if (!source || source.path !== args.gamePath || (cmd === "ensure_loader" && source.arch !== args.arch)) throw new Error("Wrong profile source");
+      if (!prepared.has(profile.id)) {
+        if (cmd === "ensure_loader") await setupTransfer(args.onProgress, "downloading", "Downloading BepInEx", 32 * 1024 * 1024);
+        await setupTransfer(args.onProgress, "copying", "Copying Among Us", source.sourceByteCount);
+        prepared.add(profile.id);
+      }
+      return null;
+    case "loader_status": {
+      const ready = prepared.has(args.profileId);
+      return { gameFound: !!source, winhttp: ready, current: ready, preloader: ready, dotnet: ready, steamAppid: ready, profilePlugins: 0, gamePlugins: 0, runtime: "native", runtimeReady: true, workspaceReady: ready };
+    }
     case "list_profiles": return clone(profiles);
     case "get_catalog": return clone(CATALOG);
     case "list_levelimposter_maps":
@@ -174,7 +217,6 @@ mockIPC(async (cmd, args = {}) => {
       levelimposterMaps: args.code === warmCode ? ["00000000-0000-4000-8000-000000000001"] : [],
     };
     case "apply_lobby_code": throw new Error("Download failed (HTTP 403)");
-    case "sync_profile": return null;
     case "launch_profile":
     case "launch_vanilla":
       lateProgress = args.onProgress;
@@ -210,6 +252,47 @@ const dismiss = async () => {
   document.activeElement.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
   await frame();
 };
+
+const progressBar = () => document.querySelector('[role="progressbar"]');
+
+async function exerciseProgress(channel) {
+  const reduced = matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const download = { phase: "downloading", message: "Downloading LevelImposter.dll" };
+  for (const [report, percent] of [
+    [{ ...download, bytesReceived: 0, bytesTotal: 3456 }, "0"],
+    [{ ...download, bytesReceived: 2304, bytesTotal: 3456 }, "66"],
+    [{ ...download, bytesReceived: 2304 }, null],
+    [{ ...download, bytesReceived: 3455, bytesTotal: 3456 }, "99"],
+    [{ ...download, bytesReceived: 3455, bytesTotal: 0 }, null],
+    [{ ...download, bytesReceived: 3456, bytesTotal: 3456 }, "100"],
+    [{ phase: "finalizing", message: "Verifying LevelImposter.dll" }, null],
+  ]) {
+    channel.onmessage(report);
+    const displayed = () => {
+      const bar = progressBar();
+      if (bar?.getAttribute("aria-valuenow") !== percent) return false;
+      const text = bar.closest('[role="dialog"]').innerText;
+      return text.includes(report.message) && (text.match(/(\d+(?:\.\d+)?)\s*%/)?.[1] ?? null) === percent;
+    };
+    await until(displayed, `Incorrect visible or accessible progress for ${JSON.stringify(report)}`);
+    if (report.phase === "finalizing") {
+      assert(!/\d\s*(?:[KMGT]?i?B|bytes?)\b/i.test(progressBar().closest('[role="dialog"]').innerText), "Verification kept stale byte counts");
+    }
+    if (percent === null) continue;
+    channel.onmessage({ ...report });
+    await frame();
+    const moving = () => progressBar().getAnimations({ subtree: true }).find(({ playState, effect }) =>
+      playState === "running" && effect.getComputedTiming().activeDuration === Infinity && effect.target.getBoundingClientRect().width > 0);
+    if (reduced) {
+      assert(!moving(), "Progress ignored reduced motion");
+    } else {
+      const animation = await until(moving, `No ongoing activity at ${percent}%`);
+      const start = animation.currentTime;
+      await until(() => animation.currentTime > start, `Activity stalled at ${percent}%`);
+    }
+    assert(displayed(), `Quiet transfer drifted from ${percent}%`);
+  }
+}
 
 async function exerciseCatalog() {
   await click("Add mod");
@@ -248,6 +331,10 @@ async function exerciseCatalog() {
   await click("Review AUnlocker versions and files");
   await until(() => document.querySelector('[aria-labelledby="install-review-title"] input[type="checkbox"]'), "No file approval");
   assert(!button("Install 1 mod") && !count("install_assets"), "Unapproved file was installable");
+  const versions = () => document.querySelector('select[aria-label="AUnlocker version"]');
+  await click("Load older versions for AUnlocker");
+  await until(() => versions()?.querySelector('option[value="v1.1.0"]'), "Older AUnlocker release missing");
+  assert(versions().value === "v1.3.2" && !button("Install 1 mod"), "Loading older versions changed the file or approved it");
   await click("Back");
   await until(() => selected()?.checked && button("Client only")?.ariaPressed === "true", "Review lost filters or multi-selection");
   await click("Browse LevelImposter maps");
@@ -291,9 +378,10 @@ async function exerciseCatalog() {
   const pending = holds("install_recommended");
   await click(install);
   await until(() => !gates.has("install_recommended"), "Missing retry");
-  pending.resolve();
-  await until(() => button("Review selection") && !button(install) && document.querySelector(".catalog-results")?.innerText.includes("Installed"), "One-click result not installed");
   const [, issued] = calls.findLast(([cmd]) => cmd === "install_recommended");
+  await exerciseProgress(issued.onProgress);
+  pending.resolve();
+  await until(() => !progressBar() && button("Review selection") && !button(install) && document.querySelector(".catalog-results")?.innerText.includes("Installed"), "One-click install did not finish and close progress");
   assert(issued.profileId === first.id && issued.gameInstanceId === first.gameInstanceId && issued.repo === "DigiWorm0/LevelImposter", "Install targeted the wrong profile or repository");
   assert(count("install_recommended") === 3 && count("list_install_options") === options && !count("install_assets"), "Recommended install needed a manual step");
   await click("Review selection");
