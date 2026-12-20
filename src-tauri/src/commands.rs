@@ -10523,7 +10523,7 @@ mod tests {
 
     #[test]
     fn recovers_a_registered_game_instance_after_its_folder_is_renamed() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = storage::storage_fixture();
         let original = temp.path().join("Among Us copy");
         let renamed = temp.path().join("Among Us copy renamed");
         fs::create_dir_all(&original).unwrap();
@@ -10567,7 +10567,7 @@ mod tests {
 
     #[test]
     fn repairs_store_for_an_existing_relocated_epic_instance() {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = storage::storage_fixture();
         let game_dir = temp.path().join("Epic Games Games").join("AmongUs");
         fs::create_dir_all(&game_dir).unwrap();
         let mut executable = vec![0_u8; 72];
@@ -10601,7 +10601,7 @@ mod tests {
     }
     #[test]
     fn refreshes_registered_game_metadata_at_the_exact_saved_path() {
-        let temporary = tempfile::tempdir().unwrap();
+        let temporary = storage::storage_fixture();
         let selected = temporary.path().join("selected");
         let stale_duplicate = temporary.path().join("stale duplicate");
         for (directory, machine, build) in [

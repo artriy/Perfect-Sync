@@ -1926,27 +1926,41 @@ mod tests {
         assert_eq!(fs::read(app.join("settings.json")).unwrap(), b"settings");
     }
 
-    #[cfg(unix)]
     #[test]
-    fn relocation_preserves_non_unicode_workspace_filenames() {
+    fn relocation_preserves_exact_workspace_filenames() {
+        use std::ffi::OsStr;
+        #[cfg(all(unix, not(target_os = "macos")))]
         use std::os::unix::ffi::OsStrExt;
+
         let temp = storage_fixture();
         let current = temp.path().join("current");
         let cache = temp.path().join("cache");
         let destination = temp.path().join("destination");
         create_direct_source_payload(&current, &cache);
         fs::create_dir(&destination).unwrap();
-        let relative = Path::new("managed-games/workspace/profile/current")
-            .join(std::ffi::OsStr::from_bytes(b"save-\xff.bin"));
-        fs::write(current.join(&relative), b"portable save").unwrap();
+        let workspace = Path::new("managed-games/workspace/profile/current");
+        let saves = [
+            (OsStr::new("save-雪-e\u{301}.bin"), b"unicode".as_slice()),
+            (OsStr::new("save-\u{fffd}.bin"), b"lookalike".as_slice()),
+            #[cfg(all(unix, not(target_os = "macos")))]
+            (
+                OsStr::from_bytes(b"save-\xff.bin"),
+                b"portable save".as_slice(),
+            ),
+        ];
+        for (name, contents) in saves {
+            fs::write(current.join(workspace).join(name), contents).unwrap();
+        }
         let mut published =
             copy_payload(&current, &cache, &target(&destination), |_, _, _| {}).unwrap();
         prepare_published_cleanup(&mut published, &current, &cache).unwrap();
         assert!(commit_published_and_cleanup(&mut published, &current, &cache).is_empty());
-        assert_eq!(
-            fs::read(destination.join(relative)).unwrap(),
-            b"portable save"
-        );
+        for (name, contents) in saves {
+            assert_eq!(
+                fs::read(destination.join(workspace).join(name)).unwrap(),
+                contents
+            );
+        }
     }
 
     #[test]

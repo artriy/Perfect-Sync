@@ -799,8 +799,20 @@ mod tests {
         let game = tmp
             .path()
             .join(std::ffi::OsString::from_vec(b"game-\xff".to_vec()));
-        fs::create_dir(&game).unwrap();
-        fs::write(game.join(crate::process::GAME_EXE), pe(0x014c, 64)).unwrap();
+        let lookalike = tmp.path().join("game-\u{fffd}");
+        fs::create_dir(&lookalike).unwrap();
+        fs::write(lookalike.join(crate::process::GAME_EXE), pe(0x8664, 64)).unwrap();
+        assert_eq!(
+            make_install(lookalike, Store::Manual, Runtime::Wine)
+                .unwrap()
+                .arch,
+            Arch::X64
+        );
+        #[cfg(not(target_os = "macos"))]
+        {
+            fs::create_dir(&game).unwrap();
+            fs::write(game.join(crate::process::GAME_EXE), pe(0x014c, 64)).unwrap();
+        }
         assert!(make_install(game, Store::Manual, Runtime::Wine).is_none());
     }
 

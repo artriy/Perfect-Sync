@@ -71,4 +71,9 @@ jobs:
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
 
       - name: Test Rust workspace
-        run: cargo test --workspace --all-targets --all-features --locked
+        shell: bash
+        run: |
+          cargo test --workspace --all-targets --all-features --locked --no-fail-fast | awk '
+            { print }
+            /^test [[:alnum:]_:]+ \.\.\. FAILED\r?$/ { print "::error title=Rust test failed::" $2 }
+          '
