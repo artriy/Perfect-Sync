@@ -902,6 +902,7 @@ fn unix_query_output(
     use std::os::unix::net::UnixStream;
 
     let (mut reader, writer) = UnixStream::pair()?;
+    reader.set_nonblocking(true)?;
     let mut child = query
         .stdin(Stdio::null())
         .stdout(OwnedFd::from(writer.try_clone()?))
@@ -918,11 +919,13 @@ fn unix_query_output(
             if remaining.is_zero() {
                 return Err(timed_out());
             }
-            reader.set_read_timeout(Some(remaining))?;
             match reader.read(&mut buffer) {
                 Ok(0) => break,
                 Ok(n) => output.extend_from_slice(&buffer[..n]),
-                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Err(timed_out()),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(remaining.min(Duration::from_millis(2)));
+                }
+                Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),
             }
         }
@@ -1496,6 +1499,18 @@ mod query_tests {
         assert!(macos_processes_with_exact_file(&other, &owners)
             .unwrap()
             .is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fast_query_exit_preserves_buffered_records_and_diagnostics() {
+        let mut query = command("/bin/sh");
+        query.args(["-c", "printf '%016384d' 1; printf tail >&2; exit 7"]);
+        let (status, output) = unix_query_output(query, Duration::from_secs(3)).unwrap();
+        assert_eq!(status.code(), Some(7));
+        assert_eq!(output.len(), 16_388);
+        assert!(output[..16_383].iter().all(|byte| *byte == b'0'));
+        assert_eq!(&output[16_383..], b"1tail");
     }
 
     #[cfg(unix)]

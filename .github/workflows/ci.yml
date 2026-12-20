@@ -77,10 +77,6 @@ jobs:
                 location[name] = "file=" src[1] ",line=" src[2] ","
               }
             }
-            match($0, /lsof (failed to query file owners|returned (invalid text|an incomplete owner list|an invalid process record|an unrelated process|an unknown file descriptor|a process without a file descriptor))|ps (could not enumerate processes|returned an incomplete process list)|Process query timed out|os error [0-9]+|Os \{ code: [0-9]+/) {
-              reason = substr($0, RSTART, RLENGTH)
-              if (!seen[reason]++) print "::notice title=Process check::" reason
-            }
             END {
               for (name in failed) print "::error " location[name] "title=Rust test failed::" name
             }
