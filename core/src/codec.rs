@@ -1,6 +1,6 @@
 use crate::types::{LobbyManifest, ManifestValidationError};
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use flate2::read::GzDecoder;
+use flate2::bufread::GzDecoder;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use std::io::{Read, Write};
@@ -46,28 +46,45 @@ impl From<ManifestValidationError> for CodecError {
 
 pub fn encode(m: &LobbyManifest) -> Result<String, CodecError> {
     m.validate()?;
-    Ok(encode_unchecked(m))
+    let code = encode_unchecked(m);
+    check_code_length(&code)?;
+    Ok(code)
 }
 
 fn encode_unchecked(m: &LobbyManifest) -> String {
     let json = serde_json::to_vec(m).expect("manifest serializes");
+    code_from_gzip(&gzip(&json))
+}
+
+fn gzip(json: &[u8]) -> Vec<u8> {
     let mut enc = GzEncoder::new(Vec::new(), Compression::best());
-    enc.write_all(&json).expect("gzip write");
-    let gz = enc.finish().expect("gzip finish");
+    enc.write_all(json).expect("gzip write");
+    enc.finish().expect("gzip finish")
+}
+
+fn code_from_gzip(gz: &[u8]) -> String {
     let body = URL_SAFE_NO_PAD.encode(gz);
     let crc = crc32fast::hash(body.as_bytes()) & 0xffff;
     format!("{PREFIX}{body}.{crc:04x}")
 }
 
-pub fn decode(code: &str) -> Result<LobbyManifest, CodecError> {
+fn check_code_length(code: &str) -> Result<(), CodecError> {
     if code.len() > MAX_CODE_LEN {
         return Err(CodecError::ExcessiveInput {
             field: "lobby code",
             limit: MAX_CODE_LEN,
         });
     }
+    Ok(())
+}
+
+pub fn decode(code: &str) -> Result<LobbyManifest, CodecError> {
+    check_code_length(code)?;
     let rest = code.strip_prefix(PREFIX).ok_or(CodecError::BadPrefix)?;
     let (body, crc_str) = rest.rsplit_once('.').ok_or(CodecError::Malformed)?;
+    if crc_str.len() != 4 || !crc_str.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(CodecError::Malformed);
+    }
     let want = u32::from_str_radix(crc_str, 16).map_err(|_| CodecError::Malformed)?;
     if crc32fast::hash(body.as_bytes()) & 0xffff != want {
         return Err(CodecError::BadChecksum);
@@ -76,7 +93,8 @@ pub fn decode(code: &str) -> Result<LobbyManifest, CodecError> {
         .decode(body.as_bytes())
         .map_err(|_| CodecError::Malformed)?;
     let mut buf = Vec::new();
-    GzDecoder::new(&gz[..])
+    let mut remaining = gz.as_slice();
+    GzDecoder::new(&mut remaining)
         .take((MAX_DECOMPRESSED + 1) as u64)
         .read_to_end(&mut buf)
         .map_err(|_| CodecError::Malformed)?;
@@ -85,6 +103,9 @@ pub fn decode(code: &str) -> Result<LobbyManifest, CodecError> {
             field: "decompressed lobby manifest",
             limit: MAX_DECOMPRESSED,
         });
+    }
+    if !remaining.is_empty() {
+        return Err(CodecError::Malformed);
     }
     let manifest: LobbyManifest =
         serde_json::from_slice(&buf).map_err(|_| CodecError::Malformed)?;
@@ -97,9 +118,11 @@ mod tests {
     use super::*;
     use crate::resolver::{fetch_release_by_tag, Http, ResolveError};
     use crate::types::{
-        Arch, LoaderPins, ManifestMod, Platform, Store, MAX_ASSET_NAME_LEN, MAX_MANIFEST_MODS,
-        MAX_MANIFEST_NAME_LEN, MAX_RELEASE_TAG_LEN, MAX_REPO_ID_LEN, MAX_VERSION_LEN,
+        Arch, LoaderPins, ManifestMod, Platform, Store, MAX_ASSET_NAME_LEN, MAX_MANIFEST_MAPS,
+        MAX_MANIFEST_MODS, MAX_MANIFEST_NAME_LEN, MAX_RELEASE_TAG_LEN, MAX_REPO_ID_LEN,
+        MAX_VERSION_LEN,
     };
+    use sha2::{Digest, Sha256};
     use std::cell::RefCell;
 
     fn sample() -> LobbyManifest {
@@ -133,6 +156,60 @@ mod tests {
     }
 
     #[test]
+    fn existing_v1_code_preserves_releases_on_reexport() {
+        let code = "PERFECT-H4sIAAAAAAAC_0WLTQuCMBiA_0q8Z33dFiV4M7oElYccHaKD4VoDt8Wm6yD-9yZIXZ-PEQIUNAHTaAEF1PZjqif3q7OSrx4SkJHvBtW1UdIcCdIItW09FLcR1IxLnpZBGCmcz-qKpyflmhiF-cAtrmFKlvIyPLRwUrSltkZyn_3A0jPCNkgpMvKf9kqqq3WaZEcRRHfQb-t74ZaDYI4Mpvv0BSvE0SvJAAAA.86b7";
+        let manifest = decode(code).unwrap();
+        assert_eq!(manifest.name.as_deref(), Some("TownOfUs Night"));
+        assert_eq!(manifest.game_build.as_deref(), Some("17.0.1"));
+        assert_eq!(
+            manifest
+                .mods
+                .iter()
+                .map(|m| (m.id.as_str(), m.v.as_str()))
+                .collect::<Vec<_>>(),
+            [
+                ("AU-Avengers/TOU-Mira", "1.6.3"),
+                ("SubmergedAmongUs/Submerged", "2025.11.20"),
+                ("DigiWorm0/LevelImposter", "0.7.2"),
+            ]
+        );
+        assert_eq!(decode(&encode(&manifest).unwrap()).unwrap(), manifest);
+    }
+
+    #[test]
+    fn rejects_oversized_map_codes_before_sharing() {
+        let mut manifest = sample();
+        manifest.mods[0].id = "DigiWorm0/LevelImposter".into();
+        manifest.levelimposter_maps = (0..MAX_MANIFEST_MAPS)
+            .map(|index| {
+                let mut id = format!("{:x}", Sha256::digest(index.to_le_bytes()));
+                id.truncate(32);
+                for offset in [20, 16, 12, 8] {
+                    id.insert(offset, '-');
+                }
+                id
+            })
+            .collect();
+        assert_eq!(
+            encode(&manifest),
+            Err(CodecError::ExcessiveInput {
+                field: "lobby code",
+                limit: MAX_CODE_LEN,
+            })
+        );
+        manifest
+            .levelimposter_maps
+            .push("0ed1f569-eaf5-4ef6-b91c-f41ad78d4018".into());
+        assert_eq!(
+            encode(&manifest),
+            Err(CodecError::ExcessiveInput {
+                field: "LevelImposter map count",
+                limit: MAX_MANIFEST_MAPS,
+            })
+        );
+    }
+
+    #[test]
     fn levelimposter_maps_round_trip_and_require_the_mod() {
         let map_id = "0ed1f569-eaf5-4ef6-b91c-f41ad78d4018";
         let mut manifest = sample();
@@ -163,6 +240,20 @@ mod tests {
                 "invalid or duplicate LevelImposter map id"
             ))
         );
+
+        for invalid in [
+            "0ed1f569-eaf5-4ef6-b91c-f41ad78d401g",
+            "0ed1f569/eaf5-4ef6-b91c-f41ad78d4018",
+            "0ed1f569-eaf5-4ef6-b91c-f41ad78d4018.lim2",
+        ] {
+            manifest.levelimposter_maps = vec![invalid.into()];
+            assert_eq!(
+                decode(&encode_unchecked(&manifest)),
+                Err(CodecError::MalformedManifest(
+                    "invalid or duplicate LevelImposter map id"
+                ))
+            );
+        }
     }
 
     #[test]
@@ -178,6 +269,57 @@ mod tests {
         let bytes = unsafe { code.as_bytes_mut() };
         bytes[dot - 1] = if bytes[dot - 1] == b'A' { b'B' } else { b'A' };
         assert_eq!(decode(&code), Err(CodecError::BadChecksum));
+    }
+
+    #[test]
+    fn requires_exact_checksum_width_and_one_gzip_member() {
+        let code = encode(&sample()).unwrap();
+        let (prefix, crc) = code.rsplit_once('.').unwrap();
+        assert_eq!(
+            decode(&format!("{prefix}.0{crc}")),
+            Err(CodecError::Malformed)
+        );
+        assert_eq!(
+            decode(&format!("{prefix}.{}", crc.to_ascii_uppercase())),
+            Ok(sample())
+        );
+
+        let mut members = gzip(br#"{"v":1,"mods":[]}"#);
+        members.extend(gzip(br#"{"v":1,"name":"Other","mods":[]}"#));
+        assert_eq!(
+            decode(&code_from_gzip(&members)),
+            Err(CodecError::Malformed)
+        );
+    }
+
+    #[test]
+    fn valid_checksum_does_not_allow_duplicate_or_private_fields() {
+        for json in [
+            r#"{"v":1,"mods":[],"mods":[]}"#,
+            r#"{"v":1,"mods":[{"id":"Owner/Mod","v":"1","v":"2"}]}"#,
+            r#"{"v":1,"mods":[{"id":"Owner/Mod","v":"1","file":"Local.dll"}]}"#,
+            r#"{"v":1,"mods":[],"gameInstanceId":"private"}"#,
+        ] {
+            assert_eq!(
+                decode(&code_from_gzip(&gzip(json.as_bytes()))),
+                Err(CodecError::Malformed)
+            );
+        }
+    }
+
+    #[test]
+    fn decompressed_limit_is_inclusive() {
+        let mut json = serde_json::to_vec(&sample()).unwrap();
+        json.resize(MAX_DECOMPRESSED, b' ');
+        assert_eq!(decode(&code_from_gzip(&gzip(&json))), Ok(sample()));
+        json.push(b' ');
+        assert_eq!(
+            decode(&code_from_gzip(&gzip(&json))),
+            Err(CodecError::ExcessiveInput {
+                field: "decompressed lobby manifest",
+                limit: MAX_DECOMPRESSED,
+            })
+        );
     }
 
     #[test]

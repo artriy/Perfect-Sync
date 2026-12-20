@@ -1,6 +1,6 @@
 import bundledCatalog from "../../catalog/catalog.json";
 import { CREW } from "../lib/palette";
-import type { CatalogItem, GameStatus, Profile } from "../lib/types";
+import type { CatalogItem, Profile } from "../lib/types";
 
 // Loader + common dependencies, reused across profiles. Versions reflect the
 // ecosystem research (BepInEx 6.0.0-be.735, Reactor 2.5.0, MiraAPI 0.3.9).
@@ -123,7 +123,6 @@ export const PROFILES: Profile[] = [
   },
 ];
 
-export const GAME: GameStatus = { store: "steam", arch: "x86", running: false };
 
 const PRIORITY_CATALOG_IDS = [
   "TheOtherRolesAU/TheOtherRoles",
@@ -153,7 +152,7 @@ export const CATALOG: CatalogItem[] = bundledCatalog.mods
     repo: item.repo,
     summary: item.summary,
     tags: item.tags as CatalogItem["tags"],
-    latest: "latest",
+    latest: "",
     dependencies: item.dependencies,
     provides: "provides" in item ? item.provides : undefined,
     dependencyVersions: "dependencyVersions" in item ? item.dependencyVersions : undefined,

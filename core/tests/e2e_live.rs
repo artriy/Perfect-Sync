@@ -7,10 +7,10 @@
 //! into a temp profile's BepInEx/plugins, and builds the Doorstop launch spec.
 
 use perfect_sync_core::resolver::Http;
-use perfect_sync_core::{catalog, loader, profile, resolver, tou_cosmetics};
+use perfect_sync_core::types::{Runtime, Store};
+use perfect_sync_core::{catalog, deps, loader, profile, resolver, tou_cosmetics, version};
 use std::path::Path;
 
-const CATALOG: &str = include_str!("../fixtures/catalog.sample.json");
 const BUNDLED_CATALOG: &str = include_str!("../../catalog/catalog.json");
 
 /// LIVE: resolve + download the BepInEx IL2CPP pack from GitHub (no Thunderstore)
@@ -60,29 +60,18 @@ fn live_install_latest_bepinex_from_build_server() {
 #[test]
 #[ignore]
 fn live_town_of_us_release_includes_version_matched_cosmetics() {
-    let cat = catalog::parse(CATALOG).unwrap();
-    let rules = &cat.get("AU-Avengers/TOU-Mira").unwrap().asset_rules;
+    let cat = catalog::parse(BUNDLED_CATALOG).unwrap();
+    let rules = &cat.get(tou_cosmetics::PACKAGE_ID).unwrap().asset_rules;
     let http = resolver::UreqHttp::new(None);
-
-    let selected_version = std::env::var("TOU_VERSION").ok();
-    let plugin = match selected_version.as_deref() {
-        Some(version) => {
-            resolver::resolve_tag(&http, "AU-Avengers/TOU-Mira", version, rules, "x86")
-        }
-        None => resolver::resolve_latest(&http, "AU-Avengers/TOU-Mira", rules, "x86"),
-    }
-    .expect("resolve selected Town of Us - Mira version");
+    let plugin = resolver::resolve_tag(&http, tou_cosmetics::PACKAGE_ID, "1.7.3", rules, "x86")
+        .expect("resolve the release with the legacy hats pair");
+    assert_eq!(plugin.version, "1.7.3");
     assert_eq!(plugin.asset_name, "TownOfUsMira.dll");
 
     let release = resolver::fetch_release_by_tag(&http, tou_cosmetics::PACKAGE_ID, &plugin.version)
         .expect("resolve the exact selected Town of Us release");
-    let asset = release
-        .assets
-        .iter()
-        .find(|asset| {
-            let name = asset.name.to_ascii_lowercase();
-            name.ends_with(".zip") && name.contains("x86") && name.contains("steam")
-        })
+    let asset = tou_cosmetics::select_release_asset(&release, "x86", Store::Steam, Runtime::Native)
+        .unwrap()
         .expect("select the matching Steam cosmetics pack");
     let pack = resolver::resolved_asset(&http, &release, asset)
         .expect("resolve the selected pack's download metadata");
@@ -106,9 +95,158 @@ fn live_town_of_us_release_includes_version_matched_cosmetics() {
 
 #[test]
 #[ignore]
+fn live_selected_town_of_us_bundle_supplies_matching_plugins() {
+    let http = resolver::UreqHttp::new(None);
+    let release = match std::env::var("TOU_VERSION") {
+        Ok(tag) => resolver::fetch_release_by_tag(&http, tou_cosmetics::PACKAGE_ID, &tag),
+        Err(std::env::VarError::NotPresent) => {
+            resolver::fetch_latest_release(&http, tou_cosmetics::PACKAGE_ID)
+        }
+        Err(error) => panic!("invalid TOU_VERSION: {error}"),
+    }
+    .expect("resolve the selected Town of Us release");
+    check_x64_tou_bundle(&http, &release);
+}
+
+#[test]
+#[ignore]
+fn live_legacy_town_of_us_x64_bundle_supplies_matching_plugins() {
+    let http = resolver::UreqHttp::new(None);
+    let release =
+        resolver::fetch_release_by_tag(&http, tou_cosmetics::PACKAGE_ID, "1.7.3").unwrap();
+    assert_eq!(release.tag, "1.7.3");
+    check_x64_tou_bundle(&http, &release);
+}
+
+#[test]
+#[ignore]
+fn live_beta_town_of_us_x64_bundle_supplies_matching_plugins() {
+    let http = resolver::UreqHttp::new(None);
+    let release =
+        resolver::fetch_release_by_tag(&http, tou_cosmetics::PACKAGE_ID, "1.7.9-beta2").unwrap();
+    assert_eq!(release.tag, "1.7.9-beta2");
+    check_x64_tou_bundle(&http, &release);
+}
+
+fn check_x64_tou_bundle(http: &dyn Http, release: &resolver::Release) {
+    let asset = tou_cosmetics::select_release_asset(release, "x64", Store::Epic, Runtime::Native)
+        .unwrap()
+        .expect("select the matching x64 Epic pack");
+    let pack = resolver::resolved_asset(http, release, asset).unwrap();
+    assert_eq!(pack.version, release.tag);
+    match pack.version.as_str() {
+        "1.7.3" => assert_eq!(pack.asset_name, "TouMira.v1.7.3-x64-epic-msstore.zip"),
+        "1.7.9-beta2" => assert_eq!(
+            pack.asset_name,
+            "TouMira.v1.7.9-beta2-x64-Steam-Epic-MsStore.zip"
+        ),
+        "1.8.0" => assert_eq!(pack.asset_name, "TouMira-x64-Release.zip"),
+        _ => assert!(
+            pack.asset_name == "TouMira-x64-Release.zip"
+                || pack
+                    .asset_name
+                    .to_ascii_lowercase()
+                    .ends_with("epic-msstore.zip")
+        ),
+    }
+    println!(
+        "{} -> {} ({} bytes)",
+        pack.version, pack.asset_name, pack.size
+    );
+    let bytes = resolver::download_resolved(http, &pack).unwrap();
+    let temporary = tempfile::tempdir().unwrap();
+    let game = temporary.path().join("game");
+    std::fs::create_dir(&game).unwrap();
+    let installed =
+        profile::install_tou_bundle_zip_bytes(temporary.path(), "crew", &bytes).unwrap();
+    assert_eq!(installed, "TownOfUsMira.dll");
+    assert!(profile::tou_bundle_matches_archive(temporary.path(), "crew", &bytes).unwrap());
+    loader::install_tou_package(&bytes, &game, "ab", "be.753+0d275a4", Runtime::Native).unwrap();
+    assert!(loader::has_loader(&game));
+    assert!(loader::tou_package_is_current(&game, "ab").unwrap());
+    let plugins = game.join("BepInEx/plugins");
+    for dll in [
+        "TownOfUsMira.dll",
+        "Reactor.dll",
+        "MiraAPI.dll",
+        "Mini.RegionInstall.dll",
+    ] {
+        assert!(std::fs::metadata(plugins.join(dll)).unwrap().len() > 0);
+    }
+    let current = pack.asset_name == "TouMira-x64-Release.zip";
+    if current || pack.asset_name.to_ascii_lowercase().contains("x64-steam") {
+        for dll in ["CorsacCosmetics.dll", "AchievementsAPI.dll"] {
+            assert!(std::fs::metadata(plugins.join(dll)).unwrap().len() > 0);
+        }
+        if current || pack.version == "1.7.9-beta2" {
+            assert!(game
+                .join("BepInEx/patchers/Il2CppInteropGcFix.dll")
+                .is_file());
+            let bundles = if current {
+                assert!(game
+                    .join("BepInEx/patchers/ThetaHalo.SplashScreen/SplashScreen.PatcherPlugin.dll")
+                    .is_file());
+                game.join("CorsacCosmetics/Bundles")
+            } else {
+                game.join("CorsacCosmetics/Bundles/Bundles")
+            };
+            for name in ["TownOfUs.15Streamers.ccb", "TownOfUs.Tori.ccb"] {
+                assert!(std::fs::metadata(bundles.join(name)).unwrap().len() > 0);
+            }
+        }
+    } else {
+        let cosmetics =
+            tou_cosmetics::extract_release_pack(&bytes, &pack.version, &pack.asset_name).unwrap();
+        assert_eq!(
+            std::fs::read(plugins.join("touhats.bundle")).unwrap(),
+            cosmetics.bundle
+        );
+        assert_eq!(
+            std::fs::read(plugins.join("touhats.catalog")).unwrap(),
+            cosmetics.catalog
+        );
+    }
+}
+
+#[test]
+#[ignore]
+fn live_catalog_release_constraints_and_desktop_files() {
+    let http = resolver::UreqHttp::new(None);
+    let cat = catalog::parse(BUNDLED_CATALOG).unwrap();
+    for (id, dll) in [
+        ("All-Of-Us-Mods/MiraAPI", "MiraAPI.dll"),
+        ("TheOtherRolesAU/TheOtherRoles", "TheOtherRoles.dll"),
+        ("DigiWorm0/LevelImposter", "LevelImposter.dll"),
+    ] {
+        let entry = cat.get(id).unwrap();
+        let repo = entry.repo.as_deref().unwrap();
+        let resolved = resolver::resolve_latest(&http, repo, &entry.asset_rules, "x64").unwrap();
+        assert_eq!(resolved.asset_name, dll);
+        println!(
+            "{repo} {} -> {dll} ({} bytes)",
+            resolved.version, resolved.size
+        );
+    }
+    let plan = deps::resolve(&cat, &["TheOtherRolesAU/TheOtherRoles".into()]).unwrap();
+    let reactor = cat.get("NuclearPowered/Reactor").unwrap();
+    let requirements = &plan.requirements[&reactor.id];
+    let tag = resolver::fetch_release_tags(&http, &reactor.id, 20)
+        .unwrap()
+        .into_iter()
+        .find(|tag| version::satisfies_all(tag, requirements))
+        .expect("a supported Reactor release for The Other Roles");
+    let resolved =
+        resolver::resolve_tag(&http, &reactor.id, &tag, &reactor.asset_rules, "x86").unwrap();
+    assert_eq!(resolved.version, tag);
+    assert!(version::satisfies_all(&tag, &["<=2.4.0".into()]));
+    assert_eq!(resolved.asset_name, "Reactor.dll");
+    println!("The Other Roles dependency -> Reactor {tag}");
+}
+
+#[test]
+#[ignore]
 fn live_end_to_end_reactor_install() {
-    // 1. Resolve the latest Reactor release for x86 (Steam/Epic/itch).
-    let cat = catalog::parse(CATALOG).unwrap();
+    let cat = catalog::parse(BUNDLED_CATALOG).unwrap();
     let rules = &cat.get("NuclearPowered/Reactor").unwrap().asset_rules;
     let http = resolver::UreqHttp::new(None);
     let resolved = resolver::resolve_latest(&http, "NuclearPowered/Reactor", rules, "x86")
@@ -117,10 +255,10 @@ fn live_end_to_end_reactor_install() {
         "resolved: {} {} ({} bytes) -> {}",
         resolved.asset_name, resolved.version, resolved.size, resolved.url
     );
-    assert!(resolved.asset_name.to_lowercase().contains("reactor"));
+    assert_eq!(resolved.asset_name, "Reactor.dll");
 
     // 2. Download the real asset bytes.
-    let bytes = http.get_bytes(&resolved.url).expect("download asset");
+    let bytes = resolver::download_resolved(&http, &resolved).expect("download verified asset");
     assert!(!bytes.is_empty(), "downloaded asset should not be empty");
     println!("downloaded {} bytes", bytes.len());
 
@@ -156,7 +294,10 @@ fn live_end_to_end_reactor_install() {
                 source: perfect_sync_core::types::ModSource::Github,
                 tags: vec![perfect_sync_core::types::ModTag::Library],
                 managed: true,
+                personal: false,
                 update: None,
+                update_asset: None,
+                plugin_sha256: None,
                 file: Some("Reactor.dll".into()),
                 asset: Some("Reactor.dll".into()),
             }],

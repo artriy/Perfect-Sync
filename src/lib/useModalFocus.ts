@@ -1,125 +1,118 @@
-import { useEffect, useRef, type RefObject } from "react";
+import { useLayoutEffect, useRef, type RefObject } from "react";
 
-const FOCUSABLE = [
-  "button:not([disabled])",
-  "[href]",
-  "input:not([disabled])",
-  "select:not([disabled])",
-  "textarea:not([disabled])",
-  "[tabindex]:not([tabindex='-1'])",
-].join(",");
+const FOCUSABLE = "button, [href], input, select, textarea, [tabindex]";
 
 interface ModalEntry {
-  token: symbol;
   root: HTMLElement;
-  previousHadInert: boolean;
+  opener: HTMLElement | null;
 }
 
-const MODAL_STACK: ModalEntry[] = [];
+const modals: ModalEntry[] = [];
+const isolated = new Set<HTMLElement>();
+const deferred = new Set<() => void>();
 
-/** Keeps keyboard focus inside an open desktop modal and restores its opener. */
+export function afterDialogsClose(show: () => void) {
+  if (!modals.length) {
+    show();
+    return;
+  }
+  deferred.add(show);
+  return () => { deferred.delete(show); };
+}
+
+function isolateTopDialog() {
+  for (const element of isolated) element.inert = false;
+  isolated.clear();
+  let branch = modals.at(-1)?.root;
+  while (branch?.parentElement) {
+    const parent: HTMLElement = branch.parentElement;
+    for (const sibling of parent.children) {
+      if (!(sibling instanceof HTMLElement) || sibling === branch || sibling.inert || sibling.hasAttribute("data-modal-exempt")) continue;
+      if (sibling.getAttribute("aria-hidden") === "true" || sibling.getAttribute("tabindex") === "-1" && sibling.matches("button")) continue;
+      sibling.inert = true;
+      isolated.add(sibling);
+    }
+    if (parent === document.body) break;
+    branch = parent;
+  }
+}
+
+function canFocus(element: HTMLElement) {
+  return element.isConnected && !element.matches(":disabled") && !element.closest("[inert], [hidden], [aria-hidden=true]") &&
+    element.getClientRects().length > 0 && getComputedStyle(element).visibility !== "hidden";
+}
+
+function focusDialog(root: HTMLElement) {
+  const preferred = root.querySelector<HTMLElement>("[data-autofocus]");
+  const target = preferred && canFocus(preferred) ? preferred :
+    Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE)).find((element) => element.tabIndex >= 0 && canFocus(element));
+  (target ?? root).focus({ preventScroll: true });
+}
+
 export function useModalFocus(
   open: boolean,
   container: RefObject<HTMLElement | null>,
   onClose?: () => void,
 ): void {
-  const closeRef = useRef(onClose);
-  closeRef.current = onClose;
+  const close = useRef(onClose);
+  close.current = onClose;
 
-  useEffect(() => {
-    if (!open) return;
-
-    const previous = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  useLayoutEffect(() => {
     const root = container.current;
-    if (!root) return;
-
-    const token = Symbol("modal");
-    const previousModal = MODAL_STACK.at(-1);
-    const previousHadInert = previousModal?.root.hasAttribute("inert") ?? false;
-    previousModal?.root.setAttribute("inert", "");
-    const modal = { token, root, previousHadInert };
-    MODAL_STACK.push(modal);
-    const isolatedBackground: HTMLElement[] = [];
-    let branch: HTMLElement = root;
-    while (branch.parentElement) {
-      const parent = branch.parentElement;
-      for (const sibling of parent.children) {
-        if (
-          sibling !== branch &&
-          sibling instanceof HTMLElement &&
-          !sibling.hasAttribute("data-modal-exempt") &&
-          !sibling.hasAttribute("inert")
-        ) {
-          sibling.setAttribute("inert", "");
-          isolatedBackground.push(sibling);
-        }
-      }
-      if (parent === document.body) break;
-      branch = parent;
-    }
+    if (!open || !root) return;
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const modal = { root, opener };
     const hadTabIndex = root.hasAttribute("tabindex");
     if (!hadTabIndex) root.tabIndex = -1;
-
-    const initial =
-      root.querySelector<HTMLElement>("[data-autofocus]") ??
-      root.querySelector<HTMLElement>(FOCUSABLE) ??
-      root;
-    const focusFrame = window.requestAnimationFrame(() => {
-      if (MODAL_STACK.at(-1)?.token === token && !root.contains(document.activeElement)) initial.focus();
-    });
-    initial.focus();
-
+    modals.push(modal);
+    isolateTopDialog();
+    focusDialog(root);
     const onKeyDown = (event: KeyboardEvent) => {
-      if (MODAL_STACK.at(-1)?.token !== token) return;
-      if (event.key === "Escape" && closeRef.current) {
+      if (modals.at(-1) !== modal || event.isComposing || event.defaultPrevented) return;
+      if (event.key === "Escape") {
         event.preventDefault();
         event.stopImmediatePropagation();
-        closeRef.current();
+        if (!event.repeat) close.current?.();
         return;
       }
       if (event.key !== "Tab") return;
-      const items = Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE));
-      if (items.length === 0) {
+      const controls = Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE))
+        .filter((element) => element.tabIndex >= 0 && canFocus(element));
+      const index = controls.findIndex((element) => element === document.activeElement);
+      if (index === -1 || (event.shiftKey ? index === 0 : index === controls.length - 1)) {
         event.preventDefault();
-        root.focus();
-        return;
-      }
-      const first = items[0];
-      const last = items[items.length - 1];
-      if (event.shiftKey && document.activeElement === first) {
-        event.preventDefault();
-        last.focus();
-      } else if (!event.shiftKey && document.activeElement === last) {
-        event.preventDefault();
-        first.focus();
+        (event.shiftKey ? controls.at(-1) ?? root : controls[0] ?? root).focus();
       }
     };
-
     document.addEventListener("keydown", onKeyDown, true);
     return () => {
       document.removeEventListener("keydown", onKeyDown, true);
-      window.cancelAnimationFrame(focusFrame);
-      const index = MODAL_STACK.indexOf(modal);
-      const wasTop = index === MODAL_STACK.length - 1;
-      if (index >= 0) MODAL_STACK.splice(index, 1);
-      const nextModal = wasTop ? MODAL_STACK.at(-1) : undefined;
-      if (nextModal && !previousHadInert) nextModal.root.removeAttribute("inert");
-      for (const element of isolatedBackground) element.removeAttribute("inert");
+      const index = modals.indexOf(modal);
+      const above = modals[index + 1];
+      if (above && (!above.opener || root.contains(above.opener))) above.opener = modal.opener;
+      modals.splice(index, 1);
+      if (!modals.length && deferred.size) queueMicrotask(() => {
+        if (modals.length) return;
+        for (const show of deferred) show();
+        deferred.clear();
+      });
       if (!hadTabIndex) root.removeAttribute("tabindex");
-      if (wasTop) {
-        const previousCanReceiveFocus =
-          previous?.isConnected &&
-          previous !== document.body &&
-          previous !== document.documentElement &&
-          !previous.matches(":disabled") &&
-          !previous.closest("[inert]");
-        const restoreTarget = previousCanReceiveFocus
-          ? previous
-          : (nextModal?.root.querySelector<HTMLElement>("[data-autofocus]") ??
-            nextModal?.root.querySelector<HTMLElement>(FOCUSABLE) ??
-            nextModal?.root);
-        restoreTarget?.focus();
+      isolateTopDialog();
+      if (above) return;
+      const previous = modals.at(-1)?.root;
+      const target = modal.opener;
+      if (previous) {
+        if (target && previous.contains(target) && canFocus(target)) target.focus({ preventScroll: true });
+        else focusDialog(previous);
+        return;
       }
+      requestAnimationFrame(() => {
+        if (modals.length || (document.activeElement !== document.body && !root.contains(document.activeElement))) return;
+        const restore = target && target !== document.body && canFocus(target) && !target.closest('[role="dialog"], [role="alertdialog"]')
+          ? target
+          : document.querySelector<HTMLElement>('nav[aria-label="Profiles"] [aria-current="page"]');
+        restore?.focus({ preventScroll: true });
+      });
     };
   }, [container, open]);
 }

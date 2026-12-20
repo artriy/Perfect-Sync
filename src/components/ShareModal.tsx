@@ -1,9 +1,11 @@
-import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
-import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import { Check, Copy, DiscordLogo, LinkSimple, WarningCircle, X } from "@phosphor-icons/react";
+import { useEffect, useRef, useState } from "react";
+import { motion, useReducedMotion } from "motion/react";
+import { Check, Copy, DiscordLogo, LinkSimple, TextT, WarningCircle, X } from "@phosphor-icons/react";
+import { discordShare, encodeLobbyCode, previewCode, webLobbyLink, type Preview } from "../lib/bridge";
 import type { Profile } from "../lib/types";
-import { discordShare, encodeLobbyCode, webLobbyLink } from "../lib/bridge";
 import { useModalFocus } from "../lib/useModalFocus";
+import { ProfileMark } from "./ProfileMark";
+import { TrustBadge } from "./TrustBadge";
 
 interface ShareModalProps {
   open: boolean;
@@ -11,204 +13,182 @@ interface ShareModalProps {
   onClose: () => void;
 }
 
-type EncodeState =
-  | { kind: "loading"; profileId: string }
-  | { kind: "ready"; profileId: string; code: string }
-  | { kind: "error"; profileId: string; message: string };
+type ShareState =
+  | { profile: Profile; code: string; preview: Preview }
+  | { profile: Profile; error: string };
 
-interface ShareRow {
-  key: "code" | "link" | "discord";
-  label: string;
-  hint: string;
-  value: string;
-  icon: ReactNode;
-}
+const formats = {
+  code: { label: "Code", icon: TextT, hint: "Paste this code into Join lobby in Perfect Sync." },
+  link: { label: "Web link", icon: LinkSimple, hint: "Send this link in chat. It opens a page with the lobby code." },
+  discord: { label: "Discord", icon: DiscordLogo, hint: "For bots and webhooks. Use Web link for regular Discord messages." },
+};
+
+type Format = keyof typeof formats;
+const formatKeys = Object.keys(formats) as Format[];
 
 export function ShareModal({ open, profile, onClose }: ShareModalProps) {
+  return open ? <ShareDialog key={profile.id} profile={profile} onClose={onClose} /> : null;
+}
+
+function ShareDialog({ profile, onClose }: Pick<ShareModalProps, "profile" | "onClose">) {
   const reduce = useReducedMotion();
   const modalRef = useRef<HTMLDivElement>(null);
-  const openRef = useRef(open);
-  const currentProfileRef = useRef(profile);
-  const sessionRef = useRef(0);
-  const requestRef = useRef(0);
-  const [encodeState, setEncodeState] = useState<EncodeState>({ kind: "loading", profileId: profile.id });
-  const [copied, setCopied] = useState<ShareRow["key"] | null>(null);
-  const [clipboardError, setClipboardError] = useState<{ key: ShareRow["key"]; message: string } | null>(null);
-
-  openRef.current = open;
-  currentProfileRef.current = profile;
-
-  const closeShare = useCallback(() => {
-    sessionRef.current += 1;
-    requestRef.current += 1;
-    onClose();
-  }, [onClose]);
-
-  useModalFocus(open, modalRef, closeShare);
-
-  const encode = useCallback((targetProfile: Profile) => {
-    const session = sessionRef.current;
-    const request = ++requestRef.current;
-    const profileId = targetProfile.id;
-    setEncodeState({ kind: "loading", profileId });
-    setCopied(null);
-    setClipboardError(null);
-
-    encodeLobbyCode(targetProfile)
-      .then((code) => {
-        if (!openRef.current || currentProfileRef.current !== targetProfile || sessionRef.current !== session || requestRef.current !== request) return;
-        setEncodeState({ kind: "ready", profileId, code });
-      })
-      .catch((reason: unknown) => {
-        if (!openRef.current || currentProfileRef.current !== targetProfile || sessionRef.current !== session || requestRef.current !== request) return;
-        setEncodeState({ kind: "error", profileId, message: String(reason) });
-      });
-  }, []);
+  const [attempt, setAttempt] = useState(0);
+  const [share, setShare] = useState<ShareState | null>(null);
+  useModalFocus(true, modalRef, onClose);
 
   useEffect(() => {
-    sessionRef.current += 1;
-    requestRef.current += 1;
-    setCopied(null);
-    setClipboardError(null);
-    if (!open) return;
-    encode(profile);
-  }, [encode, open, profile]);
-
-  const currentState = encodeState.profileId === profile.id ? encodeState : { kind: "loading" as const, profileId: profile.id };
-  const rows: ShareRow[] = currentState.kind === "ready"
-    ? [
-        {
-          key: "code",
-          label: "Code",
-          hint: "Paste into Perfect Sync's lobby box.",
-          value: currentState.code,
-          icon: <LinkSimple size={14} />,
-        },
-        {
-          key: "link",
-          label: "Link",
-          hint: "Clickable anywhere. Opens the app.",
-          value: webLobbyLink(profile.name, currentState.code),
-          icon: <LinkSimple size={14} />,
-        },
-        {
-          key: "discord",
-          label: "Discord",
-          hint: "Profile name becomes the clickable link.",
-          value: discordShare(profile.name, currentState.code),
-          icon: <DiscordLogo size={14} />,
-        },
-      ]
-    : [];
-
-  const copy = async (row: ShareRow) => {
-    const session = sessionRef.current;
-    const targetProfile = currentProfileRef.current;
-    setCopied(null);
-    setClipboardError(null);
-    try {
-      if (!navigator.clipboard || typeof navigator.clipboard.writeText !== "function") {
-        throw new Error("Clipboard access is unavailable");
+    let current = true;
+    async function prepare() {
+      try {
+        const code = await encodeLobbyCode(profile);
+        if (!current) return;
+        const preview = await previewCode(code, []);
+        if (current) setShare({ profile, code, preview });
+      } catch (reason) {
+        if (current) setShare({ profile, error: String(reason) });
       }
-      await navigator.clipboard.writeText(row.value);
-      if (!openRef.current || currentProfileRef.current !== targetProfile || sessionRef.current !== session) return;
-      setCopied(row.key);
-    } catch (reason: unknown) {
-      if (!openRef.current || currentProfileRef.current !== targetProfile || sessionRef.current !== session) return;
-      setClipboardError({
-        key: row.key,
-        message: `${String(reason)}. Select the ${row.label.toLowerCase()} value below and copy it manually.`,
-      });
+    }
+    void prepare();
+    return () => { current = false; };
+  }, [profile, attempt]);
+
+  return (
+    <div className="fixed inset-0 z-50 grid place-items-center bg-black/60 p-5" onClick={(event) => event.target === event.currentTarget && onClose()}>
+      <motion.div
+        ref={modalRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="share-title"
+        tabIndex={-1}
+        initial={reduce ? false : { opacity: 0, y: 6 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.14 }}
+        className="glass-strong flex max-h-[calc(100dvh-2.5rem)] w-[584px] max-w-full min-w-0 flex-col rounded-2xl text-[14px] text-ink"
+      >
+        <header className="flex shrink-0 items-start gap-3 border-b border-white/10 px-6 py-4">
+          <ProfileMark color={profile.crewColor} size={36} />
+          <div className="min-w-0 flex-1">
+            <p className="text-[13px] font-medium text-ink-muted">Share lobby</p>
+            <h2 id="share-title" className="mt-0.5 truncate text-[22px] leading-tight font-semibold" title={profile.name}><span className="sr-only">Share lobby: </span><bdi>{profile.name}</bdi></h2>
+          </div>
+          <button type="button" onClick={onClose} aria-label="Close share dialog" className="ring-focus -mr-1 grid size-9 shrink-0 place-items-center rounded-lg text-ink-muted hover:bg-white/10 hover:text-ink">
+            <X size={18} weight="bold" />
+          </button>
+        </header>
+        {share?.profile !== profile ? (
+          <p role="status" className="p-6 text-ink-muted">Creating and checking your lobby code…</p>
+        ) : "error" in share ? (
+          <>
+            <div role="alert" className="scroll-region flex min-h-0 gap-2 overflow-y-auto p-6 text-[#ffacae]">
+              <WarningCircle size={19} className="mt-0.5 shrink-0" />
+              <div className="min-w-0 wrap-anywhere">
+                <p className="font-semibold">Could not create a lobby code</p>
+                <p className="mt-1 text-ink-muted">{share.error}</p>
+              </div>
+            </div>
+            <footer className="flex shrink-0 justify-end gap-2 border-t border-white/10 px-6 py-4">
+              <button type="button" onClick={onClose} className="ring-focus glass rounded-lg px-4 py-2 font-medium">Cancel</button>
+              <button type="button" onClick={() => { setShare(null); setAttempt(attempt + 1); }} className="ring-focus accent-grad rounded-lg px-4 py-2 font-semibold text-[#0d0820]">Try again</button>
+            </footer>
+          </>
+        ) : (
+          <ShareFormats code={share.code} preview={share.preview} onClose={onClose} />
+        )}
+      </motion.div>
+    </div>
+  );
+}
+
+function ShareFormats({ code, preview, onClose }: { code: string; preview: Preview; onClose: () => void }) {
+  const [format, setFormat] = useState<Format>("code");
+  const [copyState, setCopyState] = useState<"idle" | "copying" | "copied" | "manual">("idle");
+  const fieldRef = useRef<HTMLTextAreaElement>(null);
+  const copyRef = useRef<HTMLButtonElement>(null);
+  const { items, levelImposterMaps: maps } = preview;
+  const selected = formats[format];
+  const value = format === "code" ? code : format === "link" ? webLobbyLink(preview.name, code) : discordShare(preview.name, code);
+  const copying = copyState === "copying";
+
+  useEffect(() => {
+    if (copyState === "manual") {
+      fieldRef.current?.focus();
+      fieldRef.current?.select();
+    } else if (copyState === "copied" && document.activeElement === document.body) {
+      copyRef.current?.focus();
+    }
+  }, [copyState]);
+
+  const copy = async () => {
+    setCopyState("copying");
+    try {
+      await navigator.clipboard.writeText(value);
+      setCopyState("copied");
+    } catch {
+      setCopyState("manual");
     }
   };
 
   return (
-    <AnimatePresence>
-      {open && (
-        <motion.div className="fixed inset-0 z-50 grid place-items-center p-4 sm:p-6" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.18 }}>
-          <div className="absolute inset-0 bg-[rgba(6,4,18,0.5)]" style={{ backdropFilter: "blur(2px)" }} onClick={closeShare} />
-
-          <motion.div
-            ref={modalRef}
-            role="dialog"
-            aria-modal="true"
-            aria-label={`Share lobby profile ${profile.name}`}
-            tabIndex={-1}
-            initial={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.96, y: 12 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.97, y: 8 }}
-            transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-            className="glass-strong relative flex max-h-[92vh] w-[600px] max-w-full flex-col rounded-3xl p-5 sm:p-6"
-          >
-            <button type="button" onClick={closeShare} aria-label="Close share dialog" className="ring-focus absolute top-4 right-4 grid h-8 w-8 place-items-center rounded-lg text-ink-faint hover:bg-white/10 hover:text-ink">
-              <X size={16} weight="bold" />
-            </button>
-
-            <h2 className="pr-10 text-[20px] font-semibold text-ink">Share this lobby</h2>
-            <p className="mt-0.5 text-[13px] text-ink-dim">
-              Everyone who opens this gets the exact enabled mods, versions, release assets, and LevelImposter maps from <strong className="inline-block max-w-full truncate align-bottom" title={profile.name}>{profile.name}</strong>.
-            </p>
-
-            <div className="scroll-region mt-4 flex min-h-0 flex-col gap-3 overflow-y-auto pr-1">
-              {currentState.kind === "loading" && (
-                <div className="glass h-20 animate-pulse rounded-xl" role="status" aria-label="Creating share code" />
-              )}
-
-              {currentState.kind === "error" && (
-                <div className="rounded-xl bg-[rgba(226,59,59,0.12)] p-4" role="alert">
-                  <div className="flex items-start gap-2.5 text-[#ff8a8a]">
-                    <WarningCircle size={18} className="mt-0.5 shrink-0" />
-                    <div className="min-w-0">
-                      <p className="text-[13.5px] font-semibold">Could not create a share code</p>
-                      <p className="mt-1 text-[12.5px] break-words">{currentState.message}</p>
-                    </div>
-                  </div>
-                  <button data-autofocus type="button" onClick={() => encode(profile)} className="ring-focus glass mt-3 rounded-lg px-3 py-1.5 text-[12.5px] font-semibold text-ink">Retry creating share code</button>
+    <>
+      <div className="scroll-region min-h-0 overflow-y-auto px-6 py-4">
+        <p className="leading-5 text-ink-muted">Friends can review the profile name, shared mods, versions, release files and maps before applying. Personal mods and local DLLs stay on this device.</p>
+        <fieldset disabled={copying} className="mt-4">
+          <legend className="mb-2 text-[13px] font-semibold">Share as</legend>
+          <div className="grid grid-cols-3 gap-1 rounded-xl border border-white/10 bg-black/15 p-1">
+            {formatKeys.map((key) => {
+              const { label, icon: Icon } = formats[key];
+              return (
+                <label key={key} className="relative cursor-pointer">
+                  <input type="radio" className="peer sr-only" name="share-format" checked={format === key} onChange={() => { setFormat(key); setCopyState("idle"); }} />
+                  <span className="flex min-h-9 items-center justify-center gap-2 rounded-lg text-[13px] font-medium text-ink-muted hover:bg-white/5 peer-checked:bg-white/10 peer-checked:text-accent peer-focus-visible:outline-2 peer-focus-visible:outline-accent">
+                    <Icon size={16} weight="bold" aria-hidden="true" />{label}
+                  </span>
+                </label>
+              );
+            })}
+          </div>
+        </fieldset>
+        <p id="share-hint" className="mt-3 mb-2 text-[13px] text-ink-muted">{selected.hint}</p>
+        <textarea
+          ref={fieldRef}
+          readOnly
+          spellCheck={false}
+          rows={3}
+          value={value}
+          onFocus={(event) => event.currentTarget.select()}
+          aria-label={`${selected.label} to share`}
+          aria-describedby="share-hint"
+          className="ring-focus scroll-region block w-full resize-none rounded-lg border border-white/10 bg-black/20 px-3 py-2.5 font-mono text-[13px] leading-5 break-all text-ink"
+        />
+        <details className="mt-4 border-t border-white/10 pt-3">
+          <summary className="ring-focus cursor-pointer rounded text-[13px] font-medium text-ink-muted hover:text-ink">In this code: {items.length} mod{items.length === 1 ? "" : "s"}, {maps.length} map{maps.length === 1 ? "" : "s"}</summary>
+          <ul className="mt-2 divide-y divide-white/10 text-[13px] wrap-anywhere">
+            {items.map((item) => (
+              <li key={item.repo ?? item.name} className="py-2">
+                <div className="flex items-baseline gap-3">
+                  <bdi className="min-w-0 flex-1">{item.repo ?? item.name}</bdi>
+                  <TrustBadge trust={item.trust ?? "flagged"} />
+                  <bdi className="max-w-1/3 font-mono text-accent">{item.to}</bdi>
                 </div>
-              )}
-
-              {rows.map((row) => {
-                const failed = clipboardError?.key === row.key;
-                const succeeded = copied === row.key;
-                return (
-                  <div key={row.key} className="glass min-w-0 rounded-xl p-3">
-                    <div className="mb-1.5 flex min-w-0 flex-wrap items-center gap-2">
-                      <span className="text-ink-dim">{row.icon}</span>
-                      <span className="text-[12px] font-semibold tracking-[0.1em] text-ink uppercase">{row.label}</span>
-                      <span className="min-w-0 flex-1 truncate text-[11.5px] text-ink-faint" title={row.hint}>{row.hint}</span>
-                      <button
-                        type="button"
-                        onClick={() => void copy(row)}
-                        aria-label={`Copy ${row.label.toLowerCase()} share format`}
-                        className="ring-focus ml-auto flex shrink-0 items-center gap-1.5 rounded-lg bg-white/10 px-2.5 py-1 text-[12px] text-ink hover:bg-white/15"
-                      >
-                        {succeeded ? <Check size={13} weight="bold" /> : <Copy size={13} />}
-                        {succeeded ? `${row.label} copied` : `Copy ${row.label}`}
-                      </button>
-                    </div>
-                    <textarea
-                      readOnly
-                      rows={row.key === "code" ? 2 : 3}
-                      value={row.value}
-                      onFocus={(event) => event.currentTarget.select()}
-                      aria-label={`${row.label} share value; focus to select it for manual copying`}
-                      className="ring-focus scroll-region w-full resize-none overflow-auto rounded-lg bg-black/10 px-2.5 py-2 font-mono text-[12px] break-all text-[#bfe0ff]"
-                    />
-                    <div className={`mt-1.5 min-h-4 text-[11.5px] ${failed ? "text-[#ff8a8a]" : "text-[#aef3d8]"}`} aria-live="polite" role={failed ? "alert" : "status"}>
-                      {failed ? clipboardError.message : succeeded ? `${row.label} copied to the clipboard.` : ""}
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-            {currentState.kind === "ready" && (
-              <p className="mt-3 px-1 text-[12px] leading-snug text-ink-faint">
-                The <strong>Discord</strong> link puts your profile name in clickable text for bot or webhook posts. In a normal message, use the <strong>Link</strong> format.
-              </p>
-            )}
-          </motion.div>
-        </motion.div>
-      )}
-    </AnimatePresence>
+                <p className="mt-0.5 font-mono text-[12px] text-ink-muted"><bdi>{item.asset || "No file pinned"}</bdi></p>
+              </li>
+            ))}
+          </ul>
+          {maps.length > 0 && <p className="mt-2 text-[13px]">LevelImposter map IDs<span className="mt-1 block font-mono text-[12px] wrap-anywhere whitespace-pre-wrap text-ink-muted">{maps.join("\n")}</span></p>}
+        </details>
+      </div>
+      <footer className="shrink-0 border-t border-white/10 px-6 py-4">
+        {copyState === "manual" && <p role="alert" className="mb-3 text-[13px] text-[#ffd9a8]">Clipboard unavailable. Copy the selected text with Ctrl+C or Command+C.</p>}
+        <div className="flex flex-wrap items-center justify-end gap-2">
+          <span role="status" className="mr-auto text-[13px] text-[#aef3d8]">{copyState === "copied" && `${selected.label} copied`}</span>
+          <button type="button" onClick={onClose} className="ring-focus glass rounded-lg px-4 py-2 font-medium">Close</button>
+          <button ref={copyRef} type="button" disabled={copying} onClick={() => void copy()} className="ring-focus accent-grad inline-flex items-center gap-2 rounded-lg px-4 py-2 font-semibold text-[#0d0820] disabled:opacity-60">
+            {copyState === "copied" ? <Check size={16} weight="bold" /> : <Copy size={16} weight="bold" />}
+            {copying ? "Copying…" : `Copy ${format === "discord" ? "Discord link" : selected.label.toLowerCase()}`}
+          </button>
+        </div>
+      </footer>
+    </>
   );
 }

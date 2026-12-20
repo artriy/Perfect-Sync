@@ -8,8 +8,12 @@
 
 use std::ffi::{OsStr, OsString};
 use std::io;
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
+#[cfg(windows)]
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, Stdio};
 #[cfg(any(not(windows), test))]
 use std::time::{Duration, Instant};
 
@@ -89,13 +93,96 @@ fn win32_current_directory(path: &std::path::Path) -> Vec<u16> {
         .collect()
 }
 
+#[cfg(not(windows))]
+pub type ConsoleProcess = Child;
+
+#[cfg(windows)]
+pub struct ConsoleProcess {
+    pid: u32,
+    handle: OwnedHandle,
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+extern "system" {
+    fn WaitForSingleObject(handle: RawHandle, milliseconds: u32) -> u32;
+    fn TerminateProcess(handle: RawHandle, exit_code: u32) -> i32;
+    fn GetExitCodeProcess(handle: RawHandle, exit_code: *mut u32) -> i32;
+    fn GetProcessId(process: RawHandle) -> u32;
+    fn OpenProcess(access: u32, inherit_handle: i32, process_id: u32) -> RawHandle;
+}
+
+#[cfg(windows)]
+const EXIT_CONFIRMATION_MS: u32 = 250;
+
+#[cfg(windows)]
+fn has_exited(handle: &OwnedHandle, milliseconds: u32) -> io::Result<bool> {
+    match unsafe { WaitForSingleObject(handle.as_raw_handle(), milliseconds) } {
+        0 => Ok(true),
+        0x102 => Ok(false),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+#[cfg(windows)]
+fn terminate_process(handle: &OwnedHandle) -> io::Result<()> {
+    if unsafe { TerminateProcess(handle.as_raw_handle(), 1) } == 0 {
+        let error = io::Error::last_os_error();
+        if !has_exited(handle, EXIT_CONFIRMATION_MS)? {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+impl AsRawHandle for ConsoleProcess {
+    fn as_raw_handle(&self) -> RawHandle {
+        self.handle.as_raw_handle()
+    }
+}
+
+#[cfg(windows)]
+impl ConsoleProcess {
+    pub fn id(&self) -> u32 {
+        self.pid
+    }
+
+    pub fn kill(&mut self) -> io::Result<()> {
+        terminate_process(&self.handle)
+    }
+
+    pub fn try_wait(&mut self) -> io::Result<Option<std::process::ExitStatus>> {
+        if has_exited(&self.handle, 0)? {
+            self.exit_status().map(Some)
+        } else {
+            Ok(None)
+        }
+    }
+
+    pub fn wait(&mut self) -> io::Result<std::process::ExitStatus> {
+        has_exited(&self.handle, u32::MAX)?;
+        self.exit_status()
+    }
+
+    fn exit_status(&self) -> io::Result<std::process::ExitStatus> {
+        use std::os::windows::process::ExitStatusExt;
+
+        let mut status = 0;
+        if unsafe { GetExitCodeProcess(self.as_raw_handle(), &mut status) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(std::process::ExitStatus::from_raw(status))
+    }
+}
+
 /// Launch a console helper with usable standard handles. Windows must bypass
 /// `std::process::Command`: inheriting a GUI parent's empty standard handles
 /// produces a visible but blank console that cannot accept input.
 pub fn launch_console_interactive(
     program: &std::path::Path,
     cwd: &std::path::Path,
-) -> io::Result<u32> {
+) -> io::Result<ConsoleProcess> {
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStrExt;
@@ -191,21 +278,15 @@ pub fn launch_console_interactive(
         if created == 0 {
             return Err(io::Error::last_os_error());
         }
-        // SAFETY: CreateProcessW initialized both handles on success. The
-        // caller only needs the process ID; the process and console remain
-        // alive after these owner handles close.
-        unsafe {
-            CloseHandle(process_information.hThread);
-            CloseHandle(process_information.hProcess);
-        }
-        Ok(process_information.dwProcessId)
+        unsafe { CloseHandle(process_information.hThread) };
+        Ok(ConsoleProcess {
+            pid: process_information.dwProcessId,
+            handle: unsafe { OwnedHandle::from_raw_handle(process_information.hProcess) },
+        })
     }
     #[cfg(not(windows))]
     {
-        interactive_command(program)
-            .current_dir(cwd)
-            .spawn()
-            .map(|child| child.id())
+        interactive_command(program).current_dir(cwd).spawn()
     }
 }
 
@@ -222,30 +303,23 @@ pub struct LaunchSpec {
 }
 
 #[cfg(windows)]
-fn windows_path_key(path: &Path) -> String {
-    let mut value = path.to_string_lossy().replace('/', "\\");
-    if value.len() >= 8 && value[..8].eq_ignore_ascii_case(r"\\?\UNC\") {
-        value = format!(r"\\{}", &value[8..]);
-    } else if value.len() >= 4 && value[..4].eq_ignore_ascii_case(r"\\?\") {
-        value = value[4..].to_string();
+fn same_windows_executable(expected: &Path, image: &Path) -> io::Result<bool> {
+    if win32_conventional_path(expected) == win32_conventional_path(image) {
+        return Ok(true);
     }
-    value.trim_end_matches('\\').to_ascii_lowercase()
+    match expected.canonicalize() {
+        Ok(path) => Ok(path == image.canonicalize()?),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg(windows)]
-struct RunningGameProcess {
-    pid: u32,
-    path: PathBuf,
-}
+const SYNCHRONIZE: u32 = 0x0010_0000;
 
 #[cfg(windows)]
-fn running_game_processes(executable: &Path) -> io::Result<Vec<RunningGameProcess>> {
+fn windows_matching_pids(executable_name: &OsStr) -> io::Result<Vec<u32>> {
     use std::os::windows::ffi::OsStringExt;
-
-    let Some(executable_name) = executable.file_name() else {
-        return Ok(Vec::new());
-    };
-    let executable_name = executable_name.to_string_lossy();
 
     type Handle = *mut std::ffi::c_void;
 
@@ -269,18 +343,9 @@ fn running_game_processes(executable: &Path) -> io::Result<Vec<RunningGameProces
         fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> Handle;
         fn Process32FirstW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
         fn Process32NextW(snapshot: Handle, entry: *mut ProcessEntry32W) -> i32;
-        fn OpenProcess(access: u32, inherit_handle: i32, process_id: u32) -> Handle;
-        fn QueryFullProcessImageNameW(
-            process: Handle,
-            flags: u32,
-            executable_name: *mut u16,
-            size: *mut u32,
-        ) -> i32;
-        fn CloseHandle(object: Handle) -> i32;
     }
 
     const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
-    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x0000_1000;
     const ERROR_NO_MORE_FILES: i32 = 18;
     let invalid_handle = -1_isize as Handle;
     // SAFETY: the snapshot call has no borrowed pointer arguments.
@@ -288,74 +353,168 @@ fn running_game_processes(executable: &Path) -> io::Result<Vec<RunningGameProces
     if snapshot == invalid_handle {
         return Err(io::Error::last_os_error());
     }
+    let snapshot = unsafe { OwnedHandle::from_raw_handle(snapshot) };
     let mut entry: ProcessEntry32W = unsafe { std::mem::zeroed() };
     entry.dwSize = std::mem::size_of::<ProcessEntry32W>() as u32;
-    // SAFETY: `entry` has the documented size and remains live for enumeration.
-    let mut present = unsafe { Process32FirstW(snapshot, &mut entry) } != 0;
-    if !present {
-        let error = io::Error::last_os_error();
-        // SAFETY: `snapshot` is a live handle returned above.
-        unsafe { CloseHandle(snapshot) };
-        return if error.raw_os_error() == Some(ERROR_NO_MORE_FILES) {
-            Ok(Vec::new())
-        } else {
-            Err(error)
-        };
-    }
-
-    let mut paths = Vec::new();
-    while present {
+    let mut present = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) };
+    let mut matches = Vec::new();
+    loop {
+        if present == 0 {
+            let error = io::Error::last_os_error();
+            return if error.raw_os_error() == Some(ERROR_NO_MORE_FILES) {
+                Ok(matches)
+            } else {
+                Err(error)
+            };
+        }
         let name_end = entry
             .szExeFile
             .iter()
             .position(|character| *character == 0)
             .unwrap_or(entry.szExeFile.len());
         let process_name = OsString::from_wide(&entry.szExeFile[..name_end]);
-        if process_name
-            .to_string_lossy()
-            .eq_ignore_ascii_case(executable_name.as_ref())
-        {
-            // Access-denied races are normal for processes exiting during the snapshot.
-            // SAFETY: the process ID came from the live Toolhelp snapshot.
-            let process =
-                unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32ProcessID) };
-            if !process.is_null() {
-                let mut buffer = vec![0_u16; 32_768];
-                let mut size = buffer.len() as u32;
-                // SAFETY: the writable buffer has `size` UTF-16 elements.
-                let queried = unsafe {
-                    QueryFullProcessImageNameW(process, 0, buffer.as_mut_ptr(), &mut size)
-                };
-                if queried != 0 {
-                    paths.push(RunningGameProcess {
-                        pid: entry.th32ProcessID,
-                        path: PathBuf::from(OsString::from_wide(&buffer[..size as usize])),
-                    });
-                }
-                // SAFETY: `process` is a live handle returned by OpenProcess.
-                unsafe { CloseHandle(process) };
-            }
+        if process_name.eq_ignore_ascii_case(executable_name) {
+            matches.push(entry.th32ProcessID);
         }
-        // SAFETY: `entry` remains initialized with its documented size.
-        present = unsafe { Process32NextW(snapshot, &mut entry) } != 0;
+        present = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) };
     }
-    // SAFETY: `snapshot` is a live handle returned above.
-    unsafe { CloseHandle(snapshot) };
-    Ok(paths)
+}
+
+#[cfg(windows)]
+fn running_game_processes(executable: Option<&Path>) -> io::Result<Vec<OwnedHandle>> {
+    use std::os::windows::ffi::OsStringExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn QueryFullProcessImageNameW(
+            process: RawHandle,
+            flags: u32,
+            executable_name: *mut u16,
+            size: *mut u32,
+        ) -> i32;
+    }
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x0000_1000;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+    if let Some(path) = executable {
+        crate::profile::reject_reparse(path).map_err(|error| {
+            io::Error::new(
+                error.kind(),
+                format!("Cannot check the selected executable: {error}"),
+            )
+        })?;
+    }
+    let executable_name = executable
+        .unwrap_or_else(|| Path::new(GAME_EXE))
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "Missing executable name"))?;
+    let mut matches = Vec::new();
+    let mut buffer = Vec::new();
+    for pid in windows_matching_pids(executable_name)? {
+        let access = PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE;
+        let process = unsafe { OpenProcess(access, 0, pid) };
+        if process.is_null() {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER)
+                || (error.kind() == io::ErrorKind::PermissionDenied
+                    && !windows_matching_pids(executable_name)?.contains(&pid))
+            {
+                continue;
+            }
+            return Err(io::Error::new(
+                error.kind(),
+                format!("Cannot inspect a matching process: {error}"),
+            ));
+        }
+        let process = unsafe { OwnedHandle::from_raw_handle(process) };
+        buffer.resize(32_768, 0_u16);
+        let mut size = buffer.len() as u32;
+        let queried = unsafe {
+            QueryFullProcessImageNameW(process.as_raw_handle(), 0, buffer.as_mut_ptr(), &mut size)
+        };
+        if queried == 0 {
+            let error = io::Error::last_os_error();
+            if has_exited(&process, EXIT_CONFIRMATION_MS)? {
+                continue;
+            }
+            return Err(io::Error::new(
+                error.kind(),
+                format!("Cannot determine the running executable: {error}"),
+            ));
+        }
+        if has_exited(&process, 0)? {
+            continue;
+        }
+        let image = PathBuf::from(OsString::from_wide(&buffer[..size as usize]));
+        let selected = match executable {
+            Some(path) => match same_windows_executable(path, &image) {
+                Ok(selected) => selected,
+                Err(_) if has_exited(&process, EXIT_CONFIRMATION_MS)? => continue,
+                Err(error) => {
+                    return Err(io::Error::new(
+                        error.kind(),
+                        format!(
+                            "Cannot compare the running game with the selected workspace: {error}"
+                        ),
+                    ))
+                }
+            },
+            None => image
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case(GAME_EXE)),
+        };
+        if selected {
+            matches.push(process);
+        }
+    }
+    Ok(matches)
+}
+
+fn single_game_process<T>(mut processes: Vec<T>) -> io::Result<Option<T>> {
+    if processes.len() > 1 {
+        return Err(io::Error::other(
+            "Multiple Among Us processes are using this workspace",
+        ));
+    }
+    Ok(processes.pop())
+}
+
+#[cfg(windows)]
+pub fn running_game_handle(game_dir: &Path) -> io::Result<Option<OwnedHandle>> {
+    single_game_process(running_game_processes(Some(&game_dir.join(GAME_EXE)))?)
+}
+
+#[cfg(windows)]
+fn terminate_matched_game(query: &OwnedHandle) -> io::Result<()> {
+    const PROCESS_TERMINATE: u32 = 1;
+    let pid = unsafe { GetProcessId(query.as_raw_handle()) };
+    if pid == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let target = unsafe { OpenProcess(PROCESS_TERMINATE | SYNCHRONIZE, 0, pid) };
+    if target.is_null() {
+        let error = io::Error::last_os_error();
+        return if has_exited(query, EXIT_CONFIRMATION_MS)? {
+            Ok(())
+        } else {
+            Err(error)
+        };
+    }
+    let target = unsafe { OwnedHandle::from_raw_handle(target) };
+    if has_exited(query, 0)? {
+        return Ok(());
+    }
+    terminate_process(&target)
 }
 
 /// Query whether one exact executable path is running.
 pub fn try_is_executable_running(executable: &Path) -> io::Result<bool> {
     #[cfg(windows)]
     {
-        let expected = windows_path_key(executable);
-        Ok(running_game_processes(executable)?
-            .iter()
-            .any(|process| windows_path_key(&process.path) == expected))
+        Ok(!running_game_processes(Some(executable))?.is_empty())
     }
     #[cfg(not(windows))]
     {
-        Ok(!unix_game_pids_from_system(executable, false)?.is_empty())
+        Ok(!unix_game_pids_from_system(executable)?.is_empty())
     }
 }
 
@@ -370,7 +529,9 @@ struct WindowMetadata {
 
 #[cfg(any(target_os = "macos", test))]
 fn has_usable_geometry(window: &WindowMetadata) -> bool {
-    window.layer == 0
+    window.owner_pid > 1
+        && window.layer == 0
+        && window.alpha.is_finite()
         && window.alpha > 0.0
         && window.width.is_finite()
         && window.width > 0.0
@@ -384,9 +545,9 @@ fn is_usable_window(
     exact_file_owner_pids: &[u32],
     window: &WindowMetadata,
 ) -> bool {
-    has_usable_geometry(window)
-        && (managed_pids.contains(&window.owner_pid)
-            || exact_file_owner_pids.contains(&window.owner_pid))
+    !managed_pids.is_empty()
+        && has_usable_geometry(window)
+        && (managed_pids.contains(&window.owner_pid) || exact_file_owner_pids == [window.owner_pid])
 }
 
 #[cfg(target_os = "macos")]
@@ -444,7 +605,10 @@ pub fn try_has_usable_window(executable: &Path) -> io::Result<bool> {
             kCGWindowListOptionOnScreenOnly,
         };
 
-        let managed_pids = unix_game_pids_from_system(executable, false)?;
+        let managed_pids = unix_game_pids_from_system(executable)?;
+        if managed_pids.is_empty() {
+            return Ok(false);
+        }
         let windows = copy_window_info(
             kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
             kCGNullWindowID,
@@ -509,54 +673,15 @@ fn unix_process(line: &str) -> Option<(u32, &str)> {
     if state.starts_with('Z') {
         return None;
     }
-    Some((pid.parse().ok()?, command_line.trim_start()))
+    let pid = pid.parse::<u32>().ok()?;
+    (2..=i32::MAX as u32)
+        .contains(&pid)
+        .then_some((pid, command_line.trim_start()))
 }
 
 #[cfg(any(not(windows), test))]
 fn is_argument_boundary(byte: u8) -> bool {
     byte.is_ascii_whitespace() || matches!(byte, b'\'' | b'"')
-}
-
-#[cfg(any(not(windows), test))]
-fn contains_exact_argument(command_line: &str, argument: &str) -> bool {
-    command_line.match_indices(argument).any(|(start, _)| {
-        (start == 0 || is_argument_boundary(command_line.as_bytes()[start - 1]))
-            && (start + argument.len() == command_line.len()
-                || is_argument_boundary(command_line.as_bytes()[start + argument.len()]))
-    })
-}
-
-#[cfg(any(not(windows), test))]
-fn command_line_matches_executable(command_line: &str, executable: &Path) -> bool {
-    let command_line = command_line.replace('\\', "/");
-    let expected = executable.to_string_lossy().replace('\\', "/");
-    if contains_exact_argument(&command_line, &expected) {
-        return true;
-    }
-    let Some(relative) = expected.strip_prefix('/') else {
-        return false;
-    };
-    for prefix in ["//?/unix/", "//??/unix/", "/??/unix/"] {
-        if contains_exact_argument(&command_line, &format!("{prefix}{relative}")) {
-            return true;
-        }
-    }
-    let drive_suffix = format!(":/{relative}");
-    command_line.match_indices(&drive_suffix).any(|(colon, _)| {
-        let Some(drive) = colon.checked_sub(1) else {
-            return false;
-        };
-        if !command_line.as_bytes()[drive].is_ascii_alphabetic() {
-            return false;
-        }
-        let drive_has_boundary = drive == 0
-            || is_argument_boundary(command_line.as_bytes()[drive - 1])
-            || command_line[..drive].ends_with("//?/")
-            || command_line[..drive].ends_with("//??/");
-        drive_has_boundary
-            && (colon + drive_suffix.len() == command_line.len()
-                || is_argument_boundary(command_line.as_bytes()[colon + drive_suffix.len()]))
-    })
 }
 
 #[cfg(any(not(windows), test))]
@@ -578,49 +703,46 @@ fn command_line_has_executable_name(command_line: &str, executable: &Path) -> bo
 }
 
 #[cfg(any(not(windows), test))]
-fn unix_game_pids_with_exact_files(
-    output: &[u8],
-    executable: &Path,
-    include_dispatchers: bool,
-    exact_file_pids: &[u32],
-) -> Vec<u32> {
+fn unix_game_candidates(output: &[u8], executable: &Path) -> Vec<u32> {
     String::from_utf8_lossy(output)
         .lines()
-        .filter_map(|line| {
-            let (pid, command_line) = unix_process(line)?;
-            let dispatcher = is_crossover_dispatcher(command_line);
-            let executable_matches = command_line_matches_executable(command_line, executable);
-            let exact_file_matches = exact_file_pids.contains(&pid)
-                && command_line_has_executable_name(command_line, executable);
-            if (!executable_matches && !exact_file_matches) || (!include_dispatchers && dispatcher)
-            {
-                return None;
-            }
-            Some(pid)
+        .filter_map(unix_process)
+        .filter(|(_, command_line)| {
+            command_line_has_executable_name(command_line, executable)
+                && !is_crossover_dispatcher(command_line)
         })
+        .map(|(pid, _)| pid)
         .collect()
 }
 
-#[cfg(any(all(not(windows), not(target_os = "macos")), test))]
-fn unix_game_pids(output: &[u8], executable: &Path, include_dispatchers: bool) -> Vec<u32> {
-    unix_game_pids_with_exact_files(output, executable, include_dispatchers, &[])
-}
-
 #[cfg(any(target_os = "macos", test))]
-fn lsof_process_ids(output: &[u8]) -> Vec<u32> {
+fn lsof_process_ids(
+    status: Option<i32>,
+    output: &[u8],
+    candidates: &[u32],
+) -> io::Result<Vec<u32>> {
+    let invalid = || io::Error::other("lsof could not verify the executable's process owners");
+    if !matches!(status, Some(0 | 1)) {
+        return Err(invalid());
+    }
     let mut process_ids = Vec::new();
-    for line in String::from_utf8_lossy(output).lines() {
-        let Some(process_id) = line
+    for line in std::str::from_utf8(output).map_err(|_| invalid())?.lines() {
+        if matches!(line, "ftxt" | "fmem") && !process_ids.is_empty() {
+            continue;
+        }
+        let process_id = line
             .strip_prefix('p')
             .and_then(|value| value.parse::<u32>().ok())
-        else {
-            continue;
-        };
+            .filter(|pid| candidates.contains(pid))
+            .ok_or_else(invalid)?;
         if !process_ids.contains(&process_id) {
             process_ids.push(process_id);
         }
     }
-    process_ids
+    if process_ids.is_empty() && status != Some(1) {
+        return Err(invalid());
+    }
+    Ok(process_ids)
 }
 
 #[cfg(target_os = "macos")]
@@ -633,140 +755,340 @@ fn macos_processes_with_exact_file(executable: &Path, candidates: &[u32]) -> io:
             .map(u32::to_string)
             .collect::<Vec<_>>()
             .join(",");
-        let output = command("/usr/sbin/lsof")
-            .args(["-a", "-nP", "-Fp", "-p", &selected, "--"])
-            .arg(executable)
-            .output()?;
-        if !output.status.success() && output.status.code() != Some(1) {
-            return Err(query_failed("lsof", &output));
-        }
-        for process_id in lsof_process_ids(&output.stdout) {
-            if !process_ids.contains(&process_id) {
-                process_ids.push(process_id);
-            }
-        }
+        let mut lsof = command("/usr/sbin/lsof");
+        lsof.args(["-a", "-nP", "-d", "txt,mem", "-Fp", "-p", &selected, "--"])
+            .arg(executable);
+        let (status, output) = unix_query_output(lsof, Duration::from_secs(3))?;
+        process_ids.extend(lsof_process_ids(status.code(), &output, batch)?);
     }
     Ok(process_ids)
 }
 
-#[cfg(not(windows))]
-fn unix_game_pids_from_system(
-    executable: &Path,
-    include_dispatchers: bool,
-) -> io::Result<Vec<u32>> {
-    let output = unix_process_output()?;
-    #[cfg(target_os = "macos")]
-    {
-        let direct =
-            unix_game_pids_with_exact_files(&output.stdout, executable, include_dispatchers, &[]);
-        let candidates = String::from_utf8_lossy(&output.stdout)
-            .lines()
-            .filter_map(unix_process)
-            .filter(|(_, command_line)| {
-                command_line_has_executable_name(command_line, executable)
-                    && !command_line_matches_executable(command_line, executable)
-                    && (include_dispatchers || !is_crossover_dispatcher(command_line))
-            })
-            .map(|(pid, _)| pid)
-            .collect::<Vec<_>>();
-        if candidates.is_empty() {
-            return Ok(direct);
-        }
-        let exact_file_pids = match macos_processes_with_exact_file(executable, &candidates) {
-            Ok(process_ids) => process_ids,
-            Err(_) if !direct.is_empty() => return Ok(direct),
-            Err(error) => return Err(error),
+#[cfg(any(target_os = "linux", test))]
+fn maps_executable(maps: &[u8], executable: &[u8]) -> bool {
+    maps.split(|byte| *byte == b'\n').any(|line| {
+        let Some(start) = line.iter().position(|byte| *byte == b'/') else {
+            return false;
         };
-        Ok(unix_game_pids_with_exact_files(
-            &output.stdout,
-            executable,
-            include_dispatchers,
-            &exact_file_pids,
-        ))
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        Ok(unix_game_pids(
-            &output.stdout,
-            executable,
-            include_dispatchers,
-        ))
+        line[..start]
+            .split(|b| *b == b' ')
+            .nth(1)
+            .and_then(|mode| mode.get(2))
+            == Some(&b'x')
+            && (&line[start..] == executable
+                || line[start..].strip_suffix(b" (deleted)") == Some(executable))
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_process_maps_executable(pid: u32, executable: &Path) -> io::Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+
+    match std::fs::read(format!("/proc/{pid}/maps")) {
+        Ok(maps) => Ok(maps_executable(&maps, executable.as_os_str().as_bytes())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(error),
     }
 }
 
 #[cfg(not(windows))]
-fn unix_process_output() -> io::Result<Output> {
-    let output = command("ps")
-        .args(["-axww", "-o", "pid=,state=,command="])
-        .output()?;
-    if output.status.success() {
-        Ok(output)
-    } else {
-        Err(query_failed("ps", &output))
+fn unix_executable_path(executable: &Path) -> io::Result<PathBuf> {
+    #[cfg(target_os = "linux")]
+    for parent in executable.ancestors().skip(1) {
+        let dir = if parent.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            parent
+        };
+        match dir.canonicalize() {
+            Ok(mut path) => {
+                let suffix = executable.strip_prefix(parent).map_err(io::Error::other)?;
+                if suffix
+                    .components()
+                    .any(|part| part == std::path::Component::ParentDir)
+                {
+                    return Err(io::Error::other(
+                        "Cannot resolve a missing parent directory",
+                    ));
+                }
+                path.push(suffix);
+                return Ok(path);
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        }
     }
+    executable.canonicalize()
+}
+
+#[cfg(not(windows))]
+fn unix_game_pids_from_system(executable: &Path) -> io::Result<Vec<u32>> {
+    crate::profile::reject_reparse(executable)?;
+    let candidates =
+        unix_game_candidates(&unix_process_output("pid=,state=,command=")?, executable);
+    if candidates.is_empty() {
+        return Ok(candidates);
+    }
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let executable = match unix_executable_path(executable) {
+            Ok(path) => path,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error),
+        };
+        if executable.metadata()?.nlink() != 1 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "The game executable has multiple links. Cannot verify its process owner.",
+            ));
+        }
+        macos_processes_with_exact_file(&executable, &candidates)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let executable = unix_executable_path(executable)?;
+        let bytes = executable.as_os_str().as_bytes();
+        if bytes.contains(&b'\n') || bytes.windows(4).any(|part| part == b"\\012") {
+            return Err(io::Error::other(
+                "Ambiguous executable path in Linux process maps",
+            ));
+        }
+        let mut matches = Vec::new();
+        for pid in candidates {
+            if linux_process_maps_executable(pid, &executable)? {
+                matches.push(pid);
+            }
+        }
+        Ok(matches)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "Cannot verify process ownership",
+        ))
+    }
+}
+
+#[cfg(unix)]
+fn unix_query_output(
+    mut query: Command,
+    timeout: Duration,
+) -> io::Result<(std::process::ExitStatus, Vec<u8>)> {
+    use std::io::Read;
+    use std::os::fd::OwnedFd;
+    use std::os::unix::net::UnixStream;
+
+    let (mut reader, writer) = UnixStream::pair()?;
+    let mut child = query
+        .stdin(Stdio::null())
+        .stdout(OwnedFd::from(writer.try_clone()?))
+        .stderr(OwnedFd::from(writer))
+        .spawn()?;
+    drop(query);
+    let deadline = Instant::now() + timeout;
+    let timed_out = || io::Error::new(io::ErrorKind::TimedOut, "Process query timed out");
+    let result = (|| {
+        let mut output = Vec::new();
+        let mut buffer = [0_u8; 8192];
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(timed_out());
+            }
+            reader.set_read_timeout(Some(remaining))?;
+            match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(n) => output.extend_from_slice(&buffer[..n]),
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => return Err(timed_out()),
+                Err(error) => return Err(error),
+            }
+        }
+        while Instant::now() < deadline {
+            if let Some(status) = child.try_wait()? {
+                return Ok((status, output));
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Err(timed_out())
+    })();
+    if result.is_err() {
+        child.kill()?;
+        child.wait()?;
+    }
+    result
+}
+
+#[cfg(not(windows))]
+fn unix_process_output(columns: &str) -> io::Result<Vec<u8>> {
+    let mut ps = command("/bin/ps");
+    ps.args(["-axww", "-o", columns]);
+    let (status, output) = unix_query_output(ps, Duration::from_secs(3))?;
+    if !status.success() || !valid_process_snapshot(&output) {
+        return Err(io::Error::other("ps could not enumerate processes"));
+    }
+    Ok(output)
+}
+
+#[cfg(unix)]
+fn launcher_group_alive(launcher_pid: u32) -> io::Result<bool> {
+    let output = unix_process_output("pid=,state=,pgid=")?;
+    for (_, group) in String::from_utf8_lossy(&output)
+        .lines()
+        .filter_map(unix_process)
+    {
+        let group = group.trim_end().parse::<u32>().map_err(io::Error::other)?;
+        if group == launcher_pid {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[cfg(any(not(windows), test))]
+fn valid_process_snapshot(output: &[u8]) -> bool {
+    let mut seen = false;
+    for line in output
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        let mut fields = line
+            .split(|byte| byte.is_ascii_whitespace())
+            .filter(|field| !field.is_empty());
+        let pid = fields
+            .next()
+            .and_then(|field| std::str::from_utf8(field).ok())
+            .and_then(|pid| pid.parse::<u32>().ok());
+        if pid.is_none() || fields.next().is_none() || fields.next().is_none() {
+            return false;
+        }
+        seen = true;
+    }
+    seen
+}
+
+#[cfg(not(any(
+    windows,
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+)))]
+fn signal_game(_pid: u32, _executable: &Path, _signal: i32) -> io::Result<()> {
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "Cannot signal this process safely",
+    ))
+}
+
+#[cfg(any(
+    target_os = "macos",
+    all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )
+))]
+fn signal_game(pid: u32, executable: &Path, signal: i32) -> io::Result<()> {
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    let status = {
+        use std::os::fd::AsRawFd;
+        extern "C" {
+            fn syscall(number: std::ffi::c_long, ...) -> std::ffi::c_long;
+        }
+        const SYS_PIDFD_SEND_SIGNAL: std::ffi::c_long = 424;
+        let process = match std::fs::File::open(format!("/proc/{pid}")) {
+            Ok(process) => process,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error),
+        };
+        if !linux_process_maps_executable(pid, executable)? {
+            return Ok(());
+        }
+        unsafe {
+            syscall(
+                SYS_PIDFD_SEND_SIGNAL,
+                process.as_raw_fd(),
+                signal,
+                std::ptr::null::<std::ffi::c_void>(),
+                0_u32,
+            )
+        }
+    };
+    #[cfg(target_os = "macos")]
+    let status = {
+        extern "C" {
+            fn kill(pid: i32, signal: i32) -> i32;
+        }
+        if macos_processes_with_exact_file(executable, &[pid])?.is_empty() {
+            return Ok(());
+        }
+        unsafe { kill(pid as i32, signal) }
+    };
+    if status != 0 {
+        let error = io::Error::last_os_error();
+        if error.raw_os_error() != Some(3) {
+            return Err(error);
+        }
+    }
+    Ok(())
 }
 
 pub fn terminate_game_dir(game_dir: &Path) -> io::Result<bool> {
-    let executable = game_dir.join(GAME_EXE);
+    crate::profile::reject_reparse(game_dir)?;
     #[cfg(windows)]
     {
-        let expected = windows_path_key(&executable);
-        let processes = running_game_processes(&executable)?
-            .into_iter()
-            .filter(|process| windows_path_key(&process.path) == expected)
-            .collect::<Vec<_>>();
-        if processes.is_empty() {
+        let Some(process) = running_game_handle(game_dir)? else {
             return Ok(false);
-        }
-        let mut termination_error = None;
-        for process in processes {
-            let output = command("taskkill")
-                .args(["/PID", &process.pid.to_string(), "/T", "/F"])
-                .output()?;
-            if !output.status.success() {
-                termination_error = Some(query_failed("taskkill", &output));
-            }
+        };
+        terminate_matched_game(&process)?;
+        if !has_exited(&process, 2_000)? {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Windows is still closing Among Us",
+            ));
         }
         if try_is_game_dir_running(game_dir)? {
-            return Err(termination_error
-                .unwrap_or_else(|| io::Error::other("Among Us did not stop after taskkill")));
+            return Err(io::Error::other(
+                "Another Among Us process is still running here",
+            ));
         }
         Ok(true)
     }
     #[cfg(not(windows))]
     {
-        let processes = unix_game_pids_from_system(&executable, true)?;
-        if processes.is_empty() {
+        let executable = game_dir.join(GAME_EXE);
+        let Some(pid) = single_game_process(unix_game_pids_from_system(&executable)?)? else {
             return Ok(false);
-        }
-        let mut termination_error = None;
-        for pid in processes {
-            let output = command("kill").args(["-TERM", &pid.to_string()]).output()?;
-            if !output.status.success() {
-                termination_error = Some(query_failed("kill", &output));
-            }
-        }
+        };
+        let executable = unix_executable_path(&executable)?;
+        signal_game(pid, &executable, 15)?;
         let deadline = Instant::now() + Duration::from_secs(2);
-        let mut remaining;
         loop {
-            remaining = unix_game_pids_from_system(&executable, true)?;
-            if remaining.is_empty() {
+            let Some(remaining) = single_game_process(unix_game_pids_from_system(&executable)?)?
+            else {
                 return Ok(true);
+            };
+            if remaining != pid {
+                return Err(io::Error::other(
+                    "Another Among Us process is running in this workspace",
+                ));
             }
             if Instant::now() >= deadline {
+                signal_game(pid, &executable, 9)?;
                 break;
             }
             std::thread::sleep(Duration::from_millis(100));
         }
-        for pid in remaining {
-            let output = command("kill").args(["-KILL", &pid.to_string()]).output()?;
-            if !output.status.success() {
-                termination_error = Some(query_failed("kill", &output));
-            }
-        }
-        if !unix_game_pids_from_system(&executable, true)?.is_empty() {
-            return Err(termination_error
-                .unwrap_or_else(|| io::Error::other("Among Us did not stop after SIGKILL")));
+        if !unix_game_pids_from_system(&executable)?.is_empty() {
+            return Err(io::Error::other(
+                "Among Us is still running in this workspace",
+            ));
         }
         Ok(true)
     }
@@ -777,40 +1099,16 @@ pub fn terminate_game_dir(game_dir: &Path) -> io::Result<bool> {
 pub fn try_is_running() -> io::Result<bool> {
     #[cfg(windows)]
     {
-        interpret_tasklist(
-            command("tasklist")
-                .args(["/FI", &format!("IMAGENAME eq {GAME_EXE}"), "/NH"])
-                .output(),
-        )
+        Ok(!running_game_processes(None)?.is_empty())
     }
     #[cfg(not(windows))]
     {
-        Ok(String::from_utf8_lossy(&unix_process_output()?.stdout)
-            .lines()
-            .filter_map(unix_process)
-            .any(|(_, command_line)| {
-                command_line.contains(GAME_EXE) && !is_crossover_dispatcher(command_line)
-            }))
+        Ok(!unix_game_candidates(
+            &unix_process_output("pid=,state=,command=")?,
+            Path::new(GAME_EXE),
+        )
+        .is_empty())
     }
-}
-
-fn query_failed(helper: &str, output: &Output) -> io::Error {
-    io::Error::other(format!(
-        "{helper} process query failed with status {}: {}",
-        output.status,
-        String::from_utf8_lossy(&output.stderr).trim()
-    ))
-}
-
-#[cfg(windows)]
-fn interpret_tasklist(result: io::Result<Output>) -> io::Result<bool> {
-    let output = result?;
-    if !output.status.success() {
-        return Err(query_failed("tasklist", &output));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .to_ascii_lowercase()
-        .contains(&GAME_EXE.to_ascii_lowercase()))
 }
 
 /// Compatibility wrapper for existing boolean callsites. Query failures are
@@ -819,8 +1117,67 @@ pub fn is_running() -> bool {
     try_is_running().unwrap_or(true)
 }
 
+#[derive(Debug)]
+pub struct GameLauncher {
+    pub child: Child,
+    #[cfg(unix)]
+    pub handoff: LauncherHandoff,
+}
+
+#[cfg(unix)]
+#[derive(Debug)]
+pub struct LauncherHandoff {
+    group: u32,
+    descendants: std::os::unix::net::UnixStream,
+}
+
+#[cfg(unix)]
+impl LauncherHandoff {
+    pub fn is_active(&self) -> io::Result<bool> {
+        use std::io::Read;
+        match (&self.descendants).read(&mut [0]) {
+            Ok(0) => launcher_group_alive(self.group),
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => Ok(true),
+            Err(error) => Err(error),
+        }
+    }
+}
+
+pub fn spawn_launcher(mut command: Command) -> io::Result<GameLauncher> {
+    #[cfg(unix)]
+    let descendants = {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        unsafe extern "C" {
+            fn dup(fd: i32) -> i32;
+        }
+        let (monitor, inherited) = UnixStream::pair()?;
+        monitor.set_nonblocking(true)?;
+        command.process_group(0);
+        unsafe {
+            command.pre_exec(move || {
+                if dup(inherited.as_raw_fd()) == -1 {
+                    return Err(io::Error::last_os_error());
+                }
+                Ok(())
+            });
+        }
+        monitor
+    };
+    let child = command.spawn()?;
+    Ok(GameLauncher {
+        #[cfg(unix)]
+        handoff: LauncherHandoff {
+            group: child.id(),
+            descendants,
+        },
+        child,
+    })
+}
+
 /// Spawn the game from a launch spec. Caller must ensure it is not already running.
-pub fn launch(spec: &LaunchSpec) -> io::Result<Child> {
+pub fn launch(spec: &LaunchSpec) -> io::Result<GameLauncher> {
     if let Some(message) = &spec.error {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, message.clone()));
     }
@@ -842,12 +1199,12 @@ pub fn launch(spec: &LaunchSpec) -> io::Result<Child> {
     for (k, v) in &spec.env {
         cmd.env(k, v);
     }
-    cmd.spawn()
+    spawn_launcher(cmd)
 }
 
 /// Spawn an interactive helper from a launch spec. Standard streams stay
 /// inherited on every host; Windows also receives a dedicated console window.
-pub fn launch_interactive(spec: &LaunchSpec) -> io::Result<Child> {
+pub fn launch_interactive(spec: &LaunchSpec) -> io::Result<GameLauncher> {
     if let Some(message) = &spec.error {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, message.clone()));
     }
@@ -863,7 +1220,7 @@ pub fn launch_interactive(spec: &LaunchSpec) -> io::Result<Child> {
     for (key, value) in &spec.env {
         cmd.env(key, value);
     }
-    cmd.spawn()
+    spawn_launcher(cmd)
 }
 
 #[cfg(test)]
@@ -909,6 +1266,7 @@ mod query_tests {
             metadata(1, 1.0, 1280.0, 720.0),
             metadata(0, 0.0, 1280.0, 720.0),
             metadata(0, -1.0, 1280.0, 720.0),
+            metadata(0, f64::INFINITY, 1280.0, 720.0),
             metadata(0, 1.0, 0.0, 720.0),
             metadata(0, 1.0, 1280.0, 0.0),
             metadata(0, 1.0, f64::NAN, 720.0),
@@ -945,6 +1303,8 @@ mod query_tests {
 
         assert!(!is_usable_window(&[401], &[], &window));
         assert!(is_usable_window(&[401], &[404], &window));
+        assert!(!is_usable_window(&[], &[404], &window));
+        assert!(!is_usable_window(&[401], &[404, 405], &window));
     }
 
     #[test]
@@ -959,6 +1319,16 @@ mod query_tests {
 
         assert!(!is_usable_window(&[401], &[404], &unrelated_window));
     }
+    #[test]
+    fn incomplete_process_snapshots_are_not_absence() {
+        assert!(valid_process_snapshot(b"1 S /sbin/init\n42 Z [wine]\n"));
+        assert!(!valid_process_snapshot(b""));
+        assert!(!valid_process_snapshot(b"123 S /usr/bin/wine\n124 S\n"));
+        assert!(!valid_process_snapshot(
+            b"123 S /usr/bin/wine\nps: access denied\n"
+        ));
+    }
+
     #[test]
     fn unix_process_matching_rejects_zombies() {
         assert_eq!(
@@ -986,14 +1356,24 @@ mod query_tests {
             "  209 S  /Applications/CrossOver.app/Contents/SharedSupport/CrossOver/lib/wine/x86_64-unix/wineloader Y:\\Perfect Sync\\Other\\current\\Among Us.exe\n",
         );
 
+        let candidates = unix_game_candidates(output.as_bytes(), game);
+        assert!(!candidates.contains(&207));
         assert_eq!(
-            unix_game_pids(output.as_bytes(), game, false),
+            lsof_process_ids(Some(0), b"p201\np203\np204\np205\n", &candidates).unwrap(),
             vec![201, 203, 204, 205]
         );
         assert_eq!(
-            unix_game_pids_with_exact_files(output.as_bytes(), game, false, &[202, 208]),
+            lsof_process_ids(
+                Some(0),
+                b"p201\np202\np203\np204\np205\np208\n",
+                &candidates
+            )
+            .unwrap(),
             vec![201, 202, 203, 204, 205, 208]
         );
+        assert!(lsof_process_ids(Some(1), b"", &candidates)
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -1006,21 +1386,48 @@ mod query_tests {
             "  304 S  /opt/cxoffice/bin/wine --bottle AU --wait-children -- Among Us.exe\n",
         );
 
-        assert!(unix_game_pids(output.as_bytes(), game, false).is_empty());
+        let candidates = unix_game_candidates(output.as_bytes(), game);
+        assert_eq!(candidates, vec![301, 302]);
         assert_eq!(
-            unix_game_pids_with_exact_files(output.as_bytes(), game, false, &[301]),
+            lsof_process_ids(Some(0), b"p301\n", &candidates).unwrap(),
             vec![301]
         );
-        assert_eq!(
-            unix_game_pids_with_exact_files(output.as_bytes(), game, true, &[301, 304]),
-            vec![301, 304]
-        );
+        assert!(lsof_process_ids(Some(0), b"p304\n", &candidates).is_err());
     }
 
     #[test]
     fn lsof_process_id_fields_are_bounded_to_valid_unique_pids() {
-        let output = b"p301\nfcwd\nn/Users/u/Perfect Sync/Main/current\np301\np302\npnot-a-pid\n";
-        assert_eq!(lsof_process_ids(output), vec![301, 302]);
+        let pids = &[301, 302];
+        assert_eq!(
+            lsof_process_ids(Some(0), b"p301\nftxt\np301\np302\nfmem\n", pids).unwrap(),
+            vec![301, 302]
+        );
+        assert!(lsof_process_ids(Some(1), b"lsof: permission denied\n", pids).is_err());
+        assert!(lsof_process_ids(Some(1), b"p301\nlsof: denied\n", pids).is_err());
+        assert!(lsof_process_ids(Some(0), b"p301\npnot-a-pid\n", pids).is_err());
+        assert!(lsof_process_ids(Some(0), b"p999\n", pids).is_err());
+        assert!(lsof_process_ids(Some(0), b"", pids).is_err());
+        assert!(lsof_process_ids(None, b"p301\n", pids).is_err());
+        assert!(lsof_process_ids(Some(2), b"", pids).is_err());
+    }
+
+    #[test]
+    fn executable_maps_are_exact_even_for_non_utf8_paths() {
+        let maps = b"4000-5fff r-xp 0000 08:01 1 /Games/\xff Alpha/Among Us.exe\n\
+                     6000-7fff r--p 0000 08:01 2 /Games/Neighbor/Among Us.exe\n";
+        assert!(maps_executable(maps, b"/Games/\xff Alpha/Among Us.exe"));
+        assert!(!maps_executable(maps, b"/Games/\xfe Alpha/Among Us.exe"));
+        assert!(!maps_executable(maps, b"/Games/Neighbor/Among Us.exe"));
+        assert!(!maps_executable(maps, b"/Among Us.exe"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn blocked_query_is_not_an_empty_snapshot() {
+        let mut blocked = command("/bin/sleep");
+        blocked.arg("5");
+        let error = unix_query_output(blocked, Duration::from_millis(50)).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]
@@ -1038,13 +1445,12 @@ mod query_tests {
         );
 
         assert_eq!(
-            unix_game_pids(output.as_bytes(), game, false),
+            unix_game_candidates(output.as_bytes(), game),
             vec![102, 104]
         );
-        assert_eq!(
-            unix_game_pids(output.as_bytes(), game, true),
-            vec![101, 102, 104, 106, 107, 108]
-        );
+        for invalid in ["0", "1", "-1", "4294967295"] {
+            assert!(unix_process(&format!("{invalid} S Among Us.exe")).is_none());
+        }
     }
 
     #[test]
@@ -1059,9 +1465,10 @@ mod query_tests {
             "  404 S  /usr/bin/wine C:\\Program Files (x86)\\Steam\\steam.exe\n",
         );
 
-        assert_eq!(unix_game_pids(output.as_bytes(), steam, false), vec![401]);
+        let candidates = unix_game_candidates(output.as_bytes(), steam);
+        assert_eq!(candidates, vec![401, 402, 404]);
         assert_eq!(
-            unix_game_pids_with_exact_files(output.as_bytes(), steam, false, &[404]),
+            lsof_process_ids(Some(0), b"p401\np404\n", &candidates).unwrap(),
             vec![401, 404]
         );
     }
@@ -1101,6 +1508,17 @@ mod tests {
         game.wait().unwrap();
     }
 
+    #[test]
+    fn windows_image_comparison_handles_unicode_at_prefix_boundaries() {
+        let path = Path::new(r"C:\Game雪\Among Us.exe");
+        assert!(same_windows_executable(path, Path::new(r"\\?\C:\Game雪\Among Us.exe")).unwrap());
+        assert!(same_windows_executable(
+            Path::new(r"C:\a雪\Among Us.exe"),
+            Path::new(r"\\?\C:\a雪\Among Us.exe")
+        )
+        .unwrap());
+    }
+
     const NO_CONSOLE_CHILD: &str = "PERFECT_SYNC_NO_CONSOLE_CHILD";
     const INTERACTIVE_CONSOLE_CHILD: &str = "PERFECT_SYNC_INTERACTIVE_CONSOLE_CHILD";
     const PATH_QUERY_CHILD: &str = "PERFECT_SYNC_PATH_QUERY_CHILD";
@@ -1111,6 +1529,128 @@ mod tests {
     extern "system" {
         fn GetConsoleWindow() -> isize;
         fn SetStdHandle(standard_handle: u32, handle: isize) -> i32;
+    }
+
+    struct OrdinaryThread;
+
+    #[link(name = "advapi32")]
+    extern "system" {
+        fn LookupPrivilegeValueW(system: *const u16, name: *const u16, luid: *mut [u32; 2]) -> i32;
+        fn ImpersonateSelf(level: i32) -> i32;
+        fn RevertToSelf() -> i32;
+        fn OpenThreadToken(
+            thread: RawHandle,
+            access: u32,
+            as_self: i32,
+            token: *mut RawHandle,
+        ) -> i32;
+        fn AdjustTokenPrivileges(
+            token: RawHandle,
+            disable_all: i32,
+            state: RawHandle,
+            length: u32,
+            previous: RawHandle,
+            returned: *mut u32,
+        ) -> i32;
+    }
+
+    impl OrdinaryThread {
+        fn without_debug_privilege() -> Self {
+            #[link(name = "kernel32")]
+            extern "system" {
+                fn GetCurrentThread() -> RawHandle;
+            }
+            const SECURITY_IMPERSONATION: i32 = 2;
+            const TOKEN_ADJUST_PRIVILEGES: u32 = 0x20;
+            assert_ne!(unsafe { ImpersonateSelf(SECURITY_IMPERSONATION) }, 0);
+            let scope = OrdinaryThread;
+            let mut token = std::ptr::null_mut();
+            assert_ne!(
+                unsafe {
+                    OpenThreadToken(GetCurrentThread(), TOKEN_ADJUST_PRIVILEGES, 1, &mut token)
+                },
+                0
+            );
+            let token = unsafe { OwnedHandle::from_raw_handle(token) };
+            #[repr(C)]
+            struct DisabledPrivilege {
+                count: u32,
+                luid: [u32; 2],
+                attributes: u32,
+            }
+            let mut disabled = DisabledPrivilege {
+                count: 1,
+                luid: [0; 2],
+                attributes: 0,
+            };
+            let name: Vec<_> = "SeDebugPrivilege\0".encode_utf16().collect();
+            assert_ne!(
+                unsafe {
+                    LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut disabled.luid)
+                },
+                0
+            );
+            assert_ne!(
+                unsafe {
+                    AdjustTokenPrivileges(
+                        token.as_raw_handle(),
+                        0,
+                        std::ptr::addr_of_mut!(disabled).cast(),
+                        0,
+                        std::ptr::null_mut(),
+                        std::ptr::null_mut(),
+                    )
+                },
+                0
+            );
+            scope
+        }
+    }
+
+    impl Drop for OrdinaryThread {
+        fn drop(&mut self) {
+            assert_ne!(unsafe { RevertToSelf() }, 0);
+        }
+    }
+
+    fn deny_new_termination_handles(child: &Child) {
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                text: *const u16,
+                revision: u32,
+                descriptor: *mut RawHandle,
+                size: *mut u32,
+            ) -> i32;
+            fn SetKernelObjectSecurity(
+                object: RawHandle,
+                information: u32,
+                descriptor: RawHandle,
+            ) -> i32;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn LocalFree(memory: RawHandle) -> RawHandle;
+        }
+        const DACL_SECURITY_INFORMATION: u32 = 4;
+        let text: Vec<u16> = "D:(D;;0x1;;;WD)(A;;0x00101000;;;WD)\0"
+            .encode_utf16()
+            .collect();
+        let mut descriptor = std::ptr::null_mut();
+        let converted = unsafe {
+            ConvertStringSecurityDescriptorToSecurityDescriptorW(
+                text.as_ptr(),
+                1,
+                &mut descriptor,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(converted, 0);
+        let applied = unsafe {
+            SetKernelObjectSecurity(child.as_raw_handle(), DACL_SECURITY_INFORMATION, descriptor)
+        };
+        unsafe { LocalFree(descriptor) };
+        assert_ne!(applied, 0);
     }
 
     #[test]
@@ -1135,7 +1675,7 @@ mod tests {
                 assert_ne!(SetStdHandle(STD_ERROR_HANDLE, CLOSED_HANDLE_VALUE), 0);
             }
             let executable = std::env::current_exe().unwrap();
-            let mut child = launch(&LaunchSpec {
+            let mut launcher = launch(&LaunchSpec {
                 program: executable,
                 args: vec![OsString::from("--exact"), OsString::from(TEST_NAME)],
                 cwd: std::env::current_dir().unwrap(),
@@ -1143,7 +1683,7 @@ mod tests {
                 error: None,
             })
             .unwrap();
-            assert!(child.wait().unwrap().success());
+            assert!(launcher.child.wait().unwrap().success());
             return;
         }
 
@@ -1246,8 +1786,8 @@ mod tests {
         }
 
         let temp = tempfile::tempdir().unwrap();
-        let first_dir = temp.path().join("steam-profile");
-        let second_dir = temp.path().join("epic-profile");
+        let first_dir = temp.path().join("雪 steam-profile");
+        let second_dir = temp.path().join("雪 epic-profile");
         std::fs::create_dir(&first_dir).unwrap();
         std::fs::create_dir(&second_dir).unwrap();
         let current_executable = std::env::current_exe().unwrap();
@@ -1267,6 +1807,8 @@ mod tests {
         };
         let mut first = spawn_game(&first_executable);
         let mut second = spawn_game(&second_executable);
+        deny_new_termination_handles(&second);
+        let _ordinary = OrdinaryThread::without_debug_privilege();
 
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
         loop {
@@ -1282,10 +1824,14 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(25));
         }
 
-        first.kill().unwrap();
+        assert!(terminate_game_dir(&first_dir).unwrap());
         first.wait().unwrap();
         assert!(!try_is_game_dir_running(&first_dir).unwrap());
         assert!(try_is_game_dir_running(&second_dir).unwrap());
+        assert_eq!(
+            terminate_game_dir(&second_dir).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
         second.kill().unwrap();
         second.wait().unwrap();
     }

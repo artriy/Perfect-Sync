@@ -11,7 +11,7 @@ export function Toast({ toast, onDismiss }: { toast: ToastState | null; onDismis
   const reduce = useReducedMotion();
 
   return (
-    <div data-modal-exempt className="pointer-events-none fixed inset-x-0 bottom-4 z-[60] flex justify-center px-4 sm:bottom-6">
+    <div data-modal-exempt className="pointer-events-none fixed inset-x-0 bottom-24 z-[65] flex justify-center px-4">
       <AnimatePresence>
         {toast && (
           <motion.div
@@ -23,7 +23,7 @@ export function Toast({ toast, onDismiss }: { toast: ToastState | null; onDismis
             animate={reduce ? { opacity: 1 } : { opacity: 1, y: 0 }}
             exit={reduce ? { opacity: 0 } : { opacity: 0, y: 10 }}
             transition={{ duration: reduce ? 0.01 : 0.22, ease: [0.16, 1, 0.3, 1] }}
-            className="glass-strong pointer-events-auto flex max-h-[calc(100dvh-2rem)] w-full max-w-xl min-w-0 items-start gap-2 overflow-y-auto rounded-xl px-4 py-3 text-[13.5px] text-ink"
+            className="glass-strong pointer-events-auto flex max-h-[30dvh] w-full max-w-xl min-w-0 items-start gap-2 overflow-y-auto rounded-xl px-4 py-3 text-[13.5px] text-ink"
           >
             {toast.kind === "error" ? (
               <WarningCircle size={17} weight="fill" className="mt-0.5 shrink-0 text-[#ff8a8a]" aria-hidden="true" />

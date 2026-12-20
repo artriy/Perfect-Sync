@@ -1,11 +1,6 @@
-//! Town of Us - Mira ships its custom hats as two files beside the plugin DLL.
-//! Perfect Sync installs the release's bare DLL, so launch preparation extracts
-//! the matching `touhats.bundle` and `touhats.catalog` from the official full
-//! release pack and tracks their exact content in the game plugins directory.
-
-use crate::profile::ProfileRecord;
-use crate::resolver::{Release, ResolvedDownload};
-use crate::types::Store;
+use crate::profile::{ProfileRecord, TOU_REQUIRED_FILES};
+use crate::resolver::{Asset, Release, ResolvedDownload};
+use crate::types::{Runtime, Store};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs::{self, File};
@@ -16,6 +11,9 @@ pub const PACKAGE_ID: &str = "AU-Avengers/TOU-Mira";
 pub const BUNDLE_NAME: &str = "touhats.bundle";
 pub const CATALOG_NAME: &str = "touhats.catalog";
 pub const MARKER_NAME: &str = ".perfectsync-tou-cosmetics.json";
+pub const LEGACY_PACKAGE_FILES: &[&str] = &["plugins/touhats.bundle", "plugins/touhats.catalog"];
+pub const MODERN_PACKAGE_FILES: &[&str] =
+    &["plugins/CorsacCosmetics.dll", "plugins/AchievementsAPI.dll"];
 
 const MARKER_SCHEMA: u8 = 1;
 const MAX_ARCHIVE_ENTRIES: usize = 8_192;
@@ -70,56 +68,77 @@ pub fn active_version(profile: &ProfileRecord) -> Option<&str> {
         .filter(|version| !version.is_empty())
 }
 
-fn asset_tokens(name: &str) -> impl Iterator<Item = &str> {
-    name.split(|character: char| !character.is_ascii_alphanumeric())
-        .filter(|token| !token.is_empty())
-}
-
-fn supports_store(tokens: &[&str], arch: &str, store: Store) -> bool {
-    let has = |expected: &str| {
-        tokens
-            .iter()
-            .any(|token| token.eq_ignore_ascii_case(expected))
-    };
-    match store {
-        Store::Steam => has("steam"),
-        Store::Epic => has("epic"),
-        Store::Itch => has("itch"),
-        Store::Msstore => has("msstore"),
-        Store::Manual if arch == "x86" => has("steam") || has("itch"),
-        Store::Manual if arch == "x64" => has("epic") || has("msstore"),
-        Store::Manual => false,
+pub(crate) fn validate_package_files(contains: impl Fn(&str) -> bool) -> io::Result<()> {
+    for required in TOU_REQUIRED_FILES {
+        if !contains(required) {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                format!("Town of Us ZIP is missing required file {required}"),
+            ));
+        }
+    }
+    let count = |files: &[&str]| files.iter().filter(|name| contains(name)).count();
+    match (count(LEGACY_PACKAGE_FILES), count(MODERN_PACKAGE_FILES)) {
+        (2, 0) | (0, 2) => Ok(()),
+        _ => Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Town of Us ZIP must include either both touhats files or both CorsacCosmetics.dll and AchievementsAPI.dll",
+        )),
     }
 }
 
-/// Select the official full Windows pack matching the executable architecture
-/// and store. The bare DLL is intentionally ignored because it omits the hats.
-pub fn select_release_pack(
-    release: &Release,
+pub fn select_release_asset<'a>(
+    release: &'a Release,
     arch: &str,
     store: Store,
-) -> Result<ResolvedDownload, CosmeticsError> {
-    let mut candidates = release.assets.iter().filter(|asset| {
-        if !asset.name.to_ascii_lowercase().ends_with(".zip") {
-            return false;
+    runtime: Runtime,
+) -> Result<Option<&'a Asset>, CosmeticsError> {
+    let suffixes: &[&str] = match (arch, store) {
+        ("x86", _) if runtime != Runtime::Native => &["-x86-macos-linux.zip"],
+        ("x86", Store::Steam) => &["-x86-steam-itch.zip"],
+        ("x86", Store::Itch | Store::Manual) => &["-x86-steam-itch.zip", "-x86-itchio.zip"],
+        ("x64", Store::Steam | Store::Itch) => &["-x64-steam-epic-msstore.zip"],
+        ("x64", _) => &["-x64-epic-msstore.zip", "-x64-steam-epic-msstore.zip"],
+        _ => {
+            return Err(CosmeticsError::MissingPack {
+                version: release.tag.clone(),
+                arch: arch.to_string(),
+                store,
+            })
         }
-        let tokens: Vec<&str> = asset_tokens(&asset.name).collect();
-        tokens.iter().any(|token| token.eq_ignore_ascii_case(arch))
-            && supports_store(&tokens, arch, store)
+    };
+    let mut candidates = release.assets.iter().filter(|asset| {
+        (arch == "x64" && asset.name.eq_ignore_ascii_case("TouMira-x64-Release.zip"))
+            || suffixes.iter().any(|suffix| {
+                asset
+                    .name
+                    .get(asset.name.len().saturating_sub(suffix.len())..)
+                    .is_some_and(|end| end.eq_ignore_ascii_case(suffix))
+            })
     });
-    let selected = candidates
-        .next()
-        .ok_or_else(|| CosmeticsError::MissingPack {
-            version: release.tag.clone(),
-            arch: arch.to_string(),
-            store,
-        })?;
+    let selected = candidates.next();
     if candidates.next().is_some() {
         return Err(CosmeticsError::AmbiguousPack {
             version: release.tag.clone(),
             arch: arch.to_string(),
         });
     }
+    Ok(selected)
+}
+
+pub fn select_release_pack(
+    release: &Release,
+    arch: &str,
+    store: Store,
+) -> Result<ResolvedDownload, CosmeticsError> {
+    let selected =
+        select_release_asset(release, arch, store, Runtime::Native)?.ok_or_else(|| {
+            CosmeticsError::MissingPack {
+                version: release.tag.clone(),
+                arch: arch.to_string(),
+                store,
+            }
+        })?;
     if selected.size.bytes() == 0 || selected.size.bytes() > MAX_ARCHIVE_BYTES {
         return Err(CosmeticsError::InvalidPack(
             "release pack has an invalid declared size".into(),
@@ -131,10 +150,6 @@ pub fn select_release_pack(
         version: release.tag.clone(),
         size: selected.size,
     })
-}
-
-fn archive_basename(name: &str) -> &str {
-    name.rsplit(['/', '\\']).next().unwrap_or(name)
 }
 
 fn read_entry(
@@ -195,7 +210,11 @@ pub fn extract_release_pack(
     let mut catalog = None;
     for index in 0..zip.len() {
         let mut entry = zip.by_index(index)?;
-        let basename = archive_basename(entry.name());
+        let (relative, _) = crate::loader::normalized_zip_path(entry.name())?;
+        let basename = relative
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or_default();
         let target = if basename.eq_ignore_ascii_case(BUNDLE_NAME) {
             Some((BUNDLE_NAME, MAX_BUNDLE_BYTES, &mut bundle))
         } else if basename.eq_ignore_ascii_case(CATALOG_NAME) {
@@ -258,7 +277,7 @@ pub fn extract_release_pack(
 
 fn regular_file_metadata(path: &Path) -> io::Result<Option<fs::Metadata>> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+        Ok(metadata) if crate::profile::is_reparse(&metadata) || !metadata.is_file() => {
             Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("{} is not a regular file", path.display()),
@@ -300,6 +319,7 @@ fn read_marker(plugins: &Path) -> io::Result<Option<CosmeticsMarker>> {
 /// Return true only when the tracked version and both exact companion files are
 /// already present. Known publish targets are rejected if they are links.
 pub fn installation_is_current(plugins: &Path, version: &str) -> io::Result<bool> {
+    crate::profile::reject_reparse(plugins)?;
     for name in [BUNDLE_NAME, CATALOG_NAME] {
         regular_file_metadata(&plugins.join(name))?;
     }
@@ -323,19 +343,23 @@ pub fn installation_is_current(plugins: &Path, version: &str) -> io::Result<bool
 /// Remove only files whose content still matches Perfect Sync's ownership
 /// marker. Modified or untracked cosmetics are preserved.
 pub fn remove_managed_files(plugins: &Path) -> io::Result<()> {
-    let marker_path = plugins.join(MARKER_NAME);
-    let marker = read_marker(plugins)?;
-    if let Some(marker) = marker {
-        for (name, limit, digest) in [
-            (BUNDLE_NAME, MAX_BUNDLE_BYTES, marker.bundle_sha256),
-            (CATALOG_NAME, MAX_CATALOG_BYTES, marker.catalog_sha256),
-        ] {
-            let path = plugins.join(name);
-            if file_matches(&path, limit, &digest)? {
-                fs::remove_file(path)?;
-            }
+    crate::profile::reject_reparse(plugins)?;
+    let Some(marker) = read_marker(plugins)? else {
+        return Ok(());
+    };
+    if marker.schema != MARKER_SCHEMA {
+        return Ok(());
+    }
+    for (name, limit, digest) in [
+        (BUNDLE_NAME, MAX_BUNDLE_BYTES, marker.bundle_sha256),
+        (CATALOG_NAME, MAX_CATALOG_BYTES, marker.catalog_sha256),
+    ] {
+        let path = plugins.join(name);
+        if file_matches(&path, limit, &digest)? {
+            fs::remove_file(path)?;
         }
     }
+    let marker_path = plugins.join(MARKER_NAME);
     match fs::remove_file(marker_path) {
         Ok(()) => Ok(()),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -393,7 +417,10 @@ mod tests {
                 source: ModSource::Github,
                 tags: vec![ModTag::Role],
                 managed: false,
+                personal: false,
                 update: None,
+                update_asset: None,
+                plugin_sha256: None,
                 file: Some("TownOfUsMira.dll".into()),
                 asset: Some("TownOfUsMira.dll".into()),
             }],
@@ -432,6 +459,154 @@ mod tests {
     }
 
     #[test]
+    fn selects_only_matching_store_and_runtime_before_size_lookup() {
+        let mut release = resolver::parse_release(RELEASE).unwrap();
+        let proton = select_release_asset(&release, "x86", Store::Steam, Runtime::Proton)
+            .unwrap()
+            .unwrap();
+        assert_eq!(proton.name, "TouMirav1.6.3b2-x86-macOS-linux.zip");
+        assert!(matches!(
+            select_release_asset(&release, "x86", Store::Epic, Runtime::Native),
+            Err(CosmeticsError::MissingPack { .. })
+        ));
+
+        let x64 = "TouMira.v1.7.9-beta2-x64-Steam-Epic-MsStore.zip";
+        let x86 = "TouMira.v1.7.9-beta2-x86-ItchIo.zip";
+        release.assets = [x64, x86, "TownOfUsMira.dll", "TownOfUsMira-Android.dll"]
+            .into_iter()
+            .map(|name| Asset {
+                name: name.into(),
+                url: format!("https://example.org/{name}"),
+                size: resolver::AssetSize::new(0),
+            })
+            .collect();
+        for store in [Store::Steam, Store::Epic, Store::Msstore, Store::Itch] {
+            let asset = select_release_asset(&release, "x64", store, Runtime::Native)
+                .unwrap()
+                .unwrap();
+            assert_eq!(asset.name, x64);
+        }
+        let asset = select_release_asset(&release, "x86", Store::Itch, Runtime::Native)
+            .unwrap()
+            .unwrap();
+        assert_eq!(asset.name, x86);
+        assert!(
+            select_release_asset(&release, "x86", Store::Steam, Runtime::Native)
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            select_release_asset(&release, "x86", Store::Itch, Runtime::Wine)
+                .unwrap()
+                .is_none()
+        );
+
+        release.assets.push(Asset {
+            name: "TouMira-other-x64-Epic-MsStore.zip".into(),
+            url: "https://example.org/other.zip".into(),
+            size: resolver::AssetSize::new(1),
+        });
+        assert!(matches!(
+            select_release_asset(&release, "x64", Store::Epic, Runtime::Native),
+            Err(CosmeticsError::AmbiguousPack { .. })
+        ));
+    }
+
+    #[test]
+    fn selects_the_exact_x64_release_pack_without_accepting_other_architectures_or_aliases() {
+        let mut release = resolver::parse_release(RELEASE).unwrap();
+        release.tag = "1.8.0".into();
+        let current = "TouMira-x64-Release.zip";
+        let names: Vec<String> = [
+            "TownOfUsMira.dll",
+            "TownOfUsMira-Android.dll",
+            "Other-TouMira-x64-Release.zip",
+            "TouMira-x86-Release.zip",
+            "TouMira-x64-Release-debug.zip",
+            current,
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        release.assets = names
+            .iter()
+            .map(|name| Asset {
+                name: name.clone(),
+                url: format!("https://example.org/{name}"),
+                size: resolver::AssetSize::new(1),
+            })
+            .collect();
+        let catalog = crate::catalog::parse(include_str!("../../catalog/catalog.json")).unwrap();
+        let rules = &catalog.get(PACKAGE_ID).unwrap().asset_rules;
+        assert_eq!(
+            crate::catalog::select_asset(rules, "x64", &names).map(String::as_str),
+            Some(current)
+        );
+        assert!(crate::catalog::select_asset(rules, "x86", &names).is_none());
+        for store in [
+            Store::Steam,
+            Store::Epic,
+            Store::Itch,
+            Store::Msstore,
+            Store::Manual,
+        ] {
+            for runtime in [
+                Runtime::Native,
+                Runtime::Wine,
+                Runtime::Proton,
+                Runtime::Crossover,
+            ] {
+                assert_eq!(
+                    select_release_asset(&release, "x64", store, runtime)
+                        .unwrap()
+                        .unwrap()
+                        .name,
+                    current
+                );
+            }
+        }
+        assert!(
+            select_release_asset(&release, "x86", Store::Steam, Runtime::Native)
+                .unwrap()
+                .is_none()
+        );
+        assert!(select_release_asset(&release, "arm64", Store::Steam, Runtime::Native).is_err());
+        release.assets.push(Asset {
+            name: "TouMira.v1.7.9-beta2-x64-Steam-Epic-MsStore.zip".into(),
+            url: "https://example.org/alternative.zip".into(),
+            size: resolver::AssetSize::new(1),
+        });
+        assert!(matches!(
+            select_release_asset(&release, "x64", Store::Epic, Runtime::Native),
+            Err(CosmeticsError::AmbiguousPack { .. })
+        ));
+    }
+
+    #[test]
+    fn complete_packages_require_all_providers_and_one_cosmetics_format() {
+        let common = [
+            "plugins/Mini.RegionInstall.dll",
+            "plugins/MiraAPI.dll",
+            "plugins/Reactor.dll",
+            "plugins/TownOfUsMira.dll",
+            "config/at.duikbo.regioninstall.cfg",
+        ];
+        let legacy = ["plugins/touhats.bundle", "plugins/touhats.catalog"];
+        let modern = ["plugins/CorsacCosmetics.dll", "plugins/AchievementsAPI.dll"];
+        for pair in [legacy, modern] {
+            let present = |path: &str| common.contains(&path) || pair.contains(&path);
+            validate_package_files(present).unwrap();
+            for missing in common.iter().chain(&pair) {
+                assert!(validate_package_files(|name| name != *missing && present(name)).is_err());
+            }
+        }
+        assert!(validate_package_files(|name| {
+            common.contains(&name) || legacy.contains(&name) || modern.contains(&name)
+        })
+        .is_err());
+    }
+
+    #[test]
     fn extracts_only_the_required_cosmetics_pair() {
         let archive = pack(&[
             ("Pack/BepInEx/plugins/Other.dll", b"dll"),
@@ -457,6 +632,63 @@ mod tests {
             ("Two/touhats.catalog", valid_catalog()),
         ]);
         assert!(extract_release_pack(&duplicate, "v", "pack.zip").is_err());
+    }
+
+    #[test]
+    fn rejects_unsafe_companion_paths() {
+        for path in [
+            "../touhats.bundle",
+            "Pack\\..\\touhats.bundle",
+            "C:/touhats.bundle",
+        ] {
+            let archive = pack(&[
+                (path, b"UnityFS\0bundle"),
+                ("Pack/touhats.catalog", valid_catalog()),
+            ]);
+            assert!(extract_release_pack(&archive, "v1", "pack.zip").is_err());
+        }
+    }
+
+    #[test]
+    fn cleanup_keeps_unrecognized_markers_and_their_files() {
+        let temporary = tempfile::tempdir().unwrap();
+        let plugins = temporary.path();
+        let marker = CosmeticsMarker {
+            schema: MARKER_SCHEMA + 1,
+            version: "v1".into(),
+            asset: "pack.zip".into(),
+            bundle_sha256: sha256_hex(b"owned"),
+            catalog_sha256: sha256_hex(valid_catalog()),
+        };
+        fs::write(plugins.join(BUNDLE_NAME), b"owned").unwrap();
+        for bytes in [serde_json::to_vec(&marker).unwrap(), b"invalid".to_vec()] {
+            fs::write(plugins.join(MARKER_NAME), &bytes).unwrap();
+            remove_managed_files(plugins).unwrap();
+            assert_eq!(fs::read(plugins.join(MARKER_NAME)).unwrap(), bytes);
+            assert_eq!(fs::read(plugins.join(BUNDLE_NAME)).unwrap(), b"owned");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_does_not_follow_a_linked_plugins_directory() {
+        let temporary = tempfile::tempdir().unwrap();
+        let plugins = temporary.path().join("plugins");
+        let external = temporary.path().join("external");
+        fs::create_dir(&external).unwrap();
+        std::os::unix::fs::symlink(&external, &plugins).unwrap();
+        let archive = pack(&[
+            ("Pack/touhats.bundle", b"UnityFS\0bundle"),
+            ("Pack/touhats.catalog", valid_catalog()),
+        ]);
+        let payload = extract_release_pack(&archive, "v1", "pack.zip").unwrap();
+        fs::write(external.join(BUNDLE_NAME), &payload.bundle).unwrap();
+        fs::write(external.join(MARKER_NAME), &payload.marker).unwrap();
+        assert!(remove_managed_files(&plugins).is_err());
+        assert_eq!(
+            fs::read(external.join(BUNDLE_NAME)).unwrap(),
+            payload.bundle
+        );
     }
 
     #[test]

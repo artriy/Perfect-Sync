@@ -5,13 +5,10 @@ export type SupportLogLevel = "debug" | "info" | "warn" | "error";
 let enabled = false;
 
 export function formatSupportError(reason: unknown): string {
-  if (reason instanceof Error) return `${reason.name}: ${reason.message}${reason.stack ? `\n${reason.stack}` : ""}`;
-  if (typeof reason === "string") return reason;
-  try {
-    return JSON.stringify(reason) ?? String(reason);
-  } catch {
-    return String(reason);
-  }
+  if (reason instanceof TypeError) return "invalid value";
+  if (reason instanceof RangeError) return "out of range";
+  const status = typeof reason === "string" && reason.match(/\bHTTP (?:status )?(\d{3})\b/i);
+  return status ? `HTTP ${status[1]}` : "operation failed";
 }
 
 export function recordSupportEvent(level: SupportLogLevel, message: string): void {

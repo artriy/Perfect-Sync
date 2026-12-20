@@ -1,10 +1,13 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import { CheckCircle, FolderOpen, GameController, GearSix, HardDrives, Package, WarningCircle } from "@phosphor-icons/react";
+import { useEffect, useRef, useState } from "react";
+import { motion, useReducedMotion } from "motion/react";
+import { CheckCircle, FolderOpen, GameController, HardDrives, WarningCircle } from "@phosphor-icons/react";
+import logo from "../assets/perfect-sync-logo.svg";
 import { inspectGame, listTouSetupOptions, pickFolder } from "../lib/bridge";
+import { touAssetMatches, touBundleFiles } from "../lib/bundles";
+import { displayPath } from "../lib/displayPath";
+import { gamePathKey } from "../lib/gamePath";
 import { useModalFocus } from "../lib/useModalFocus";
 import type { GameInstall, ModInstallOption, Runtime, Store } from "../lib/types";
-import { displayPath } from "../lib/displayPath";
 
 export type SetupSelection =
   | { kind: "bepinex"; applyDoorstopFix: boolean }
@@ -13,10 +16,14 @@ export type SetupSelection =
 interface SetupModalProps {
   open: boolean;
   migrationRequired?: boolean;
+  reconfigure?: boolean;
+  profileName?: string;
+  profileUsesTou?: boolean;
   detected: GameInstall[];
   activeStoragePath: string;
   defaultStoragePath: string;
-  onMoveStorage: (storagePath?: string) => Promise<void>;
+  storageWarning?: string;
+  onMoveStorage: (storagePath?: string, pendingGamePath?: string) => Promise<void>;
   onFinish: (
     gamePath?: string,
     arch?: string,
@@ -27,704 +34,400 @@ interface SetupModalProps {
   onDismiss: () => Promise<void>;
 }
 
+const SECONDARY = "ring-focus glass inline-flex shrink-0 items-center justify-center gap-2 rounded-lg px-3 py-2 text-[13px] font-medium text-ink hover:bg-white/10 disabled:opacity-50";
+const PRIMARY = "ring-focus accent-grad inline-flex shrink-0 items-center justify-center gap-2 rounded-lg px-4 py-2.5 text-[14px] font-semibold text-[#0d0820] disabled:opacity-50";
+const ERROR = "text-[13px] text-[#ffb4b4] [overflow-wrap:anywhere]";
+const PATH = "block select-text font-mono text-[12px] leading-5 text-ink-muted [overflow-wrap:anywhere]";
+const STORES: Record<Store, string> = {
+  steam: "Steam",
+  epic: "Epic Games",
+  msstore: "Microsoft Store",
+  itch: "itch.io",
+  manual: "Direct launch",
+};
+const STEPS = ["Game folder", "Mod setup", "Review"] as const;
+type SetupKind = SetupSelection["kind"] | "source";
+type ReleaseList = { target: string; options: ModInstallOption[]; error?: string };
 
-const LABEL = "mb-2 block text-[11px] font-medium tracking-[0.14em] text-ink-faint uppercase";
-
-const STORE_CHOICES: Array<{ id: Store; label: string }> = [
-  { id: "steam", label: "Steam" },
-  { id: "epic", label: "Epic Games" },
-  { id: "msstore", label: "Microsoft Store" },
-  { id: "itch", label: "itch.io" },
-  { id: "manual", label: "Direct executable" },
-];
-
-function sameGamePath(left: string, right: string): boolean {
-  const normalize = (value: string) =>
-    value.replaceAll("\\", "/").replace(/\/+$/u, "").toLowerCase();
-  return normalize(left) === normalize(right);
+function errorMessage(error: unknown) {
+  return error instanceof Error ? error.message : String(error);
 }
 
-/** First-run onboarding: select a read-only Among Us source, then choose the managed profile setup. */
-export function SetupModal({
-  open,
-  migrationRequired = false,
-  detected,
-  activeStoragePath,
-  defaultStoragePath,
-  onMoveStorage,
-  onFinish,
-  onDismiss,
+type StorageMoveProps = Pick<SetupModalProps, "activeStoragePath" | "defaultStoragePath" | "onMoveStorage" | "storageWarning"> & {
+  onClose: (moved: boolean) => void;
+};
+
+export function StorageMoveDialog({
+  activeStoragePath, defaultStoragePath, storageWarning, onMoveStorage, onClose,
+}: StorageMoveProps) {
+  const modalRef = useRef<HTMLDivElement>(null);
+  const pending = useRef(false);
+  const [busy, setBusy] = useState<"picker" | "move" | null>(null);
+  const [target, setTarget] = useState<string | null>(null);
+  const [error, setError] = useState("");
+  const isDefault = gamePathKey(activeStoragePath) === gamePathKey(defaultStoragePath);
+  const unchanged = !!target && gamePathKey(target) === gamePathKey(activeStoragePath);
+  const cancel = () => {
+    if (!pending.current) onClose(false);
+  };
+  useModalFocus(true, modalRef, cancel);
+
+  const choose = async () => {
+    if (pending.current) return;
+    pending.current = true;
+    setBusy("picker");
+    setError("");
+    try {
+      const folder = await pickFolder("Choose a Perfect Sync storage folder");
+      if (folder) setTarget(folder);
+    } catch (reason) {
+      setError(`Could not select a folder. ${errorMessage(reason)}`);
+    } finally {
+      pending.current = false;
+      setBusy(null);
+    }
+  };
+
+  const move = async () => {
+    if (pending.current || !target || unchanged) return;
+    pending.current = true;
+    setBusy("move");
+    setError("");
+    try {
+      await onMoveStorage(gamePathKey(target) === gamePathKey(defaultStoragePath) ? undefined : target);
+      if (modalRef.current) onClose(true);
+    } catch (reason) {
+      setError(`Storage move failed. ${errorMessage(reason)} Keep both copies if the active folder is uncertain.`);
+    } finally {
+      pending.current = false;
+      setBusy(null);
+    }
+  };
+
+  return (
+    <div className="fixed inset-0 z-[62] grid place-items-center bg-black/60 p-5">
+      <div ref={modalRef} role="dialog" aria-modal="true" aria-labelledby="move-title" tabIndex={-1}
+        className="glass-strong flex max-h-[90dvh] w-full max-w-[550px] flex-col rounded-2xl text-[14px]">
+        <h2 id="move-title" className="px-6 pt-5 text-[21px] font-semibold">Move managed storage</h2>
+        <div className="scroll-region space-y-4 overflow-y-auto px-6 py-4">
+          <p className="text-ink-muted">Move all isolated game copies, source records and downloaded packages. Profiles and settings stay in app data. This takes effect immediately, even if you cancel later.</p>
+          {storageWarning && <p role="alert" className={ERROR}>{storageWarning}</p>}
+          <div className="border-y border-white/10 py-3">
+            <p className="font-medium">From</p>
+            <span className={PATH}>{displayPath(activeStoragePath)}</span>
+            <p className="mt-3 font-medium">To</p>
+            {target ? <span className={PATH}>{displayPath(target)}</span> : <p className="text-[13px] text-ink-muted">Choose an empty folder outside your game and current storage.</p>}
+            {unchanged && <p role="alert" className={ERROR}>This is the current folder. Choose a different location.</p>}
+            <div className="mt-3 flex flex-wrap gap-2">
+              <button type="button" className={SECONDARY} disabled={!!busy} onClick={() => void choose()}>
+                <FolderOpen size={17} /> {busy === "picker" ? "Choosing…" : "Choose folder"}
+              </button>
+              {!isDefault && <button type="button" className={SECONDARY} disabled={!!busy} onClick={() => { setError(""); setTarget(defaultStoragePath); }}>Restore default</button>}
+            </div>
+          </div>
+          <p className="text-[13px] text-ink-muted">Stop the game first. Keep both drives connected until the move finishes.</p>
+        </div>
+        {error && <p role="alert" className={`${ERROR} scroll-region mb-3 max-h-[16dvh] shrink-0 overflow-y-auto px-6`}>{error}</p>}
+        <div className="flex justify-end gap-2 border-t border-white/10 px-6 py-4">
+          <button type="button" className={SECONDARY} disabled={!!busy} onClick={cancel}>Cancel</button>
+          <button type="button" className={PRIMARY} disabled={!!busy || !target || unchanged} onClick={() => void move()}>
+            {busy === "move" ? "Moving storage…" : "Move storage now"}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+export function SetupModal(props: SetupModalProps) {
+  return props.open ? <SetupSession {...props} /> : null;
+}
+
+function SetupSession({
+  migrationRequired, reconfigure, profileName, profileUsesTou, detected,
+  activeStoragePath, defaultStoragePath, storageWarning, onMoveStorage, onFinish, onDismiss,
 }: SetupModalProps) {
   const reduce = useReducedMotion();
   const modalRef = useRef<HTMLDivElement>(null);
-  const [chosen, setChosen] = useState<string | null>(null);
-  const [inspected, setInspected] = useState<GameInstall | null>(null);
-  const [selectedStore, setSelectedStore] = useState<Store | null>(null);
-  const [browsing, setBrowsing] = useState(false);
-  const [installing, setInstalling] = useState(false);
-  const [storagePending, setStoragePending] = useState(false);
-  const [storageMessage, setStorageMessage] = useState("");
-  const [message, setMessage] = useState("");
-  const [applyDoorstopFix, setApplyDoorstopFix] = useState(false);
-  const [setupKind, setSetupKind] = useState<SetupSelection["kind"] | null>(null);
-  const [touOptions, setTouOptions] = useState<ModInstallOption[]>([]);
-  const [touOptionKey, setTouOptionKey] = useState("");
-  const [touOptionsLoading, setTouOptionsLoading] = useState(false);
-  const [touOptionsError, setTouOptionsError] = useState("");
-
-  const sessionRef = useRef(0);
-  const wasOpenRef = useRef(false);
-  const openRef = useRef(open);
-  const chosenRef = useRef(chosen);
-  const finishRef = useRef(onFinish);
-  const dismissRef = useRef(onDismiss);
-  const installingRef = useRef(false);
-  const moveStorageRef = useRef(onMoveStorage);
-  const storagePendingRef = useRef(false);
-  const browsingRef = useRef(false);
-  const touOptionsRequestRef = useRef(0);
-
-  const selectedInstall =
-    detected.find((game) => !!chosen && sameGamePath(game.path, chosen)) ??
-    (inspected && chosen && sameGamePath(inspected.path, chosen) ? inspected : null);
-  const effectiveStore = selectedStore ?? selectedInstall?.store ?? "manual";
-
-  openRef.current = open;
-  chosenRef.current = chosen;
-  finishRef.current = onFinish;
-  dismissRef.current = onDismiss;
-  moveStorageRef.current = onMoveStorage;
-  installingRef.current = installing;
-
-  const requestDismiss = useCallback(() => {
-    if (installingRef.current || storagePendingRef.current) return;
-    void dismissRef.current().catch((error: unknown) => {
-      if (openRef.current) {
-        setMessage(`Could not close setup: ${error instanceof Error ? error.message : String(error)}`);
-      }
-    });
-  }, []);
-  useModalFocus(open, modalRef, requestDismiss);
-
-  useEffect(() => {
-    if (open && !wasOpenRef.current) {
-      sessionRef.current += 1;
-      setChosen(null);
-      setInspected(null);
-      setSelectedStore(null);
-      setBrowsing(false);
-      setInstalling(false);
-      setMessage("");
-      setStoragePending(false);
-      setStorageMessage("");
-      setApplyDoorstopFix(false);
-      setSetupKind(null);
-      setTouOptions([]);
-      setTouOptionKey("");
-      setTouOptionsLoading(false);
-      setTouOptionsError("");
-      browsingRef.current = false;
-      installingRef.current = false;
-      storagePendingRef.current = false;
-    } else if (!open && wasOpenRef.current) {
-      sessionRef.current += 1;
-      touOptionsRequestRef.current += 1;
-      browsingRef.current = false;
-    }
-      storagePendingRef.current = false;
-    wasOpenRef.current = open;
-  }, [open]);
-
-  useEffect(() => {
-    if (
-      !open ||
-      !chosen ||
-      installingRef.current ||
-      browsingRef.current ||
-      (inspected && sameGamePath(inspected.path, chosen)) ||
-      detected.some((game) => sameGamePath(game.path, chosen))
-    ) {
-      return;
-    }
-    const replacement = detected.length === 1 ? detected[0] : null;
-    setChosen(replacement?.path ?? null);
-    setInspected(null);
-    setSelectedStore(replacement?.store ?? null);
-    setMessage(
-      replacement
-        ? ""
-        : "The selected folder is no longer available. Choose the current Among Us folder.",
-    );
-  }, [chosen, detected, inspected, open]);
-
-
-  useEffect(() => {
-    const request = ++touOptionsRequestRef.current;
-    const game = selectedInstall;
-    if (!open || setupKind !== "tou" || !game) {
-      setTouOptions([]);
-      setTouOptionKey("");
-      setTouOptionsLoading(false);
-      setTouOptionsError("");
-      return;
-    }
-    setTouOptions([]);
-    setTouOptionKey("");
-    setTouOptionsLoading(true);
-    setTouOptionsError("");
-    listTouSetupOptions(game.arch, effectiveStore, game.runtime ?? "native")
-      .then((options) => {
-        if (
-          request !== touOptionsRequestRef.current ||
-          !openRef.current ||
-          chosenRef.current !== game.path
-        ) {
-          return;
-        }
-        setTouOptions(options);
-        setTouOptionKey(options[0] ? `${options[0].tag}\0${options[0].assetName}` : "");
-        if (options.length === 0) {
-          setTouOptionsError("No Town of Us release supports this game installation.");
-        }
-      })
-      .catch((error: unknown) => {
-        if (
-          request === touOptionsRequestRef.current &&
-          openRef.current &&
-          chosenRef.current === game.path
-        ) {
-          setTouOptionsError(error instanceof Error ? error.message : String(error));
-        }
-      })
-      .finally(() => {
-        if (
-          request === touOptionsRequestRef.current &&
-          openRef.current &&
-          chosenRef.current === game.path
-        ) {
-          setTouOptionsLoading(false);
-        }
-      });
-  }, [
-    chosen,
-    open,
-    selectedInstall?.arch,
-    selectedInstall?.path,
-    selectedInstall?.runtime,
-    effectiveStore,
-    setupKind,
-  ]);
-
-  const browse = async () => {
-    if (browsingRef.current || installingRef.current || storagePendingRef.current) return;
-    browsingRef.current = true;
-    setBrowsing(true);
-    setMessage("");
-    const session = sessionRef.current;
-    try {
-      const path = await pickFolder();
-      if (!path || !openRef.current || sessionRef.current !== session) return;
-      const game = await inspectGame(path);
-      if (!openRef.current || sessionRef.current !== session) return;
-      setInspected(game);
-      setChosen(game.path);
-      setSelectedStore(game.store);
-    } catch (error) {
-      if (openRef.current && sessionRef.current === session) {
-        setMessage(`Folder inspection failed: ${error instanceof Error ? error.message : String(error)}`);
-      }
-    } finally {
-      if (openRef.current && sessionRef.current === session) {
-        browsingRef.current = false;
-        setBrowsing(false);
-      }
-    }
-  };
-
-
-  const moveStorage = async (restoreDefault = false) => {
-    if (storagePendingRef.current || installingRef.current) return;
-    storagePendingRef.current = true;
-    setStoragePending(true);
-    setStorageMessage("");
-    const session = sessionRef.current;
-    try {
-      let path: string | undefined;
-      if (!restoreDefault) {
-        const selected = await pickFolder("Choose a Perfect Sync storage folder");
-        if (!selected || !openRef.current || sessionRef.current !== session) return;
-        path = selected;
-      }
-      await moveStorageRef.current(path);
-      if (openRef.current && sessionRef.current === session) {
-        setStorageMessage("Storage location updated.");
-      }
-    } catch (error) {
-      if (openRef.current && sessionRef.current === session) {
-        setStorageMessage(`Storage move failed: ${error instanceof Error ? error.message : String(error)}`);
-      }
-    } finally {
-      if (openRef.current && sessionRef.current === session) {
-        storagePendingRef.current = false;
-        setStoragePending(false);
-      }
-    }
-  };
-
-  const selectedTouOption = touOptions.find(
-    (option) => `${option.tag}\0${option.assetName}` === touOptionKey,
+  const stepRef = useRef<HTMLHeadingElement>(null);
+  const pending = useRef(false);
+  const [busy, setBusy] = useState<"inspect" | "finish" | "dismiss" | null>(null);
+  const [error, setError] = useState("");
+  const [step, setStep] = useState(0);
+  const [game, setGame] = useState<GameInstall | null>(null);
+  const [candidate, setCandidate] = useState<GameInstall | null>(null);
+  const [store, setStore] = useState<Store>("manual");
+  const [moveOpen, setMoveOpen] = useState(false);
+  const [moved, setMoved] = useState(false);
+  const [kind, setKind] = useState<SetupKind>(migrationRequired || reconfigure || profileUsesTou ? "source" : "bepinex");
+  const [fix, setFix] = useState(false);
+  const [releases, setReleases] = useState<ReleaseList | null>(null);
+  const [retry, setRetry] = useState(0);
+  const [optionIndex, setOptionIndex] = useState(0);
+  const stale = candidate && !detected.some((entry) =>
+    gamePathKey(entry.path) === gamePathKey(candidate.path) && entry.arch === candidate.arch &&
+    entry.store === candidate.store && entry.runtime === candidate.runtime && entry.build === candidate.build,
   );
+  const incompatible = game?.arch === "x86" && game.runtime === "native" && (store === "epic" || store === "msstore");
+  const target = game && !stale && kind === "tou" && !incompatible ? `${game.path}\0${game.arch}\0${store}\0${game.runtime}` : "";
+  const current = target && releases?.target === target ? releases : null;
+  const asset = current?.options[optionIndex];
+  const valid = game && !stale && game.sourceClean !== false && (kind !== "tou" || !!asset) && (kind !== "bepinex" || !profileUsesTou);
 
-  const finishSetup = async () => {
-    const path = chosenRef.current;
-    const game = selectedInstall;
-    if (!path || !game || !setupKind || installingRef.current || storagePendingRef.current) return;
-    const selection: SetupSelection =
-      setupKind === "tou"
-        ? {
-            kind: "tou",
-            tag: selectedTouOption?.tag ?? "",
-            assetName: selectedTouOption?.assetName ?? "",
-          }
-        : { kind: "bepinex", applyDoorstopFix };
-    if (selection.kind === "tou" && (!selection.tag || !selection.assetName)) return;
-
-    const session = sessionRef.current;
-    installingRef.current = true;
-    setInstalling(true);
-    setMessage(
-      selection.kind === "tou"
-        ? `Installing Town of Us ${selection.tag} and its complete BepInEx package…`
-        : "Saving setup…",
-    );
+  const dismiss = async () => {
+    if (pending.current || moveOpen) return;
+    pending.current = true;
+    setBusy("dismiss");
+    setError("");
     try {
-      const completed = await finishRef.current(game.path, game.arch, effectiveStore, game.runtime, selection);
-      if (!completed && openRef.current && sessionRef.current === session) {
-        setMessage("Setup canceled. No changes were made.");
-      }
-    } catch (error) {
-      if (openRef.current && sessionRef.current === session) {
-        setMessage(`Setup failed: ${error instanceof Error ? error.message : String(error)}`);
-      }
+      await onDismiss();
+    } catch (reason) {
+      setError(`Could not close setup. ${errorMessage(reason)}`);
     } finally {
-      if (openRef.current && sessionRef.current === session) {
-        installingRef.current = false;
-        setInstalling(false);
+      pending.current = false;
+      setBusy(null);
+    }
+  };
+  useModalFocus(true, modalRef, () => void dismiss());
+
+  useEffect(() => {
+    stepRef.current?.focus();
+  }, [step]);
+
+  useEffect(() => {
+    if (!target || !game || !game.runtime) return;
+    let active = true;
+    setReleases(null);
+    setOptionIndex(0);
+    const runtime = game.runtime;
+    listTouSetupOptions(game.arch, store, runtime).then((available) => {
+      if (!active) return;
+      const options = available.filter((option) => option.tag.trim() && touAssetMatches(option.assetName, game.arch, store, runtime));
+      setReleases({ target, options, error: options.length ? undefined : `No compatible release for ${STORES[store]} · ${game.arch} · ${runtime}.` });
+    }).catch((reason: unknown) => {
+      if (active) setReleases({ target, options: [], error: `Could not load releases. ${errorMessage(reason)}` });
+    });
+    return () => { active = false; };
+  }, [target, game, store, retry]);
+
+  const inspect = async (candidate?: GameInstall) => {
+    if (pending.current) return;
+    pending.current = true;
+    setBusy("inspect");
+    setError("");
+    try {
+      const path = candidate?.path ?? await pickFolder();
+      if (!path || !modalRef.current) return;
+      const source = await inspectGame(path);
+      if (source.sourceClean === false || source.sourceModArtifacts?.length) {
+        throw new Error(`Mod files found${source.sourceModArtifacts?.length ? `: ${source.sourceModArtifacts.slice(0, 4).join(", ")}` : ""}. Verify or repair Among Us in its store, then check again. Perfect Sync won’t remove files from this folder.`);
       }
+      if ((source.arch !== "x86" && source.arch !== "x64") || !source.runtime) {
+        throw new Error("Could not identify the game architecture or runtime. Choose a supported Windows x86 or x64 copy of Among Us.");
+      }
+      const same = game && gamePathKey(game.path) === gamePathKey(source.path) && game.arch === source.arch && game.runtime === source.runtime;
+      setStore(source.store !== "manual" ? source.store : same ? store : candidate?.store ?? "manual");
+      if (!same) setFix(false);
+      setReleases(null);
+      setCandidate(candidate ?? null);
+      setGame(source);
+      setStep(1);
+    } catch (reason) {
+      setError(`Could not use this folder. ${errorMessage(reason)} Choose the original folder containing Among Us.exe.`);
+    } finally {
+      pending.current = false;
+      setBusy(null);
     }
   };
 
+  const finish = async () => {
+    if (!game || !valid || pending.current || moveOpen) return;
+    const selection: SetupSelection | undefined = kind === "tou" && asset
+      ? { kind: "tou", tag: asset.tag, assetName: asset.assetName }
+      : kind === "bepinex" ? { kind: "bepinex", applyDoorstopFix: fix } : undefined;
+    pending.current = true;
+    setBusy("finish");
+    setError("");
+    try {
+      const complete = await onFinish(game.path, game.arch, store, game.runtime, selection);
+      if (!complete) setError("Setup stopped. Check the profile before trying again. Changes already saved may remain.");
+    } catch (reason) {
+      setError(`Setup did not finish. ${errorMessage(reason)} Check the profile before retrying. Earlier changes may have been saved.`);
+    } finally {
+      pending.current = false;
+      setBusy(null);
+    }
+  };
 
-  const visibleMessage = message;
+  const heading = migrationRequired ? "Reconnect your original game" : reconfigure ? "Change profile setup" : "Set up Perfect Sync";
+  const sourceOnly = migrationRequired || reconfigure || profileUsesTou ? "Keep current mods" : "Save game only";
+  const choices: Array<[SetupKind, string, string]> = [
+    ["bepinex", "BepInEx only", profileUsesTou ? "Town of Us controls this loader. Disable it in the profile first." : "Prepare the loader for a friend’s code or add mods later."],
+    ["tou", "Town of Us: Mira", incompatible ? `No native x86 package for ${STORES[store]}. Check the store or game folder.` : "Install a complete release with its own loader, plugins and cosmetics."],
+    ["source", sourceOnly, "Record this game without downloading a loader or changing mods."],
+  ];
 
   return (
-    <AnimatePresence>
-      {open && (
-        <motion.div
-          className="fixed inset-0 z-[55] grid place-items-center p-6 max-[600px]:p-0"
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: 0.18 }}
-        >
-          <div className="absolute inset-0 bg-[rgba(6,4,18,0.6)]" style={{ backdropFilter: "blur(3px)" }} />
-
-          <motion.div
-            ref={modalRef}
-            role="dialog"
-            aria-modal="true"
-            aria-label="Set up Perfect Sync"
-            aria-busy={installing || browsing || storagePending}
-            tabIndex={-1}
-            initial={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.96, y: 12 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.97, y: 8 }}
-            transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-            className="glass-strong relative flex max-h-[90vh] w-[560px] max-w-full flex-col rounded-3xl p-6 max-[600px]:h-[100dvh] max-[600px]:max-h-none max-[600px]:w-full max-[600px]:rounded-none max-[600px]:p-4"
-          >
-            <h2 className="text-[20px] font-semibold text-ink">
-              {migrationRequired ? "Record your original Among Us installation" : "Welcome to Perfect Sync"}
-            </h2>
-            <p className="mt-0.5 text-[13px] text-ink-dim">
-              {chosen
-                ? "Step 2 of 2: choose storage and your isolated mod setup."
-                : "Step 1 of 2: find your original Among Us source."}
-            </p>
-            {migrationRequired && (
-              <div
-                role="alert"
-                className="mt-4 flex items-start gap-2.5 rounded-xl border border-[#ffbf69]/35 bg-[#ffbf69]/10 px-3.5 py-3 text-[12.5px] leading-relaxed text-[#ffd7a0]"
-              >
-                <WarningCircle size={18} weight="fill" className="mt-0.5 shrink-0" />
-                <span>
-                  <strong className="block font-semibold text-[#ffe4bd]">
-                    Perfect Sync needs an exact source record for your original game.
-                  </strong>
-                  Existing profiles, installed mods, and valid direct instances are preserved. Verify
-                  or repair Among Us if needed, then select its original folder so Perfect Sync can
-                  record the canonical path, complete fingerprint, file count, size, and build.
-                </span>
-              </div>
-            )}
-
-            <div className="scroll-region mt-4 min-h-0 flex-1 overflow-y-auto pr-1">
-              {!chosen ? (
-                <>
-                  {detected.length > 0 && (
-                    <>
-                      <span className={LABEL}>Detected sources</span>
-                      <div className="flex flex-col gap-2">
-                        {detected.map((game) => (
-                          <button
-                            key={game.path}
-                            type="button"
-                            disabled={browsing}
-                            onClick={() => {
-                              setInspected(null);
-                              setChosen(game.path);
-                              setSelectedStore(game.store);
-                              setMessage("");
-                            }}
-                            className="ring-focus glass flex items-center gap-3 rounded-xl px-3.5 py-3 text-left hover:bg-white/10 disabled:opacity-50"
-                          >
-                            <GameController size={18} className="shrink-0 text-ink-dim" />
-                            <div className="min-w-0">
-                              <div className="truncate text-[13px] text-ink">{displayPath(game.path)}</div>
-                              <div className="text-[12px] text-ink-faint">
-                                {game.store} · {game.arch}
-                                {game.runtime && game.runtime !== "native" ? ` · ${game.runtime}` : ""}
-                              </div>
-                            </div>
-                          </button>
-                        ))}
-                      </div>
-                      <span className={`${LABEL} mt-5`}>Or pick manually</span>
-                    </>
-                  )}
-                  <button
-                    type="button"
-                    onClick={() => void browse()}
-                    disabled={browsing}
-                    className="ring-focus glass flex w-full items-center justify-center gap-2 rounded-xl px-3 py-3 text-[13px] text-ink-dim hover:text-ink disabled:opacity-50"
-                  >
-                    <FolderOpen size={16} /> {browsing ? "Inspecting source" : "Browse for your Among Us source"}
-                  </button>
-                  {detected.length === 0 && (
-                    <p className="mt-2 px-1 text-[12px] text-ink-faint">
-                      No installs auto-detected. Browse to the folder that contains “Among Us.exe”.
-                    </p>
-                  )}
-                  {visibleMessage && (
-                    <p role="alert" className="mt-2 px-1 text-[12px] text-[#ffb4b4]">
-                      {visibleMessage}
-                    </p>
-                  )}
-                </>
-              ) : (
-                <>
-                  <span className={LABEL}>Among Us source</span>
-                  <div className="glass flex items-center gap-2 rounded-xl px-3.5 py-3">
-                    <GameController size={18} className="shrink-0 text-ink-dim" />
-                    <span className="min-w-0 flex-1 truncate font-mono text-[12.5px] text-ink">
-                      {displayPath(chosen)}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setChosen(null);
-                        setSelectedStore(null);
-                        setMessage("");
-                        setSetupKind(null);
-                        setTouOptions([]);
-                        setTouOptionKey("");
-                        setTouOptionsError("");
-                      }}
-                      disabled={installing}
-                      className="ring-focus shrink-0 rounded-md px-2 py-1 text-[12px] text-ink-faint hover:bg-white/10 hover:text-ink disabled:opacity-50"
-                    >
-                      Change
-                    </button>
-                  </div>
-                  <span className={`${LABEL} mt-5`}>Storefront</span>
-                  <div
-                    className="grid grid-cols-2 gap-2 max-[480px]:grid-cols-1"
-                    role="radiogroup"
-                    aria-label="Among Us storefront"
-                  >
-                    {STORE_CHOICES.map((store) => (
-                      <button
-                        key={store.id}
-                        type="button"
-                        role="radio"
-                        aria-checked={effectiveStore === store.id}
-                        disabled={installing}
-                        onClick={() => {
-                          setSelectedStore(store.id);
-                          setMessage("");
-                        }}
-                        className={`ring-focus rounded-xl border px-3 py-2.5 text-left text-[12.5px] font-semibold transition-colors disabled:opacity-50 ${
-                          effectiveStore === store.id
-                            ? "border-[#9b7bff]/60 bg-[#9b7bff]/16 text-ink"
-                            : "border-white/10 bg-white/[0.04] text-ink-dim hover:bg-white/[0.08] hover:text-ink"
-                        }`}
-                      >
-                        {store.label}
-                      </button>
-                    ))}
-                  </div>
-                  <p
-                    className={`mt-2 px-1 text-[11.5px] leading-relaxed ${
-                      effectiveStore === "manual" ? "text-[#ffd7a0]" : "text-ink-faint"
-                    }`}
-                  >
-                    {effectiveStore === "epic"
-                      ? "Epic profiles use the verified EpicGamesStarter authentication helper."
-                      : effectiveStore === "manual"
-                        ? "Direct launch skips storefront authentication. If this copy came from Epic, select Epic Games."
-                        : "This controls package selection and the storefront-specific launch path."}
-                  </p>
-                  <div className="mt-2 flex items-start gap-2 rounded-xl border border-[#5be3b0]/25 bg-[#5be3b0]/8 px-3.5 py-3 text-[12px] leading-relaxed text-ink-dim">
-                    <CheckCircle size={17} weight="fill" className="mt-0.5 shrink-0 text-[#5be3b0]" />
-                    <span>
-                      {selectedInstall?.sourceClean === false
-                        ? "Perfect Sync leaves this folder untouched, but it must be repaired before a direct profile instance can be built from it."
-                        : "Perfect Sync records this original source exactly and leaves it untouched. Each profile runs from its own isolated direct instance."}
-                    </span>
-                  </div>
-                  {selectedInstall?.sourceClean === false && (
-                    <div role="alert" className="mt-2 flex items-start gap-2 rounded-xl border border-[#ff8a8a]/30 bg-[#ff8a8a]/10 px-3.5 py-3 text-[12px] leading-relaxed text-[#ffb4b4]">
-                      <WarningCircle size={17} weight="fill" className="mt-0.5 shrink-0" />
-                      <span>
-                        This original source is invalid because it contains mod-loader files (
-                        {selectedInstall.sourceModArtifacts?.slice(0, 4).join(", ") || "unknown artifacts"}
-                        {(selectedInstall.sourceModArtifacts?.length ?? 0) > 4 ? ", …" : ""}). Perfect Sync will not remove them. Verify or repair Among Us in its store, then inspect this original folder again.
+    <>
+      <div className="fixed inset-0 z-[55] grid place-items-center bg-black/60 p-5 max-[600px]:p-2">
+        <motion.div ref={modalRef} role="dialog" aria-modal="true" aria-labelledby="setup-title" tabIndex={-1}
+          initial={reduce ? false : { opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: reduce ? 0 : 0.14 }}
+          className="glass-strong flex max-h-[calc(100dvh-3rem)] w-full max-w-[680px] flex-col overflow-hidden rounded-2xl text-[14px] text-ink">
+          <header className="flex shrink-0 items-center gap-3 px-6 pt-5 pb-4">
+            <img src={logo} alt="" className="size-11 shrink-0" />
+            <div className="min-w-0">
+              <h2 id="setup-title" className="text-[22px] leading-7 font-semibold">{heading}</h2>
+              <p className="truncate text-[13px] text-ink-muted" title={profileName}>
+                {profileName ? `Profile: ${profileName}` : "Active profile"} · Your original game stays untouched.
+              </p>
+            </div>
+          </header>
+          <ol className="flex shrink-0 gap-3 border-b border-white/10 px-6 text-[13px] font-medium">
+            {STEPS.map((label, index) => (
+              <li key={label} aria-current={step === index ? "step" : undefined}
+                className={`flex min-w-0 flex-1 items-center gap-2 border-b-2 pb-2.5 ${step === index ? "border-accent text-accent" : "border-transparent text-ink-muted"}`}>
+                {index < step ? <CheckCircle size={18} weight="fill" className="text-crew-mint" /> : <span className="font-mono text-[12px]">0{index + 1}</span>}
+                {label}
+              </li>
+            ))}
+          </ol>
+          <div key={step} className="scroll-region overflow-y-auto px-6 py-5">
+            <h3 ref={stepRef} data-autofocus tabIndex={-1} className="mb-1 text-[18px] font-semibold outline-none">
+              {step === 0 ? "Where is Among Us installed?" : step === 1 ? "What should this profile use?" : "Check what will change"}
+            </h3>
+            {step === 0 ? (
+              <>
+                <p className="text-ink-muted">Choose the original folder containing <span className="font-mono text-[13px] text-ink">Among Us.exe</span>. Mods run in a separate copy for each profile.</p>
+                {migrationRequired && <p className="mt-3 border-l-2 border-accent pl-3 text-[13px] text-ink-muted">This upgrade needs a record of the original files before it can build or repair an instance. Keep your profiles and installed mods. Select the same game you used before.</p>}
+                <div className="mt-4 divide-y divide-white/10 border-y border-white/10">
+                  {detected.map((candidate) => (
+                    <button type="button" key={candidate.path} disabled={!!busy} onClick={() => void inspect(candidate)}
+                      className="ring-focus flex w-full items-center gap-3 rounded-lg px-2 py-3 text-left hover:bg-white/5 disabled:opacity-50">
+                      <GameController size={24} className="shrink-0 text-accent" />
+                      <span className="min-w-0 flex-1">
+                        <span className="font-semibold">{STORES[candidate.store]}</span>
+                        <span className="ml-2 text-[13px] text-ink-muted">{candidate.arch} · {candidate.runtime ?? "Runtime unchecked"}{candidate.build ? ` · ${candidate.build}` : ""}</span>
+                        <span className={PATH}>{displayPath(candidate.path)}</span>
                       </span>
-                    </div>
-                  )}
-
-                  <span className={`${LABEL} mt-5`}>Managed storage</span>
-                  <div className="rounded-xl border border-white/10 bg-white/[0.035] p-3.5">
-                    <div className="flex min-w-0 items-center gap-3">
-                      <div className="grid h-9 w-9 shrink-0 place-items-center rounded-lg bg-[#9b7bff]/12 text-accent-2">
-                        <HardDrives size={18} />
-                      </div>
-                      <div className="min-w-0 flex-1">
-                        <div className="text-[12.5px] font-semibold text-ink">
-                          {sameGamePath(activeStoragePath, defaultStoragePath) ? "Local app data" : "Custom location"}
-                        </div>
-                        <div className="truncate font-mono text-[11.5px] text-ink-faint" title={activeStoragePath}>
-                          {displayPath(activeStoragePath)}
-                        </div>
-                      </div>
-                    </div>
-                    <p className="mt-2.5 text-[11.5px] leading-relaxed text-ink-faint">
-                      Direct profile instances and the download cache live here. Profiles, source records, and settings stay in AppData.
-                    </p>
-                    <div className="mt-3 flex flex-wrap gap-2">
-                      <button
-                        type="button"
-                        onClick={() => void moveStorage(false)}
-                        disabled={installing || storagePending}
-                        className="ring-focus glass rounded-lg px-3 py-2 text-[12px] font-semibold text-ink-dim hover:text-ink disabled:opacity-50"
-                      >
-                        {storagePending ? "Moving storage…" : "Choose location"}
-                      </button>
-                      {!sameGamePath(activeStoragePath, defaultStoragePath) && (
-                        <button
-                          type="button"
-                          onClick={() => void moveStorage(true)}
-                          disabled={installing || storagePending}
-                          className="ring-focus rounded-lg px-3 py-2 text-[12px] text-ink-faint hover:bg-white/10 hover:text-ink disabled:opacity-50"
-                        >
-                          Restore default
-                        </button>
-                      )}
-                    </div>
-                    {storageMessage && (
-                      <p
-                        role={storageMessage.startsWith("Storage move failed:") ? "alert" : "status"}
-                        className={`mt-2 text-[11.5px] leading-relaxed ${
-                          storageMessage.startsWith("Storage move failed:") ? "text-[#ffb4b4]" : "text-[#83efc7]"
-                        }`}
-                      >
-                        {storageMessage}
-                      </p>
+                      <span className="shrink-0 text-[13px] font-semibold text-accent">Select</span>
+                    </button>
+                  ))}
+                  {!detected.length && <p className="py-4 text-ink-muted">No game listed yet. Browse to your installation, including the correct bottle or Wine prefix.</p>}
+                </div>
+                <p className="mt-4 text-[13px] text-ink-muted">The game’s executable determines x86 or x64, not your computer. If the folder already contains mods, verify or repair it in the store first.</p>
+              </>
+            ) : game && (
+              <>
+                <div className="mt-3 flex items-start gap-3 border-b border-white/10 pb-3">
+                  <GameController size={20} className="mt-0.5 shrink-0 text-accent" />
+                  <div className="min-w-0 flex-1">
+                    <div className="font-medium">{STORES[store]} · {game.arch} · {game.runtime} · {game.build ? `Build ${game.build}` : "Build unknown"}</div>
+                    <span className={PATH}>{displayPath(game.path)}</span>
+                    {step === 1 && game.store === "manual" && (
+                      <label className="mt-2 block text-[13px] font-medium">Store for this copy
+                        <select className="ring-focus glass ml-3 rounded-lg px-2 py-1.5 text-ink" value={store} disabled={!!busy} onChange={(event) => { setStore(event.target.value as Store); setReleases(null); }}>
+                          {Object.entries(STORES).map(([value, label]) => <option className="bg-[#17152b]" key={value} value={value}>{label}</option>)}
+                        </select>
+                      </label>
+                    )}
+                    {store === "manual" && <p className="mt-1 text-[13px] text-[#ffdc9c]">Direct launch skips store sign-in. Select your store if you bought the game there.</p>}
+                    {store === "epic" && <p className="mt-1 text-[13px] text-ink-muted">Uses EpicGamesStarter for Epic sign-in.</p>}
+                  </div>
+                </div>
+                {step === 1 ? (
+                  <fieldset className="mt-2 space-y-1" disabled={!!busy}>
+                    <legend className="sr-only">Mod setup</legend>
+                    {choices.map(([value, label, detail]) => {
+                      const blocked = (value === "bepinex" && profileUsesTou) || (value === "tou" && incompatible);
+                      return (
+                        <label key={value} className={`flex items-start gap-3 rounded-lg px-3 py-2 ${blocked ? "cursor-not-allowed" : "cursor-pointer hover:bg-white/5"} ${value === kind ? "bg-accent/10" : ""}`}>
+                          <input type="radio" name="setup-kind" value={value} checked={value === kind} disabled={blocked}
+                            className="ring-focus mt-1 size-4 shrink-0 accent-accent" onChange={() => { setKind(value); setReleases(null); setError(""); }} />
+                          <span><span className="font-semibold">{label}</span><span className={`block text-[13px] ${blocked ? "text-[#ffdc9c]" : "text-ink-muted"}`}>{detail}</span></span>
+                        </label>
+                      );
+                    })}
+                  </fieldset>
+                ) : (
+                  <div className="mt-3 space-y-2">
+                    <p className="text-ink-muted">Save a read-only record of this game’s path, build, file count, size and fingerprint. Assign this game to <strong className="text-ink [overflow-wrap:anywhere]">{profileName ?? "the active profile"}</strong>.</p>
+                    {kind === "source" && <p>No download or rebuild now. Existing mods stay in place. Preparing a new copy may require an internet connection later.</p>}
+                    {kind === "bepinex" && <p>Prepare this profile’s isolated copy and set up BepInEx for {game.arch}{fix ? " with UnityDoorstop 4.5.1" : " without the optional fix"}. Existing mods stay in the profile.</p>}
+                    {kind === "tou" && asset && (
+                      <>
+                        <p className="font-semibold [overflow-wrap:anywhere]">Install Town of Us: Mira {asset.tag}</p>
+                        <span className={PATH}>AU-Avengers/TOU-Mira · {asset.assetName}</span>
+                        <p className="text-[13px] text-ink-muted">This release controls BepInEx, UnityDoorstop, bundled plugins, configuration and cosmetics while enabled. It replaces any previous Town of Us release in this profile.</p>
+                        <span className={PATH}>{touBundleFiles(asset.tag).join(" · ")}</span>
+                      </>
                     )}
                   </div>
-
-                  <span className={`${LABEL} mt-5`}>Choose your setup</span>
-                  <div className="grid grid-cols-2 gap-2 max-[480px]:grid-cols-1" role="radiogroup" aria-label="Mod setup">
-                    <button
-                      type="button"
-                      role="radio"
-                      aria-checked={setupKind === "tou"}
-                      disabled={installing}
-                      onClick={() => {
-                        setSetupKind("tou");
-                        setMessage("");
-                      }}
-                      className={`ring-focus rounded-xl border p-3 text-left transition-colors disabled:opacity-50 ${
-                        setupKind === "tou"
-                          ? "border-[#9b7bff]/60 bg-[#9b7bff]/16"
-                          : "border-white/10 bg-white/[0.04] hover:bg-white/[0.08]"
-                      }`}
-                    >
-                      <span className="flex items-center gap-2 text-[13px] font-semibold text-ink">
-                        <Package size={16} className="text-accent-2" />
-                        Town of Us — Mira
-                      </span>
-                      <span className="mt-1 block text-[11px] leading-relaxed text-ink-faint">
-                        Complete release ZIP, including its matching BepInEx, dependencies, configs, and cosmetics.
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      role="radio"
-                      aria-checked={setupKind === "bepinex"}
-                      disabled={installing}
-                      onClick={() => {
-                        setSetupKind("bepinex");
-                        setMessage("");
-                      }}
-                      className={`ring-focus rounded-xl border p-3 text-left transition-colors disabled:opacity-50 ${
-                        setupKind === "bepinex"
-                          ? "border-[#9b7bff]/60 bg-[#9b7bff]/16"
-                          : "border-white/10 bg-white/[0.04] hover:bg-white/[0.08]"
-                      }`}
-                    >
-                      <span className="flex items-center gap-2 text-[13px] font-semibold text-ink">
-                        <GearSix size={16} className="text-accent-2" />
-                        BepInEx only
-                      </span>
-                      <span className="mt-1 block text-[11px] leading-relaxed text-ink-faint">
-                        Set up the loader now and add mods later.
-                      </span>
-                    </button>
-                  </div>
-
-                  {setupKind === "bepinex" ? (
-                    <>
-                      <span className={`${LABEL} mt-5`}>Managed loader</span>
-                      <label className="mb-2 flex cursor-pointer items-start gap-2 px-1 text-[12px] text-ink-dim">
-                        <input
-                          type="checkbox"
-                          checked={applyDoorstopFix}
-                          onChange={(event) => setApplyDoorstopFix(event.target.checked)}
-                          disabled={installing}
-                          className="mt-0.5 h-4 w-4 shrink-0 accent-[#9b7bff]"
-                        />
-                        <span>
-                          Apply optional UnityDoorstop 4.5.1 compatibility fix
-                          <span className="block text-[11px] text-ink-faint">
-                            Off by default. Enable only if the standard BepInEx loader has startup problems.
-                          </span>
-                        </span>
+                )}
+                {step === 1 && kind === "bepinex" && !profileUsesTou && (
+                  <label className="mt-3 flex items-start gap-2 text-[13px] text-ink-muted">
+                    <input type="checkbox" className="ring-focus mt-0.5 size-4 shrink-0 accent-accent" checked={fix} onChange={(event) => setFix(event.target.checked)} />
+                    Use the UnityDoorstop 4.5.1 fix only if the standard loader fails to start.
+                  </label>
+                )}
+                {step === 1 && kind === "tou" && !incompatible && !stale && (
+                  <div className="mt-3">
+                    {!current ? <p role="status" className="text-ink-muted">Finding compatible releases…</p> : current.error ? (
+                      <div role="alert" className={ERROR}>
+                        <p>{current.error} Check your connection or save just the game for now.</p>
+                        <button type="button" className={`${SECONDARY} mt-2`} onClick={() => { setReleases(null); setRetry((value) => value + 1); }}>Retry releases</button>
+                      </div>
+                    ) : (
+                      <label className="block text-[13px] font-medium">Town of Us release
+                        <select value={optionIndex} className="ring-focus glass mt-1 block w-full rounded-lg px-3 py-2 text-[14px]" onChange={(event) => setOptionIndex(Number(event.target.value))}>
+                          {current.options.map((option, index) => (
+                            <option key={`${option.tag}/${option.assetName}`} value={index} className="bg-[#17152b]">
+                              {option.tag} · {option.size > 0 ? `${(option.size / 1048576).toFixed(1)} MiB` : "Size unknown"} · {option.assetName}
+                            </option>
+                          ))}
+                        </select>
                       </label>
-                      <div className="glass mt-3 flex items-start gap-2 rounded-xl px-3.5 py-3 text-[12px] leading-relaxed text-ink-dim">
-                        <CheckCircle size={16} weight="fill" className="mt-0.5 shrink-0 text-[#5be3b0]" />
-                        <span>
-                          Continue to record the original source, build the direct profile instance, install BepInEx, and verify it.
-                        </span>
+                    )}
+                  </div>
+                )}
+                {step === 2 && (
+                  <div className="mt-4 border-t border-white/10 pt-3">
+                    <div className="flex items-center gap-3">
+                      <HardDrives size={20} className="shrink-0 text-accent" />
+                      <div className="min-w-0 flex-1">
+                        <p className="font-medium">Isolated games and source records</p>
+                        <span className={PATH}>{displayPath(activeStoragePath)}</span>
                       </div>
-                      {visibleMessage && (
-                        <p aria-live="polite" className={`mt-2 px-1 text-[12px] ${visibleMessage.startsWith("Setup failed:") ? "text-[#ffb4b4]" : "text-ink-dim"}`}>
-                          {visibleMessage}
-                        </p>
-                      )}
-                    </>
-                  ) : setupKind === "tou" ? (
-                    <>
-                      <span className={`${LABEL} mt-5`}>Town of Us version</span>
-                      {touOptionsLoading ? (
-                        <div role="status" className="glass rounded-xl px-3.5 py-3 text-[13px] text-ink-faint">
-                          Loading compatible releases…
-                        </div>
-                      ) : touOptionsError ? (
-                        <div role="alert" className="rounded-xl border border-[#ff8a8a]/30 bg-[#ff8a8a]/10 px-3.5 py-3 text-[13px] text-[#ffb4b4]">
-                          {touOptionsError}
-                        </div>
-                      ) : (
-                        <label className="glass block rounded-xl px-3.5 py-3">
-                          <span className="sr-only">Town of Us version</span>
-                          <select
-                            value={touOptionKey}
-                            disabled={installing || touOptions.length === 0}
-                            onChange={(event) => setTouOptionKey(event.target.value)}
-                            className="ring-focus w-full bg-transparent text-[13px] font-semibold text-ink focus:outline-none disabled:opacity-50"
-                          >
-                            {touOptions.map((option, index) => (
-                              <option
-                                key={`${option.tag}\0${option.assetName}`}
-                                value={`${option.tag}\0${option.assetName}`}
-                                className="bg-[#171225] text-ink"
-                              >
-                                {option.tag}
-                                {index === 0 ? " — Latest" : ""}
-                                {` · ${(option.size / (1024 * 1024)).toFixed(1)} MB`}
-                              </option>
-                            ))}
-                          </select>
-                          {selectedTouOption && (
-                            <span className="mt-1.5 block truncate font-mono text-[10.5px] text-ink-faint" title={selectedTouOption.assetName}>
-                              {selectedTouOption.assetName}
-                            </span>
-                          )}
-                        </label>
-                      )}
-
-                      <div className="mt-2 rounded-xl border border-[#9b7bff]/20 bg-[#9b7bff]/8 px-3.5 py-3 text-[11.5px] leading-relaxed text-ink-dim">
-                        This ZIP supplies its matching BepInEx and fixed UnityDoorstop, plus MiraAPI, Reactor, Mini.RegionInstall, configs, and cosmetics. Those components stay owned by Town of Us while it is enabled.
-                      </div>
-
-                      {visibleMessage && (
-                        <p aria-live="polite" className={`mt-2 px-1 text-[12px] ${visibleMessage.startsWith("Setup failed:") ? "text-[#ffb4b4]" : "text-ink-dim"}`}>
-                          {visibleMessage}
-                        </p>
-                      )}
-                    </>
-                  ) : (
-                    <div className="mt-3 rounded-xl border border-white/10 bg-white/[0.03] px-3.5 py-3 text-[12px] text-ink-faint">
-                      Choose Town of Us or BepInEx only to continue.
+                      <button type="button" className={SECONDARY} disabled={!!busy} onClick={() => setMoveOpen(true)}>Change storage</button>
                     </div>
-                  )}
-                </>
+                    {storageWarning ? <p role="alert" className={ERROR}>{storageWarning}</p> : moved && <p role="status" className="mt-2 text-[13px] text-crew-mint">Storage moved. Canceling setup won’t undo this move.</p>}
+                  </div>
+                )}
+              </>
+            )}
+          </div>
+          <footer className="shrink-0 border-t border-white/10 px-6 py-4">
+            {step > 0 && stale && !busy && <p role="alert" className={`${ERROR} mb-3`}>The detected game changed. Go back to Game folder and choose the original again.</p>}
+            {error && <div role="alert" className={`scroll-region mb-3 flex max-h-[16dvh] items-start gap-2 overflow-y-auto ${ERROR}`}><WarningCircle size={18} className="shrink-0" />{error}</div>}
+            <div className="flex flex-wrap items-center gap-2">
+              <button type="button" className="ring-focus mr-auto rounded-lg px-1 py-2 text-[13px] text-ink-muted hover:text-ink disabled:opacity-50" disabled={!!busy} onClick={() => void dismiss()}>
+                {busy === "dismiss" ? "Closing…" : reconfigure ? "Cancel" : migrationRequired ? "Do this later" : "Skip setup"}
+              </button>
+              {step > 0 && <button type="button" disabled={!!busy} className={SECONDARY} onClick={() => { setError(""); setStep(step - 1); }}>Back</button>}
+              {step === 0 ? (
+                <button type="button" className={detected.length ? SECONDARY : PRIMARY} disabled={!!busy} onClick={() => void inspect()}>
+                  <FolderOpen size={17} /> {busy === "inspect" ? "Checking game…" : "Browse for game"}
+                </button>
+              ) : (
+                <button type="button" className={PRIMARY} disabled={!!busy || !valid} onClick={() => step === 1 ? setStep(2) : void finish()}>
+                  {busy === "finish" ? "Applying setup…" : step === 1 ? "Review setup" : kind === "tou" ? "Install Town of Us" : kind === "source" ? "Save game" : "Set up BepInEx"}
+                </button>
               )}
             </div>
-
-            <div className="mt-4 flex items-center justify-between gap-2.5 border-t border-white/10 pt-4 max-[420px]:flex-wrap">
-              <button
-                type="button"
-                onClick={requestDismiss}
-                disabled={installing || storagePending}
-                className="ring-focus rounded-lg px-2 py-1 text-[13px] text-ink-faint hover:text-ink disabled:opacity-50"
-              >
-                {migrationRequired ? "Do this later" : "Skip setup"}
-              </button>
-              <button
-                type="button"
-                disabled={
-                  !chosen ||
-                  !setupKind ||
-                  installing ||
-                  storagePending ||
-                  (setupKind === "tou" &&
-                    (touOptionsLoading || !!touOptionsError || !selectedTouOption))
-                }
-                onClick={() => void finishSetup()}
-                className="ring-focus accent-grad rounded-xl px-5 py-2.5 text-[14px] font-bold text-[#0d0820] disabled:opacity-50"
-              >
-                {installing
-                  ? setupKind === "tou"
-                    ? "Installing Town of Us…"
-                    : "Preparing direct instance…"
-                  : setupKind === "tou"
-                    ? "Install Town of Us"
-                    : "Set up BepInEx"}
-              </button>
-            </div>
-          </motion.div>
+          </footer>
         </motion.div>
-      )}
-    </AnimatePresence>
+      </div>
+      {moveOpen && <StorageMoveDialog activeStoragePath={activeStoragePath} defaultStoragePath={defaultStoragePath} storageWarning={storageWarning}
+        onMoveStorage={(target) => onMoveStorage(target, game?.path ?? candidate?.path)} onClose={(changed) => { setMoveOpen(false); if (changed) setMoved(true); }} />}
+    </>
   );
 }

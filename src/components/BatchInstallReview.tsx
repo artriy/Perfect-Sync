@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import { ArrowLeft, DownloadSimple, Warning, X } from "@phosphor-icons/react";
+import { useEffect, useRef, useState } from "react";
+import { motion, useReducedMotion } from "motion/react";
+import { ArrowLeft, DownloadSimple, X } from "@phosphor-icons/react";
 import { listInstallOptions } from "../lib/bridge";
+import { fileTrust, isTou, parseStableVersion, satisfiesRequirement, touBundleFiles } from "../lib/bundles";
 import type { CatalogItem, ModInstallOption, ModInstallSelection, ProfileMod } from "../lib/types";
 import { useModalFocus } from "../lib/useModalFocus";
 import { TrustBadge } from "./TrustBadge";
@@ -20,155 +21,161 @@ interface BatchInstallReviewProps {
 }
 
 interface OptionState {
-  loading: boolean;
   options: ModInstallOption[];
-  error?: string;
+  chosen?: ModInstallOption;
+  approved?: boolean;
+  loading?: boolean;
   fullyLoaded?: boolean;
-  loadingOlder?: boolean;
-  olderError?: string;
+  error?: string;
 }
 
 interface ReviewRow {
   item: CatalogItem;
   managed: boolean;
-  rootName: string;
-  depth: number;
+  installed?: ProfileMod;
+  requiredBy: string[];
   requirements: string[];
+  existingRequirements: { name: string; version: string }[];
 }
 
-function parseStableVersion(value: string): [number, number, number] | null {
-  const match = /^v?(\d+)\.(\d+)\.(\d+)(?:\+[0-9A-Za-z.-]+)?$/u.exec(value.trim());
-  return match ? [Number(match[1]), Number(match[2]), Number(match[3])] : null;
-}
-
-function compareVersions(left: [number, number, number], right: [number, number, number]): number {
-  for (let index = 0; index < left.length; index += 1) {
-    const difference = left[index] - right[index];
-    if (difference) return difference;
-  }
-  return 0;
-}
-
-function satisfiesRequirement(version: string, requirement: string): boolean {
-  const current = parseStableVersion(version);
-  if (!current) return false;
-  return requirement.split(",").every((part) => {
-    const match = /^(<=|>=|<|>|=)?\s*v?(\d+)\.(\d+)\.(\d+)$/u.exec(part.trim());
-    if (!match) return false;
-    const comparison = compareVersions(current, [Number(match[2]), Number(match[3]), Number(match[4])]);
-    switch (match[1] ?? "=") {
-      case "<": return comparison < 0;
-      case "<=": return comparison <= 0;
-      case ">": return comparison > 0;
-      case ">=": return comparison >= 0;
-      default: return comparison === 0;
-    }
-  });
-}
 
 function directRequirement(owner: CatalogItem, dependencyId: string): string | undefined {
-  return Object.entries(owner.dependencyVersions ?? {}).find(
+  const versions = owner.dependencyVersions;
+  if (!versions) return;
+  return versions[dependencyId] ?? Object.entries(versions).find(
     ([id]) => id.toLowerCase() === dependencyId.toLowerCase(),
   )?.[1];
 }
 
-function buildInstalledIndex(installedMods: readonly ProfileMod[]): Map<string, ProfileMod> {
+function buildReview(items: CatalogItem[], catalog: CatalogItem[], installedMods: ProfileMod[]) {
+  const byId = new Map(catalog.map((item) => [item.id.toLowerCase(), item]));
+  const byRepo = new Map(catalog.map((item) => [item.repo.toLowerCase(), item]));
   const installed = new Map<string, ProfileMod>();
+  const providers = new Map<string, string>();
+  const enabled: CatalogItem[] = [];
+  const errors: string[] = [];
+  const notes: string[] = [];
+  const rows = new Map<string, ReviewRow>();
+
   for (const mod of installedMods) {
     installed.set(mod.packageId.toLowerCase(), mod);
     if (mod.repo) installed.set(mod.repo.toLowerCase(), mod);
-  }
-  return installed;
-}
-
-function buildReviewRows(
-  roots: CatalogItem[],
-  catalog: CatalogItem[],
-  installedMods: readonly ProfileMod[],
-): ReviewRow[] {
-  const byId = new Map(catalog.map((item) => [item.id.toLowerCase(), item]));
-  const byIdentity = new Map<string, CatalogItem>();
-  for (const item of catalog) {
-    byIdentity.set(item.id.toLowerCase(), item);
-    byIdentity.set(item.repo.toLowerCase(), item);
-  }
-  const provided = new Set<string>();
-  for (const provider of roots) {
-    for (const dependency of provider.provides ?? []) provided.add(dependency.toLowerCase());
-  }
-  for (const mod of installedMods) {
     if (!mod.enabled) continue;
-    const provider =
-      byIdentity.get(mod.packageId.toLowerCase()) ??
-      (mod.repo ? byIdentity.get(mod.repo.toLowerCase()) : undefined);
-    for (const dependency of provider?.provides ?? []) provided.add(dependency.toLowerCase());
+    const entry = byRepo.get((mod.repo ?? mod.packageId).toLowerCase());
+    if (!entry) continue;
+    enabled.push(entry);
+    for (const id of entry.provides ?? []) providers.set(id.toLowerCase(), mod.name);
   }
-  const rootIds = new Set(roots.map((item) => item.id.toLowerCase()));
-  const installed = buildInstalledIndex(installedMods);
-  const dependencyRows = new Map<string, ReviewRow>();
-  const visited = new Set<string>();
-  const rows: ReviewRow[] = [];
 
-  const visit = (owner: CatalogItem, dependencyId: string, depth: number, rootName: string) => {
-    const folded = dependencyId.toLowerCase();
-    const dependency = byId.get(folded);
-    if (!dependency) return;
-    const requirement = directRequirement(owner, dependency.id);
-    const visitKey = `${owner.id.toLowerCase()}\0${folded}\0${requirement ?? ""}`;
-    if (visited.has(visitKey)) return;
-    visited.add(visitKey);
-
-    const current = installed.get(folded) ?? installed.get(dependency.repo.toLowerCase());
-    const satisfied =
-      !!current &&
-      current.enabled &&
-      (!requirement || satisfiesRequirement(current.version, requirement));
-    if (!rootIds.has(folded) && !provided.has(folded) && !satisfied) {
-      let row = dependencyRows.get(folded);
-      if (!row) {
-        row = { item: dependency, managed: true, rootName, depth, requirements: [] };
-        dependencyRows.set(folded, row);
-        rows.push(row);
-      }
-      if (requirement && !row.requirements.includes(requirement)) row.requirements.push(requirement);
-    }
-
-    for (const nested of dependency.dependencies ?? []) {
-      visit(dependency, nested, depth + 1, rootName);
-    }
+  const addRow = (item: CatalogItem, managed: boolean): ReviewRow => {
+    const id = item.id.toLowerCase();
+    const row: ReviewRow = {
+      item,
+      managed,
+      installed: installed.get(id) ?? installed.get(item.repo.toLowerCase()),
+      requiredBy: [],
+      requirements: [],
+      existingRequirements: [],
+    };
+    rows.set(id, row);
+    return row;
   };
 
-  for (const root of roots) {
-    rows.push({ item: root, managed: false, rootName: root.name, depth: 0, requirements: [] });
-    for (const dependency of root.dependencies ?? []) visit(root, dependency, 1, root.name);
-  }
-  return rows;
-}
-
-function missingRecommendations(
-  roots: readonly CatalogItem[],
-  catalog: readonly CatalogItem[],
-  installedMods: readonly ProfileMod[],
-): Array<{ item: CatalogItem; requiredBy: string[] }> {
-  const available = new Set(roots.flatMap((item) => [item.id.toLowerCase(), item.repo.toLowerCase()]));
-  for (const mod of installedMods) {
-    available.add(mod.packageId.toLowerCase());
-    if (mod.repo) available.add(mod.repo.toLowerCase());
-  }
-  const byId = new Map(catalog.map((item) => [item.id.toLowerCase(), item]));
-  const missing = new Map<string, { item: CatalogItem; requiredBy: string[] }>();
-  for (const root of roots) {
-    for (const id of root.recommendedDependencies ?? []) {
-      const folded = id.toLowerCase();
-      if (available.has(folded)) continue;
-      const item = byId.get(folded);
-      if (!item) continue;
-      const current = missing.get(folded) ?? { item, requiredBy: [] };
-      if (!current.requiredBy.includes(root.name)) current.requiredBy.push(root.name);
-      missing.set(folded, current);
+  for (const item of items) {
+    const current = byId.get(item.id.toLowerCase());
+    if (!current || current.repo.toLowerCase() !== item.repo.toLowerCase()) {
+      errors.push(`${item.name} changed in the catalog. Go back and select it again.`);
+      continue;
+    }
+    addRow(current, false);
+    for (const provided of current.provides ?? []) {
+      const id = provided.toLowerCase();
+      providers.set(id, current.name);
+      const copy = installed.get(id);
+      if (copy?.enabled) notes.push(`${current.name} will supply ${copy.name} instead of the installed ${copy.version} copy.`);
     }
   }
-  return [...missing.values()];
+
+  const visited = new Set<string>();
+  const active = new Set<string>();
+  const visit = (owner: CatalogItem) => {
+    const ownerId = owner.id.toLowerCase();
+    if (visited.has(ownerId)) return;
+    if (active.has(ownerId)) {
+      errors.push(`${owner.name} has a circular dependency. Go back and remove it.`);
+      return;
+    }
+    active.add(ownerId);
+    for (const dependency of owner.dependencies ?? []) {
+      const id = dependency.toLowerCase();
+      const item = byId.get(id);
+      if (!item) {
+        errors.push(`${owner.name} requires ${dependency}, which is missing from the catalog.`);
+        continue;
+      }
+      const row = rows.get(id) ?? addRow(item, true);
+      const requirement = directRequirement(owner, item.id);
+      if (!row.requiredBy.includes(owner.name)) row.requiredBy.push(owner.name);
+      if (requirement && !row.requirements.includes(requirement)) row.requirements.push(requirement);
+      visit(item);
+    }
+    active.delete(ownerId);
+    visited.add(ownerId);
+  };
+
+  for (const { item, managed } of rows.values()) {
+    if (managed) continue;
+    visit(item);
+    for (const dependency of item.recommendedDependencies ?? []) {
+      const id = dependency.toLowerCase();
+      if (rows.has(id) || installed.get(id)?.enabled || providers.has(id)) continue;
+      const name = byId.get(id)?.name ?? dependency;
+      notes.push(`${item.name} recommends ${name}. ${installed.has(id) ? "It's turned off." : "Go back to add it, or continue without it."}`);
+    }
+  }
+
+  for (const [id, row] of rows) {
+    const { item, managed, installed: current, requirements } = row;
+    const provider = providers.get(id);
+    if (provider) {
+      if (!managed) {
+        errors.push(`${provider} already supplies ${item.name}. Go back and remove the separate ${item.name} selection.`);
+      } else {
+        notes.push(`${provider} supplies ${item.name} for ${row.requiredBy.join(", ")}.${requirements.length ? ` Check the bundled version against ${requirements.join(" and ")}.` : ""}`);
+      }
+      rows.delete(id);
+      continue;
+    }
+    if (requirements.length > 1) {
+      const bounds = requirements.flatMap((requirement) => requirement.split(","))
+        .map((part) => part.trim().replace(/^(?:<=|>=|=)\s*/u, ""));
+      if (bounds.every(parseStableVersion) && !bounds.some((version) =>
+        requirements.every((requirement) => satisfiesRequirement(version, requirement)),
+      )) {
+        errors.push(`${row.requiredBy.join(", ")} need incompatible versions of ${item.name}: ${requirements.join(" and ")}. Go back and choose one of these mods.`);
+        continue;
+      }
+    }
+    if (managed && current) {
+      const compatible = requirements.every((requirement) => satisfiesRequirement(current.version, requirement));
+      if (current.enabled && compatible) {
+        notes.push(`${row.requiredBy.join(", ")} will use the installed ${current.name} ${current.version}.`);
+        rows.delete(id);
+        continue;
+      }
+      if (!compatible && !current.managed) {
+        errors.push(`${row.requiredBy.join(", ")} needs ${item.name} ${requirements.join(" and ")}. Change the pinned ${current.version} version in this profile first.`);
+        rows.delete(id);
+        continue;
+      }
+    }
+    for (const owner of enabled) {
+      const version = directRequirement(owner, item.id);
+      if (version) row.existingRequirements.push({ name: owner.name, version });
+    }
+  }
+  if (rows.size > 64) errors.push("Go back and select fewer mods. A batch can contain at most 64 files, including dependencies.");
+  return { rows: [...rows.values()], errors, notes };
 }
 
 function formatSize(bytes: number): string {
@@ -177,8 +184,69 @@ function formatSize(bytes: number): string {
   return `${(bytes / 1048576).toFixed(1)} MB`;
 }
 
-export function BatchInstallReview({
-  open,
+function needsApproval(item: CatalogItem, state: OptionState): boolean {
+  const selected = state.chosen;
+  if (!selected) return false;
+  if (!item.trust || item.trust === "flagged" || selected.preferred === false || fileTrust(item.repo, selected.assetName) === "flagged") return true;
+  return selected.preferred === undefined &&
+    state.options.find((option) => option.tag === selected.tag)?.assetName !== selected.assetName;
+}
+
+async function loadOptions(row: ReviewRow, profileId: string, previous?: OptionState): Promise<OptionState> {
+  try {
+    let fullyLoaded = !!previous;
+    let releases = await listInstallOptions(row.item.repo, profileId, fullyLoaded ? 50 : 10);
+    const compatible = (option: ModInstallOption) =>
+      row.requirements.every((requirement) => satisfiesRequirement(option.tag, requirement));
+    const current = row.managed ? row.installed : undefined;
+    const keepVersion = current && row.requirements.every((requirement) => satisfiesRequirement(current.version, requirement));
+    const matchesInstalled = (option: ModInstallOption) =>
+      option.tag === current?.version && option.assetName === current?.asset;
+    if (!fullyLoaded && (!releases.some(compatible) || (keepVersion && !releases.some(matchesInstalled)))) {
+      releases = await listInstallOptions(row.item.repo, profileId, 50);
+      fullyLoaded = true;
+    }
+    const options = releases.filter(compatible);
+    if (!options.length) {
+      const reason = releases.length && row.requirements.length
+        ? `No listed release satisfies ${row.requirements.join(" and ")}. Go back and change the selection.`
+        : "No compatible release files were found for this game.";
+      return { options, error: reason, fullyLoaded };
+    }
+    const chosen = previous
+      ? options.find((option) => option.tag === previous.chosen?.tag && option.assetName === previous.chosen?.assetName)
+      : keepVersion ? options.find(matchesInstalled) : options[0];
+    return {
+      options,
+      chosen,
+      fullyLoaded,
+      approved: !!previous?.approved && chosen?.size === previous.chosen?.size,
+    };
+  } catch (reason: unknown) {
+    return {
+      ...previous,
+      options: previous?.options ?? [],
+      loading: false,
+      error: reason instanceof Error ? reason.message : String(reason),
+    };
+  }
+}
+
+export function BatchInstallReview(props: BatchInstallReviewProps) {
+  if (!props.open) return null;
+  const { profileId, items, catalog, installedMods } = props;
+  const scope = JSON.stringify([
+    profileId,
+    items.map(({ id, repo }) => [id, repo]),
+    catalog.map(({ id, name, repo, trust, dependencies, provides, dependencyVersions, recommendedDependencies, included }) =>
+      [id, name, repo, trust, dependencies, provides, dependencyVersions, recommendedDependencies, included]),
+    installedMods.map(({ packageId, repo, enabled, managed, version, asset, file }) =>
+      [packageId, repo, enabled, managed, version, asset, file]),
+  ]);
+  return <InstallReview key={scope} {...props} />;
+}
+
+function InstallReview({
   profileId,
   profileName,
   items,
@@ -191,333 +259,272 @@ export function BatchInstallReview({
 }: BatchInstallReviewProps) {
   const reduce = useReducedMotion();
   const modalRef = useRef<HTMLDivElement>(null);
-  const sessionRef = useRef(0);
-  const pendingRef = useRef(false);
-  const rows = useMemo(
-    () => buildReviewRows(items, catalog, installedMods),
-    [catalog, installedMods, items],
-  );
-  const recommendations = useMemo(
-    () => missingRecommendations(items, catalog, installedMods),
-    [catalog, installedMods, items],
-  );
+  const [{ rows, errors, notes }] = useState(() => buildReview(items, catalog, installedMods));
   const [states, setStates] = useState<Record<string, OptionState>>({});
-  const [chosenVersion, setChosenVersion] = useState<Record<string, string>>({});
-  const [chosenAsset, setChosenAsset] = useState<Record<string, string>>({});
   const [pending, setPending] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
-  const controlsBusy = busy || pending;
-  const close = useCallback(() => {
-    if (!pendingRef.current && !busy) onClose();
-  }, [busy, onClose]);
-  useModalFocus(open, modalRef, close);
+  const [error, setError] = useState("");
+  const locked = busy || pending;
+  const close = () => {
+    if (!locked) onClose();
+  };
+  useModalFocus(true, modalRef, close);
 
   useEffect(() => {
-    const session = ++sessionRef.current;
-    setError(null);
-    setPending(false);
-    pendingRef.current = false;
-    if (!open) return;
-
-    const loadingStates: Record<string, OptionState> = {};
-    for (const row of rows) {
-      loadingStates[row.item.id] = { loading: true, options: [] };
-    }
-    setStates(loadingStates);
-    setChosenVersion({});
-    setChosenAsset({});
-
+    if (errors.length) return;
     let cancelled = false;
-    let nextRow = 0;
-    const rowsById = new Map(rows.map((row) => [row.item.id, row]));
+    let next = 0;
     const loadNext = async () => {
-      while (!cancelled && sessionRef.current === session) {
-        const index = nextRow++;
-        if (index >= rows.length) return;
-        const { item } = rows[index];
-        let options: ModInstallOption[] = [];
-        let loadError: string | undefined;
-        try {
-          options = await listInstallOptions(item.repo, profileId);
-          if (options.length === 0) throw new Error("No compatible release asset was found.");
-        } catch (reason: unknown) {
-          loadError = reason instanceof Error ? reason.message : String(reason);
-        }
-        if (cancelled || sessionRef.current !== session) return;
-        const row = rowsById.get(item.id);
-        let compatible = options.find(
-          (option) =>
-            !row ||
-            row.requirements.every((requirement) => satisfiesRequirement(option.tag, requirement)),
-        );
-        let fullyLoaded = options.length < 10;
-        if (!loadError && !compatible && row?.requirements.length && !fullyLoaded) {
-          try {
-            options = await listInstallOptions(item.repo, profileId, 50);
-            fullyLoaded = true;
-            compatible = options.find((option) =>
-              row.requirements.every((requirement) =>
-                satisfiesRequirement(option.tag, requirement),
-              ),
-            );
-          } catch (reason: unknown) {
-            loadError = reason instanceof Error ? reason.message : String(reason);
-          }
-        }
-        const compatibilityError =
-          !loadError && options.length > 0 && !compatible && row?.requirements.length && fullyLoaded
-            ? `No release of ${row.item.name} satisfies ${row.requirements.join(" and ")}.`
-            : undefined;
-        setStates((current) => ({
-          ...current,
-          [item.id]: {
-            loading: false,
-            options,
-            error: loadError ?? compatibilityError,
-            fullyLoaded,
-          },
-        }));
-        if (compatible) {
-          setChosenVersion((current) => ({ ...current, [item.id]: compatible.tag }));
-          setChosenAsset((current) => ({ ...current, [item.id]: compatible.assetName }));
-        }
+      while (!cancelled && next < rows.length) {
+        const row = rows[next++];
+        const state = await loadOptions(row, profileId);
+        if (cancelled) return;
+        setStates((current) => ({ ...current, [row.item.id]: state }));
       }
     };
-    void Promise.all(
-      Array.from({ length: Math.min(4, rows.length) }, () => loadNext()),
-    );
+    for (let worker = 0; worker < Math.min(4, rows.length); worker++) void loadNext();
     return () => {
       cancelled = true;
     };
-  }, [open, profileId, rows]);
+  }, [errors, profileId, rows]);
 
-  const loadOlder = async (row: ReviewRow) => {
-    const session = sessionRef.current;
-    setStates((current) => ({
-      ...current,
-      [row.item.id]: {
-        ...current[row.item.id],
-        loadingOlder: true,
-        olderError: undefined,
-      },
-    }));
-    try {
-      const options = await listInstallOptions(row.item.repo, profileId, 50);
-      if (sessionRef.current !== session) return;
-      setStates((current) => ({
-        ...current,
-        [row.item.id]: {
-          ...current[row.item.id],
-          options,
-          fullyLoaded: true,
-          loadingOlder: false,
-        },
-      }));
-    } catch (reason: unknown) {
-      if (sessionRef.current !== session) return;
-      setStates((current) => ({
-        ...current,
-        [row.item.id]: {
-          ...current[row.item.id],
-          loadingOlder: false,
-          olderError: reason instanceof Error ? reason.message : String(reason),
-        },
-      }));
-    }
+  const refresh = async (row: ReviewRow) => {
+    const id = row.item.id;
+    const previous = states[id];
+    if (locked || previous.loading) return;
+    setError("");
+    setStates((current) => ({ ...current, [id]: { ...previous, loading: true, error: undefined } }));
+    const state = await loadOptions(row, profileId, previous);
+    setStates((current) => ({ ...current, [id]: state }));
   };
 
-  const ready =
-    items.length > 0 &&
-    rows.every(({ item }) => {
-      const state = states[item.id];
-      return !!state && !state.loading && !state.error && state.options.some((option) =>
-        option.tag === chosenVersion[item.id] && option.assetName === chosenAsset[item.id]
-      );
-    });
+  const choose = (id: string, chosen: ModInstallOption) => {
+    setError("");
+    setStates((current) => ({
+      ...current,
+      [id]: { ...current[id], chosen, approved: false },
+    }));
+  };
 
+  const selections: ModInstallSelection[] = [];
+  const files = new Map<string, string>();
+  const conflicts: string[] = [];
+  let awaitingApproval = 0;
+  let loading = false;
+  for (const { item, managed } of rows) {
+    const state = states[item.id];
+    if (!state || state.loading) {
+      loading = true;
+      continue;
+    }
+    const option = state.chosen;
+    if (!option) continue;
+    if (needsApproval(item, state) && !state.approved) awaitingApproval++;
+    if (option.assetName.toLowerCase().endsWith(".dll")) {
+      const file = option.assetName.toLowerCase();
+      const owner = files.get(file) ?? installedMods.find((mod) =>
+        mod.file?.toLowerCase() === file && mod.packageId.toLowerCase() !== item.id.toLowerCase(),
+      )?.name;
+      if (owner) conflicts.push(`${owner} and ${item.name} both use ${option.assetName}. Choose a different file or remove one mod.`);
+      files.set(file, item.name);
+    }
+    selections.push({ id: item.id, repo: item.repo, name: item.name, tag: option.tag, assetName: option.assetName, managed });
+  }
+
+  const ready = !errors.length && !conflicts.length && !awaitingApproval && !!rows.length && selections.length === rows.length;
   const install = async () => {
-    if (!ready || controlsBusy || pendingRef.current) return;
-    const selections = rows.map(({ item, managed }) => {
-      const option = states[item.id].options.find((candidate) =>
-        candidate.tag === chosenVersion[item.id] && candidate.assetName === chosenAsset[item.id]
-      );
-      if (!option) throw new Error(`Choose a version and mod file for ${item.name}.`);
-      return {
-        id: item.id,
-        repo: item.repo,
-        name: item.name,
-        tag: option.tag,
-        assetName: option.assetName,
-        managed,
-      };
-    });
-    pendingRef.current = true;
+    if (!ready || locked) return;
     setPending(true);
-    setError(null);
+    setError("");
     try {
       await onInstall(selections);
     } catch (reason: unknown) {
-      if (sessionRef.current) setError(String(reason));
+      setError(reason instanceof Error ? reason.message : String(reason));
     } finally {
-      pendingRef.current = false;
       setPending(false);
     }
   };
 
-  const dependencyCount = rows.filter((row) => row.managed).length;
+  const dependencies = rows.filter((row) => row.managed).length;
+  const status = errors.length || conflicts.length ? "Resolve conflicts"
+    : loading ? "Loading releases…"
+    : awaitingApproval ? `${awaitingApproval} awaiting approval`
+    : !ready ? "Review the file choices"
+    : `${items.length} selected${dependencies ? ` + ${dependencies} required` : ""}`;
+
   return (
-    <AnimatePresence>
-      {open && (
-        <motion.div className="fixed inset-0 z-50 grid place-items-center p-4 sm:p-6" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
-          <div className="absolute inset-0 bg-[rgba(6,4,18,0.55)]" style={{ backdropFilter: "blur(2px)" }} onClick={!controlsBusy ? close : undefined} />
-          <motion.div
-            ref={modalRef}
-            role="dialog"
-            aria-modal="true"
-            aria-label={`Review mods for ${profileName}`}
-            tabIndex={-1}
-            initial={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.97, y: 12 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.98, y: 8 }}
-            transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-            className="glass-strong relative flex max-h-[88vh] w-[720px] max-w-full flex-col rounded-3xl p-5 sm:p-6"
-          >
-            <button type="button" onClick={close} disabled={controlsBusy} aria-label="Close install review" className="ring-focus absolute top-4 right-4 grid h-8 w-8 place-items-center rounded-lg text-ink-faint hover:bg-white/10 hover:text-ink disabled:opacity-40">
-              <X size={16} weight="bold" />
-            </button>
-            <h2 className="pr-10 text-[20px] font-semibold text-ink">Review your mods</h2>
-            <p className="mt-1 text-[13px] text-ink-dim">The latest compatible release and catalog file are selected by default. Required dependencies are added automatically. Complete bundle packages install their loader, dependencies, configs, and assets from one release ZIP.</p>
-
-            {error && <p className="mt-3 rounded-xl bg-[rgba(226,59,59,0.12)] px-3.5 py-2.5 text-[13px] break-words text-[#ff8a8a]" role="alert">Install failed: {error}</p>}
-
-            {recommendations.length > 0 && (
-              <div className="mt-3 flex items-start gap-3 rounded-xl border border-[#ffd23f]/25 bg-[#ffd23f]/8 px-3.5 py-3" role="status">
-                <Warning size={18} weight="fill" className="mt-0.5 shrink-0 text-crew-gold" aria-hidden="true" />
-                <div className="min-w-0">
-                  <p className="text-[12.5px] font-semibold text-ink">Recommended main mod not selected</p>
-                  {recommendations.map(({ item, requiredBy }) => (
-                    <p key={item.id} className="mt-1 text-[12px] leading-relaxed text-ink-dim">
-                      <span className="font-semibold text-ink">{item.name}</span> is recommended for{" "}
-                      {requiredBy.join(", ")}, but it is not installed or selected. Go back to add it,
-                      or continue without it; Perfect Sync will not add it automatically.
-                    </p>
-                  ))}
-                </div>
+    <motion.div
+      className="fixed inset-0 z-50 grid place-items-center bg-[rgba(6,4,18,0.72)] p-4"
+      initial={reduce ? false : { opacity: 0 }}
+      animate={{ opacity: 1 }}
+      transition={{ duration: 0.14 }}
+      onMouseDown={(event) => {
+        if (event.target === event.currentTarget) close();
+      }}
+    >
+      <div
+        ref={modalRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="install-review-title"
+        aria-describedby="install-review-description"
+        aria-busy={locked}
+        tabIndex={-1}
+        className="glass-strong flex max-h-[calc(100dvh-2rem)] w-[770px] max-w-full flex-col overflow-hidden rounded-2xl text-sm text-ink"
+      >
+        <header className="flex shrink-0 items-start gap-3 border-b border-white/10 px-5 py-4">
+          <DownloadSimple size={23} weight="bold" className="mt-1 shrink-0 text-accent" aria-hidden="true" />
+          <div className="min-w-0 flex-1">
+            <h2 id="install-review-title" className="text-xl font-semibold">Review your mods</h2>
+            <p id="install-review-description" className="mt-0.5 line-clamp-2 text-[13px] text-ink-muted [overflow-wrap:anywhere]" title={profileName}>
+              Install in <strong className="font-semibold text-accent">{profileName}</strong>. Perfect Sync adds the BepInEx loader if needed.
+            </p>
+          </div>
+          <button type="button" onClick={close} disabled={locked} aria-label="Close install review" className="ring-focus grid h-9 w-9 shrink-0 place-items-center rounded-lg text-ink-muted hover:bg-white/10 hover:text-ink disabled:opacity-45">
+            <X size={17} aria-hidden="true" />
+          </button>
+        </header>
+        <div className="scroll-region min-h-0 overflow-y-auto [overflow-wrap:anywhere]">
+          {errors.length > 0 ? (
+            <div role="alert" className="space-y-2 px-5 py-4 text-[#ffabab]">
+              {errors.map((message) => <p key={message}>{message}</p>)}
+            </div>
+          ) : (
+            <>
+              <div className="space-y-1.5 border-b border-white/10 px-5 py-3 text-[13px] text-ink-muted">
+                <p>Mods run code on your computer. Catalog labels describe the source, not a safety check of the files.</p>
+                {notes.map((note) => <p key={note} className="text-[#ffd9a8]">{note}</p>)}
               </div>
-            )}
-
-            <div className="scroll-region mt-4 flex-1 space-y-2.5 overflow-y-auto pr-1" aria-busy={rows.some((row) => states[row.item.id]?.loading)}>
-              {rows.map((row) => {
-                const { item } = row;
-                const state = states[item.id] ?? { loading: true, options: [] };
-                const availableOptions = row.requirements.length
-                  ? state.options.filter((candidate) =>
-                      row.requirements.every((requirement) =>
-                        satisfiesRequirement(candidate.tag, requirement),
-                      ),
-                    )
-                  : state.options;
-                const versions = Array.from(new Set(availableOptions.map((candidate) => candidate.tag)));
-                const assets = availableOptions.filter(
-                  (candidate) => candidate.tag === chosenVersion[item.id],
-                );
-                const option = assets.find((candidate) => candidate.assetName === chosenAsset[item.id]);
-                return (
-                  <div
-                    key={item.id}
-                    className={`surface-row min-w-0 rounded-2xl p-3.5 ${row.managed ? "bg-accent/[0.035]" : ""}`}
-                    style={row.managed ? { marginLeft: `${Math.min(row.depth, 2) * 18}px` } : undefined}
-                  >
-                    <div className="flex min-w-0 items-center gap-2">
-                      {row.managed && (
-                        <span className="shrink-0 rounded-lg bg-accent/10 px-2 py-1 text-[11.5px] font-semibold text-[#d4c6ff]">
-                          Auto-added
-                        </span>
+              <ul className="divide-y divide-white/10" aria-label="Mods and required files">
+                {rows.map((row) => {
+                  const { item, managed, installed, requiredBy, requirements, existingRequirements } = row;
+                  const state = states[item.id];
+                  const option = state?.chosen;
+                  const tags = new Set(state?.options.map((candidate) => candidate.tag));
+                  const assets = state?.options.filter((candidate) => candidate.tag === option?.tag);
+                  const included = option && isTou(item.repo) ? touBundleFiles(option.tag) : item.included;
+                  const trust = state && needsApproval(item, state) ? "flagged" : item.trust ?? "flagged";
+                  return (
+                    <li key={item.id} className={`space-y-2 px-5 py-3.5 ${managed ? "bg-accent/[0.04]" : ""}`}>
+                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
+                        {managed && <span className="text-xs font-semibold text-accent">Required</span>}
+                        <h3 className="text-[15px] font-semibold">{item.name}</h3>
+                        <TrustBadge trust={trust} />
+                        <bdi className="ml-auto font-mono text-xs text-ink-muted">{item.repo}</bdi>
+                      </div>
+                      {requiredBy.length > 0 && (
+                        <p className="text-[13px] text-ink-muted">
+                          Needed by {requiredBy.join(", ")}{requirements.length ? ` · ${requirements.join(" and ")}` : ""}
+                        </p>
                       )}
-                      <span className="min-w-0 flex-1 truncate text-[14.5px] font-semibold text-ink" title={item.name}>{item.name}</span>
-                      <TrustBadge trust={item.trust ?? "flagged"} compact />
-                    </div>
-                    <p className="mt-1 truncate font-mono text-[11.5px] text-ink-faint" title={item.repo}>{item.repo}</p>
-                    {row.managed && <p className="mt-1 text-[11.5px] text-ink-faint">Required by {row.rootName}. You can remove it from the profile after installation.</p>}
-                    {!row.managed && !!item.included?.length && (
-                      <p className="mt-1 text-[11.5px] text-[#cbbcff]">
-                        This ZIP owns {item.included.join(", ")}; they install and update as one package.
-                      </p>
-                    )}
-                    {state.loading ? (
-                      <p className="mt-3 text-[12.5px] text-ink-dim" role="status">Finding compatible versions…</p>
-                    ) : state.error ? (
-                      <p className="mt-3 text-[12.5px] break-words text-[#ff8a8a]" role="alert">{state.error}</p>
-                    ) : (
-                      <div className="mt-3">
-                        <div className="grid min-w-0 gap-2 sm:grid-cols-[minmax(0,1fr)_minmax(0,1.45fr)]">
-                        <label className="min-w-0">
-                          <span className="mb-1 block text-[10.5px] tracking-[0.12em] text-ink-faint uppercase">Version</span>
-                          <select
-                            value={chosenVersion[item.id] ?? ""}
-                            onChange={(event) => {
-                              const version = event.target.value;
-                              const firstAsset = state.options.find((candidate) => candidate.tag === version);
-                              setChosenVersion((current) => ({ ...current, [item.id]: version }));
-                              setChosenAsset((current) => ({ ...current, [item.id]: firstAsset?.assetName ?? "" }));
-                            }}
-                            disabled={controlsBusy}
-                            aria-label={`${item.name} version`}
-                            className="ring-focus glass w-full min-w-0 rounded-xl px-3 py-2 text-[12.5px] text-ink disabled:opacity-50"
-                          >
-                            {versions.map((version, index) => <option key={version} value={version}>{version}{index === 0 ? " (latest)" : ""}</option>)}
-                          </select>
-                        </label>
-                        <label className="min-w-0">
-                          <span className="mb-1 block text-[10.5px] tracking-[0.12em] text-ink-faint uppercase">Mod file</span>
-                          <select
-                            value={chosenAsset[item.id] ?? ""}
-                            onChange={(event) => setChosenAsset((current) => ({ ...current, [item.id]: event.target.value }))}
-                            disabled={controlsBusy}
-                            aria-label={`${item.name} mod file`}
-                            className="ring-focus glass w-full min-w-0 rounded-xl px-3 py-2 font-mono text-[11.5px] text-ink disabled:opacity-50"
-                          >
-                            {assets.map((candidate) => (
-                              <option key={candidate.assetName} value={candidate.assetName}>{candidate.assetName} · {formatSize(candidate.size)}</option>
-                            ))}
-                          </select>
-                          {option && <span className="sr-only">Selected file size {formatSize(option.size)}</span>}
-                        </label>
-                      </div>
-                        {!state.fullyLoaded && (
-                          <button
-                            type="button"
-                            onClick={() => void loadOlder(row)}
-                            disabled={controlsBusy || state.loadingOlder}
-                            className="ring-focus mt-2 rounded-lg px-2 py-1 text-[11.5px] font-semibold text-[#cbbcff] hover:bg-accent/10 disabled:opacity-50"
-                          >
-                            {state.loadingOlder ? "Loading older versions…" : "Load older versions"}
-                          </button>
-                        )}
-                        {state.olderError && (
-                          <p className="mt-1 text-[11.5px] break-words text-[#ff8a8a]" role="alert">
-                            Could not load older versions: {state.olderError}
-                          </p>
-                        )}
-                      </div>
-                    )}
-                  </div>
-                );
-              })}
+                      {installed && (
+                        <p className="text-[13px] text-[#ffd9a8]">
+                          {installed.enabled ? "Replaces" : "Replaces and turns on"} the installed copy ({installed.version}).
+                        </p>
+                      )}
+                      {!state || (state.loading && !state.options.length) ? (
+                        <p className="text-[13px] text-ink-muted">Finding releases…</p>
+                      ) : (
+                        <>
+                          {state.options.length > 0 && (
+                            <>
+                              <div className="grid min-w-0 gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">
+                                <label className="min-w-0">
+                                  <span className="mb-1 block text-xs font-medium text-ink-muted">Version</span>
+                                  <select
+                                    value={option?.tag ?? ""}
+                                    onChange={(event) => {
+                                      const first = state.options.find((candidate) => candidate.tag === event.target.value);
+                                      if (first) choose(item.id, first);
+                                    }}
+                                    disabled={locked || state.loading}
+                                    aria-label={`${item.name} version`}
+                                    className="ring-focus glass w-full min-w-0 rounded-lg px-2.5 py-2 font-mono text-[13px] text-ink disabled:opacity-45"
+                                  >
+                                    {!option && <option value="" disabled>Choose a version</option>}
+                                    {Array.from(tags, (tag) => <option key={tag} value={tag}>{tag}</option>)}
+                                  </select>
+                                </label>
+                                <label className="min-w-0">
+                                  <span className="mb-1 block text-xs font-medium text-ink-muted">Mod file{option && ` · ${formatSize(option.size)}`}</span>
+                                  <select
+                                    value={option?.assetName ?? ""}
+                                    onChange={(event) => {
+                                      const asset = assets?.find((candidate) => candidate.assetName === event.target.value);
+                                      if (asset) choose(item.id, asset);
+                                    }}
+                                    disabled={locked || state.loading || !option}
+                                    aria-label={`${item.name} mod file`}
+                                    className="ring-focus glass w-full min-w-0 rounded-lg px-2.5 py-2 font-mono text-[13px] text-ink disabled:opacity-45"
+                                  >
+                                    {assets?.map((candidate) => <option key={candidate.assetName} value={candidate.assetName}>{candidate.assetName}</option>)}
+                                  </select>
+                                </label>
+                              </div>
+                              {!option && <p role="alert" className="text-[13px] text-[#ffd9a8]">No file selected. Choose a version to review its file.</p>}
+                              {option && existingRequirements.map(({ name, version }) => !satisfiesRequirement(option.tag, version) && (
+                                <p key={name} className="text-[13px] text-[#ffd9a8]">Conflict: {name} needs {item.name} {version}. This version may stop it from working.</p>
+                              ))}
+                              {!!included?.length && (
+                                <p className="text-[13px] text-ink-muted">
+                                  {isTou(item.repo) ? "Bundle includes the server config, cosmetics and " : "Includes "}{included.join(", ")}
+                                </p>
+                              )}
+                              {option && trust === "flagged" && (
+                                <label className="flex cursor-pointer items-start gap-2.5 py-1 text-[13px] text-[#ffd9a8]">
+                                  <input
+                                    type="checkbox"
+                                    disabled={locked || state.loading}
+                                    checked={!!state.approved}
+                                    onChange={(event) => {
+                                      const approved = event.target.checked;
+                                      setStates((current) => ({ ...current, [item.id]: { ...current[item.id], approved } }));
+                                    }}
+                                    className="ring-focus mt-0.5 h-4 w-4 shrink-0 accent-accent"
+                                  />
+                                  <span>I trust <bdi>{item.repo}</bdi> and allow this unverified file to run code on my computer: <bdi className="font-mono">{option.tag} / {option.assetName}</bdi>.</span>
+                                </label>
+                              )}
+                            </>
+                          )}
+                          {state.error && <p className="text-[13px] text-[#ffabab]" role="alert">{state.options.length ? "Could not load older versions: " : ""}{state.error}</p>}
+                          {(!state.fullyLoaded || state.error) && (
+                            <button
+                              type="button"
+                              onClick={() => void refresh(row)}
+                              disabled={locked || state.loading}
+                              className="ring-focus rounded-lg py-1 text-[13px] font-semibold text-accent hover:underline disabled:opacity-45"
+                            >
+                              {state.loading ? "Loading…" : state.error ? "Retry" : "Load older versions"}
+                              <span className="sr-only"> for {item.name}</span>
+                            </button>
+                          )}
+                        </>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            </>
+          )}
+        </div>
+        <footer className="shrink-0 border-t border-white/10 px-5 py-3.5">
+          {(error || conflicts.length > 0) && (
+            <div role="alert" className="scroll-region mb-2 max-h-20 overflow-y-auto text-[13px] text-[#ffabab] [overflow-wrap:anywhere]">
+              {error && <p>{error}</p>}
+              {conflicts.map((message) => <p key={message}>{message}</p>)}
             </div>
-
-            <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-4">
-              <button type="button" onClick={onBack} disabled={controlsBusy} className="ring-focus glass flex items-center gap-1.5 rounded-xl px-4 py-2.5 text-[13.5px] text-ink disabled:opacity-50">
-                <ArrowLeft size={15} /> Back
-              </button>
-              <button type="button" onClick={() => void install()} disabled={!ready || controlsBusy} className="ring-focus accent-grad flex items-center gap-2 rounded-xl px-5 py-2.5 text-[13.5px] font-bold text-[#0d0820] disabled:opacity-40">
-                <DownloadSimple size={16} weight="bold" /> {pending ? "Installing…" : `Install ${items.length} mod${items.length === 1 ? "" : "s"}${dependencyCount ? ` + ${dependencyCount} dependenc${dependencyCount === 1 ? "y" : "ies"}` : ""}`}
-              </button>
-            </div>
-          </motion.div>
-        </motion.div>
-      )}
-    </AnimatePresence>
+          )}
+          <div className="flex flex-wrap items-center justify-end gap-3">
+            <button type="button" onClick={onBack} disabled={locked} className="ring-focus glass mr-auto flex items-center gap-1.5 rounded-lg px-4 py-2 disabled:opacity-45">
+              <ArrowLeft size={15} aria-hidden="true" /> Back
+            </button>
+            <p role="status" className="text-[13px] text-ink-muted">{status}</p>
+            <button type="button" onClick={() => void install()} disabled={!ready || locked} className="ring-focus accent-grad rounded-lg px-4 py-2 font-semibold text-[#0d0820] disabled:cursor-not-allowed disabled:opacity-45">
+              {pending ? "Installing…" : errors.length ? "Install mods" : `Install ${rows.length} mod${rows.length === 1 ? "" : "s"}`}
+            </button>
+          </div>
+        </footer>
+      </div>
+    </motion.div>
   );
 }

@@ -13,13 +13,14 @@ export function TrustBadge({ trust, compact }: { trust: Trust; compact?: boolean
   const accessibleLabel = `${s.label} trust tier`;
   return (
     <span
-      className="inline-flex shrink-0 items-center gap-1 rounded-full px-2 py-[3px] text-[11px] font-medium leading-none whitespace-nowrap"
+      className="inline-flex shrink-0 items-center gap-1 rounded-md px-1.5 py-[3px] text-[12px] font-medium leading-none whitespace-nowrap"
       style={{ color: s.fg, background: s.bg }}
       title={accessibleLabel}
-      aria-label={accessibleLabel}
+      role={compact ? "img" : undefined}
+      aria-label={compact ? accessibleLabel : undefined}
     >
-      <s.Icon size={11} weight="fill" aria-hidden="true" />
-      {compact ? <span className="sr-only">{accessibleLabel}</span> : s.label}
+      <s.Icon size={14} weight="fill" aria-hidden="true" />
+      {!compact && s.label}
     </span>
   );
 }

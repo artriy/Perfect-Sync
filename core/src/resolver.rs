@@ -330,6 +330,7 @@ fn build_agent(io_timeout: Duration, overall_timeout: Duration) -> ureq::Agent {
 }
 fn build_download_agent() -> ureq::Agent {
     ureq::AgentBuilder::new()
+        .https_only(true)
         .timeout_connect(DOWNLOAD_CONNECT_TIMEOUT)
         .timeout_read(DOWNLOAD_IO_TIMEOUT)
         .timeout_write(DOWNLOAD_IO_TIMEOUT)
@@ -409,15 +410,17 @@ impl UreqHttp {
             String::from_utf8(bytes).map_err(|error| ResolveError::Parse(error.to_string()))?;
         Ok(TextResponse { body, final_url })
     }
+}
 
-    fn cached_text(
+impl MetadataCache {
+    fn get_or_fetch(
         &self,
         url: &str,
         fresh_after: Option<Instant>,
+        fetch: impl FnOnce() -> Result<TextResponse, ResolveError>,
     ) -> Result<TextResponse, ResolveError> {
         loop {
             let mut state = self
-                .metadata_cache
                 .state
                 .lock()
                 .map_err(|_| ResolveError::Http("metadata cache lock is poisoned".into()))?;
@@ -430,13 +433,11 @@ impl UreqHttp {
                     return Ok(cached.response.clone());
                 }
             }
-            state.responses.remove(url);
             if state.in_flight.insert(url.to_string()) {
                 break;
             }
             drop(
-                self.metadata_cache
-                    .ready
+                self.ready
                     .wait(state)
                     .map_err(|_| ResolveError::Http("metadata cache lock is poisoned".into()))?,
             );
@@ -444,21 +445,19 @@ impl UreqHttp {
 
         {
             let mut state = self
-                .metadata_cache
                 .state
                 .lock()
                 .map_err(|_| ResolveError::Http("metadata cache lock is poisoned".into()))?;
             while state.active_requests >= 4 {
-                state =
-                    self.metadata_cache.ready.wait(state).map_err(|_| {
-                        ResolveError::Http("metadata cache lock is poisoned".into())
-                    })?;
+                state = self
+                    .ready
+                    .wait(state)
+                    .map_err(|_| ResolveError::Http("metadata cache lock is poisoned".into()))?;
             }
             state.active_requests += 1;
         }
-        let result = self.fetch_text(url);
+        let result = fetch();
         let mut state = self
-            .metadata_cache
             .state
             .lock()
             .map_err(|_| ResolveError::Http("metadata cache lock is poisoned".into()))?;
@@ -468,7 +467,9 @@ impl UreqHttp {
             state
                 .responses
                 .retain(|_, cached| cached.cached_at.elapsed() < METADATA_CACHE_TTL);
-            if state.responses.len() >= MAX_METADATA_CACHE_ENTRIES {
+            if state.responses.len() >= MAX_METADATA_CACHE_ENTRIES
+                && !state.responses.contains_key(url)
+            {
                 if let Some(oldest) = state
                     .responses
                     .iter()
@@ -486,7 +487,7 @@ impl UreqHttp {
                 },
             );
         }
-        self.metadata_cache.ready.notify_all();
+        self.ready.notify_all();
         result
     }
 }
@@ -498,12 +499,14 @@ impl Http for UreqHttp {
 
     fn get_text_with_url(&self, url: &str) -> Result<TextResponse, ResolveError> {
         parsed_https_url(url)?;
-        self.cached_text(url, None)
+        self.metadata_cache
+            .get_or_fetch(url, None, || self.fetch_text(url))
     }
 
     fn get_text_with_url_fresh(&self, url: &str) -> Result<TextResponse, ResolveError> {
         parsed_https_url(url)?;
-        self.cached_text(url, Some(Instant::now()))
+        self.metadata_cache
+            .get_or_fetch(url, Some(Instant::now()), || self.fetch_text(url))
     }
 
     fn head(&self, url: &str) -> Result<HeadResponse, ResolveError> {
@@ -770,7 +773,7 @@ fn release_tag_from_response(repo: &str, response: &TextResponse) -> Option<Stri
 fn parse_expanded_assets(repo: &str, tag: &str, html: &str) -> Result<Vec<Asset>, ResolveError> {
     let link_pattern = Regex::new(r#"href="([^"]*/releases/download/[^"]+)""#)
         .map_err(|error| ResolveError::Parse(error.to_string()))?;
-    let digest_pattern = Regex::new(r"sha256:[0-9a-fA-F]{64}")
+    let digest_pattern = Regex::new(r#"sha256:[^"'<>\s]*"#)
         .map_err(|error| ResolveError::Parse(error.to_string()))?;
     let (owner, name) = repo
         .split_once('/')
@@ -801,13 +804,18 @@ fn parse_expanded_assets(repo: &str, tag: &str, html: &str) -> Result<Vec<Asset>
             || !segments[1].eq_ignore_ascii_case(name)
             || segments[2] != "releases"
             || segments[3] != "download"
-            || !decoded_segment(segments[4])?.eq_ignore_ascii_case(tag)
+            || decoded_segment(segments[4])? != tag
         {
             continue;
         }
         let asset_name = decoded_segment(segments[5])?;
-        if asset_name.is_empty() || !seen.insert(asset_name.to_ascii_lowercase()) {
+        if asset_name.is_empty() {
             continue;
+        }
+        if !seen.insert(asset_name.to_ascii_lowercase()) {
+            return Err(ResolveError::NoAsset(format!(
+                "{repo} release {tag} has conflicting asset names for {asset_name}"
+            )));
         }
         let match_start = capture.get(0).map_or(0, |matched| matched.start());
         let block_start = html[..match_start].rfind("<li").unwrap_or(match_start);
@@ -816,7 +824,11 @@ fn parse_expanded_assets(repo: &str, tag: &str, html: &str) -> Result<Vec<Asset>
             .map_or(html.len(), |offset| match_start + offset);
         let sha256 = digest_pattern
             .find(&html[block_start..block_end])
-            .and_then(|matched| parse_sha256(matched.as_str()));
+            .map(|matched| {
+                parse_sha256(matched.as_str())
+                    .ok_or_else(|| ResolveError::Parse("invalid GitHub sha256 digest".into()))
+            })
+            .transpose()?;
         assets.push(Asset {
             name: asset_name,
             url: absolute,
@@ -872,16 +884,11 @@ fn fetch_latest_release_with_freshness(
         }
         Err(primary_error) => {
             let no_stable_release = matches!(primary_error, ResolveError::HttpStatus(404));
-            match fetch_releases(http, &repo, 1) {
-                Ok(mut releases) => {
-                    let mut release = releases.pop().ok_or_else(|| {
-                        ResolveError::NoRelease(format!("no releases for {repo}"))
-                    })?;
-                    release.prerelease = no_stable_release;
-                    Ok(release)
-                }
-                Err(_) => Err(primary_error),
-            }
+            let fallback = fetch_release_tags_with_freshness(http, &repo, 1, fresh)
+                .and_then(|tags| fetch_expanded_release(http, &repo, &tags[0], fresh));
+            let mut release = fallback.map_err(|_| primary_error)?;
+            release.prerelease = no_stable_release;
+            Ok(release)
         }
     }
 }
@@ -999,21 +1006,34 @@ pub fn fetch_release_tags(
     repo: &str,
     per_page: u32,
 ) -> Result<Vec<String>, ResolveError> {
+    let repo = canonical_repo(repo)?;
+    fetch_release_tags_with_freshness(http, &repo, per_page, false)
+}
+
+fn fetch_release_tags_with_freshness(
+    http: &dyn Http,
+    repo: &str,
+    per_page: u32,
+    fresh: bool,
+) -> Result<Vec<String>, ResolveError> {
     if !(1..=100).contains(&per_page) {
         return Err(ResolveError::Parse(
             "per_page must be between 1 and 100".into(),
         ));
     }
-    let repo = canonical_repo(repo)?;
     let feed_url = format!("https://github.com/{repo}/releases.atom");
-    let feed = http.get_text(&feed_url)?;
+    let feed = if fresh {
+        http.get_text_fresh(&feed_url)?
+    } else {
+        http.get_text(&feed_url)?
+    };
     let href_pattern =
         Regex::new(r#"href="([^"]+)""#).map_err(|error| ResolveError::Parse(error.to_string()))?;
     let mut seen = HashSet::new();
     let mut tags = Vec::new();
     for capture in href_pattern.captures_iter(&feed) {
-        if let Some(tag) = release_tag_from_url(&repo, &capture[1]) {
-            if seen.insert(tag.to_ascii_lowercase()) {
+        if let Some(tag) = release_tag_from_url(repo, &capture[1]) {
+            if seen.insert(tag.clone()) {
                 tags.push(tag);
                 if tags.len() == per_page as usize {
                     break;
@@ -1260,7 +1280,7 @@ mod tests {
 
     #[test]
     fn latest_uses_atom_fallback_and_preserves_primary_errors() {
-        for status in [429, 500] {
+        for status in [403, 429, 500] {
             let http = RecordingHttp {
                 status,
                 body: String::new(),
@@ -1292,6 +1312,142 @@ mod tests {
         let release = fetch_latest_release(&http, "A/Repo").unwrap();
         assert_eq!(release.tag, "beta");
         assert!(release.prerelease);
+    }
+
+    #[test]
+    fn failed_refresh_preserves_usable_metadata_for_ordinary_reads() {
+        let cache = MetadataCache::default();
+        let url = "https://github.com/A/Repo/releases/latest";
+        let cached = TextResponse {
+            body: "release".into(),
+            final_url: "https://github.com/A/Repo/releases/tag/v1".into(),
+        };
+        cache
+            .get_or_fetch(url, None, || Ok(cached.clone()))
+            .unwrap();
+        let refresh = Instant::now() + Duration::from_secs(1);
+        let offline = || Err(ResolveError::HttpStatus(429));
+        assert!(matches!(
+            cache.get_or_fetch(url, Some(refresh), offline),
+            Err(ResolveError::HttpStatus(429))
+        ));
+        assert_eq!(cache.get_or_fetch(url, None, offline).unwrap(), cached);
+        let newer = TextResponse {
+            body: "updated release".into(),
+            final_url: "https://github.com/A/Repo/releases/tag/v2".into(),
+        };
+        cache
+            .get_or_fetch(url, Some(refresh), || Ok(newer.clone()))
+            .unwrap();
+        assert_eq!(cache.get_or_fetch(url, None, offline).unwrap(), newer);
+    }
+
+    #[test]
+    fn refresh_does_not_publish_cached_atom_fallback_as_latest() {
+        struct OfflineLatest;
+
+        impl Http for OfflineLatest {
+            fn get_text(&self, url: &str) -> Result<String, ResolveError> {
+                if url.ends_with("releases.atom") {
+                    Ok(r#"<link href="https://github.com/A/Repo/releases/tag/old"/>"#.into())
+                } else {
+                    Ok(r#"<a href="/A/Repo/releases/download/old/mod.dll"></a>"#.into())
+                }
+            }
+
+            fn get_text_with_url_fresh(&self, _: &str) -> Result<TextResponse, ResolveError> {
+                Err(ResolveError::HttpStatus(404))
+            }
+
+            fn get_text_fresh(&self, url: &str) -> Result<String, ResolveError> {
+                if url.ends_with("releases.atom") {
+                    Ok(r#"<link href="https://github.com/A/Repo/releases/tag/new"/>"#.into())
+                } else {
+                    Ok(r#"<a href="/A/Repo/releases/download/new/updated.dll"></a>"#.into())
+                }
+            }
+
+            fn get_bytes(&self, _: &str) -> Result<Vec<u8>, ResolveError> {
+                unreachable!()
+            }
+        }
+
+        let release = fetch_latest_release_fresh(&OfflineLatest, "A/Repo").unwrap();
+        assert_eq!(release.tag, "new");
+        assert_eq!(release.assets[0].name, "updated.dll");
+    }
+
+    #[test]
+    fn exact_tags_are_case_sensitive_in_discovery_and_downloads() {
+        let http = MockHttp {
+            body: r#"
+                <link href="https://github.com/A/Repo/releases/tag/V1"/>
+                <link href="https://github.com/A/Repo/releases/tag/v1"/>
+                <li><a href="/a/repo/releases/download/V1/upper.dll"></a></li>
+                <li><a href="/A/Repo/releases/download/v1/lower.dll"></a></li>
+            "#
+            .into(),
+        };
+        assert_eq!(
+            fetch_release_tags(&http, "A/Repo", 10).unwrap(),
+            ["V1", "v1"]
+        );
+        for (tag, expected) in [("V1", "upper.dll"), ("v1", "lower.dll")] {
+            let release = fetch_release_by_tag(&http, "A/Repo", tag).unwrap();
+            assert_eq!(release.assets.len(), 1);
+            assert_eq!(release.assets[0].name, expected);
+            assert!(release.assets[0].size.sha256().is_none());
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_html_digests_and_ambiguous_filenames() {
+        for digest in ["sha256:bad".into(), format!("sha256:{}", "0".repeat(65))] {
+            let http = MockHttp {
+                body: format!(
+                    r#"<li><a href="/A/Repo/releases/download/v1/mod.dll"></a><span>{digest}</span></li>"#
+                ),
+            };
+            assert!(matches!(
+                fetch_release_by_tag(&http, "A/Repo", "v1"),
+                Err(ResolveError::Parse(_))
+            ));
+        }
+        let http = MockHttp {
+            body: r#"
+                <li><a href="/A/Repo/releases/download/v1/Mod.dll"></a></li>
+                <li><a href="/A/Repo/releases/download/v1/mod.dll"></a></li>
+            "#
+            .into(),
+        };
+        assert!(matches!(
+            fetch_release_by_tag(&http, "A/Repo", "v1"),
+            Err(ResolveError::NoAsset(_))
+        ));
+    }
+
+    #[test]
+    fn desktop_addon_preference_preserves_older_single_dll_releases() {
+        let catalog = parse(include_str!("../../catalog/catalog.json")).unwrap();
+        let rules = &catalog
+            .get("DivaniNL/TownOfUsMiraDivaniModsAddOn")
+            .unwrap()
+            .asset_rules;
+        let current = release(vec![
+            asset("DivaniMods-Android.dll"),
+            asset("DivaniMods-Windows.dll"),
+        ]);
+        let older = release(vec![asset("DivaniMods.dll")]);
+        for arch in ["x86", "x64"] {
+            assert_eq!(
+                pick_asset(&current, rules, arch).unwrap().name,
+                "DivaniMods-Windows.dll"
+            );
+            assert_eq!(
+                pick_asset(&older, rules, arch).unwrap().name,
+                "DivaniMods.dll"
+            );
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use crate::settings::{self, GameInstance};
 use atomicwrites::{AllowOverwrite, AtomicFile};
-use perfect_sync_core::profile;
 use perfect_sync_core::types::{Arch, Runtime, Store};
+use perfect_sync_core::{game, loader, process, profile};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
@@ -10,14 +10,13 @@ use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
-    Mutex, OnceLock,
+    Mutex,
 };
 use std::time::Instant;
 
 pub const INSTANCE_MARKER: &str = ".perfectsync-instance.json";
 const LEGACY_BASE_RECORD: &str = "base.json";
 const BASE_VALIDATION_RECORD: &str = ".perfectsync-base-validation.json";
-const BASE_VALIDATION_SCHEMA: u32 = 3;
 const SOURCE_RECORD_SCHEMA: u32 = 6;
 const PROFILE_REVISION_RECORD: &str = ".perfectsync-profile-revision.json";
 const PROFILE_REVISION_SCHEMA: u32 = 1;
@@ -32,8 +31,8 @@ const MAX_CONFIG_FILES: usize = 4_096;
 const MAX_CONFIG_BYTES: u64 = 128 * 1024 * 1024;
 const COPY_BUFFER_BYTES: usize = 1024 * 1024;
 static SERIAL: AtomicU64 = AtomicU64::new(0);
-static VALIDATED_BASES: OnceLock<Mutex<HashMap<String, String>>> = OnceLock::new();
 static SOURCE_MUTATION_LOCK: Mutex<()> = Mutex::new(());
+static PUBLICATION_LOCK: Mutex<()> = Mutex::new(());
 
 const MOD_SOURCE_ROOTS: &[&str] = &[
     "bepinex",
@@ -64,8 +63,10 @@ const MUTABLE_DIRECTORIES: &[&str] = &[
     "BepInEx/cache",
     "BepInEx/interop",
     "BepInEx/unity-libs",
+    "BepInEx/.perfectsync-quarantine",
 ];
 
+const THETA_RUNTIME_LOG: &str = "BepInEx/patchers/ThetaHalo.SplashScreen/splash.log";
 const SPLASH_SCREEN_ORIGINAL: &str =
     "BepInEx/patchers/BepInEx.SplashScreen/BepInEx.SplashScreen.GUI.exe";
 const SPLASH_SCREEN_RUNTIME_NAME: &str =
@@ -233,40 +234,51 @@ fn workspaces_root() -> PathBuf {
     managed_root().join("workspace")
 }
 
-fn workspace_root(workspace_id: &str) -> Result<PathBuf, String> {
-    profile::validate_profile_id(workspace_id).map_err(|error| error.to_string())?;
-    Ok(workspaces_root().join(workspace_id))
+fn directory_exists(path: &Path) -> Result<bool, String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() && !is_reparse(&metadata) => Ok(true),
+        Ok(_) => Err(format!(
+            "{} is not a regular non-link directory",
+            path.display()
+        )),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(format!("could not inspect {}: {error}", path.display())),
+    }
 }
 
-fn migrate_legacy_workspace(workspace_id: &str, workspace: &Path) -> Result<(), String> {
-    let legacy = workspaces_root().join("current");
-    recover_destination(&legacy)?;
-    if workspace.join("current").exists() || !legacy.exists() {
-        return Ok(());
+fn check_managed_directory(path: &Path) -> Result<(), String> {
+    let root = settings::managed_data_dir();
+    if !path.starts_with(&root) {
+        return Err("directory is outside managed storage".into());
     }
-    let Some(marker) = read_json::<serde_json::Value>(&legacy.join(INSTANCE_MARKER))? else {
-        return Ok(());
-    };
-    let marker_profile = marker
-        .get("profileId")
-        .and_then(serde_json::Value::as_str)
-        .ok_or("legacy workspace marker has no profile identity")?;
-    if marker_profile != workspace_id && marker_profile != "_vanilla" {
-        return Ok(());
+    for ancestor in path.ancestors() {
+        directory_exists(ancestor)?;
+        if ancestor == root {
+            break;
+        }
     }
-    fs::create_dir_all(workspace).map_err(|error| error.to_string())?;
-    fs::rename(&legacy, workspace.join("current"))
-        .map_err(|error| format!("could not migrate the legacy managed workspace: {error}"))
+    Ok(())
+}
+
+fn workspace_root(workspace_id: &str) -> Result<PathBuf, String> {
+    profile::validate_profile_id(workspace_id).map_err(|error| error.to_string())?;
+    if workspace_id.eq_ignore_ascii_case("current") || workspace_id.starts_with('.') {
+        return Err("workspace identity collides with reserved storage".into());
+    }
+    let workspace = workspaces_root().join(workspace_id);
+    check_managed_directory(&workspace)?;
+    Ok(workspace)
 }
 
 pub fn workspace_game_dir(workspace_id: &str) -> Result<PathBuf, String> {
-    let workspace = workspace_root(workspace_id)?;
-    migrate_legacy_workspace(workspace_id, &workspace)?;
-    Ok(workspace.join("current"))
+    let current = workspace_root(workspace_id)?.join("current");
+    directory_exists(&current)?;
+    Ok(current)
 }
 
 pub fn workspace_ids() -> Result<Vec<String>, String> {
     let root = workspaces_root();
+    check_managed_directory(&root)?;
     let entries = match fs::read_dir(&root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -335,10 +347,18 @@ fn sha256_file(path: &Path, expected_size: Option<u64>) -> Result<String, String
         }
         read = read
             .checked_add(count as u64)
-            .ok_or("managed file size overflow")?;
+            .filter(|total| *total <= metadata.len())
+            .ok_or("managed file grew while it was hashed")?;
         hasher.update(&buffer[..count]);
     }
-    if read != metadata.len() {
+    let after = fs::symlink_metadata(path).map_err(|error| error.to_string())?;
+    if read != metadata.len()
+        || after.len() != metadata.len()
+        || is_reparse(&after)
+        || !after.is_file()
+        || file_identity(&after) != file_identity(&metadata)
+        || after.modified().ok() != metadata.modified().ok()
+    {
         return Err(format!("{} changed while it was hashed", path.display()));
     }
     Ok(hex_digest(hasher.finalize()))
@@ -352,10 +372,20 @@ fn safe_relative(path: &Path) -> Result<String, String> {
                 let name = name
                     .to_str()
                     .ok_or("managed game paths must be valid Unicode")?;
+                let stem = name
+                    .split('.')
+                    .next()
+                    .unwrap_or_default()
+                    .to_ascii_uppercase();
                 if name.is_empty()
-                    || name == "."
-                    || name == ".."
+                    || name.ends_with(['.', ' '])
+                    || name.contains(['\\', ':', '<', '>', '"', '|', '?', '*'])
                     || name.chars().any(char::is_control)
+                    || matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$")
+                    || stem
+                        .strip_prefix("COM")
+                        .or_else(|| stem.strip_prefix("LPT"))
+                        .is_some_and(|number| matches!(number.as_bytes(), [b'1'..=b'9']))
                 {
                     return Err("managed game contains an invalid path component".into());
                 }
@@ -375,17 +405,10 @@ fn relative_path(value: &str) -> Result<PathBuf, String> {
         return Err("managed manifest contains an invalid path".into());
     }
     let path = Path::new(value);
-    let mut output = PathBuf::new();
-    for component in path.components() {
-        match component {
-            Component::Normal(name) => output.push(name),
-            _ => return Err("managed manifest path is not relative".into()),
-        }
+    if safe_relative(path)? != value {
+        return Err("managed manifest path is not canonical".into());
     }
-    if output.as_os_str().is_empty() {
-        return Err("managed manifest path is empty".into());
-    }
-    Ok(output)
+    Ok(path.to_path_buf())
 }
 
 fn sorted_entries(path: &Path) -> Result<Vec<fs::DirEntry>, String> {
@@ -393,7 +416,21 @@ fn sorted_entries(path: &Path) -> Result<Vec<fs::DirEntry>, String> {
         .map_err(|error| error.to_string())?
         .collect::<Result<Vec<_>, _>>()
         .map_err(|error| error.to_string())?;
-    entries.sort_by_key(|entry| entry.file_name().to_string_lossy().to_ascii_lowercase());
+    entries.sort_by_cached_key(|entry| entry.file_name().to_string_lossy().to_lowercase());
+    let mut previous = None;
+    for entry in &entries {
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| "managed paths must be valid Unicode")?;
+        let key = name.to_lowercase();
+        if previous.as_ref() == Some(&key) {
+            return Err(format!(
+                "managed directory contains case-colliding names: {name}"
+            ));
+        }
+        previous = Some(key);
+    }
     Ok(entries)
 }
 
@@ -445,7 +482,16 @@ fn copy_file_hashed(source: &Path, destination: &Path) -> Result<ManifestFile, S
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
-    let mut input = File::open(source).map_err(|error| error.to_string())?;
+    let input = File::open(source).map_err(|error| error.to_string())?;
+    write_hashed_copy(source, destination, metadata, input)
+}
+
+fn write_hashed_copy(
+    source: &Path,
+    destination: &Path,
+    metadata: fs::Metadata,
+    mut input: impl Read,
+) -> Result<ManifestFile, String> {
     let mut output = OpenOptions::new()
         .create_new(true)
         .write(true)
@@ -473,6 +519,7 @@ fn copy_file_hashed(source: &Path, destination: &Path) -> Result<ManifestFile, S
     if is_reparse(&final_metadata)
         || !final_metadata.is_file()
         || final_metadata.len() != metadata.len()
+        || file_identity(&final_metadata) != file_identity(&metadata)
         || final_metadata.modified().ok() != metadata.modified().ok()
     {
         return Err(format!("{} changed while it was copied", source.display()));
@@ -494,6 +541,10 @@ fn copy_source_tree(source: &Path, destination: &Path) -> Result<Vec<ManifestFil
         return Err("Among Us source must be a regular non-link directory".into());
     }
     fs::create_dir(destination).map_err(|error| error.to_string())?;
+    copy_into_directory(source, destination)
+}
+
+fn copy_into_directory(source: &Path, destination: &Path) -> Result<Vec<ManifestFile>, String> {
     let mut pending = vec![(
         source.to_path_buf(),
         destination.to_path_buf(),
@@ -513,6 +564,7 @@ fn copy_source_tree(source: &Path, destination: &Path) -> Result<Vec<ManifestFil
                 ));
             }
             let relative = relative_root.join(&name);
+            let portable = safe_relative(&relative)?;
             let target = to.join(&name);
             if metadata.is_dir() {
                 fs::create_dir(&target).map_err(|error| error.to_string())?;
@@ -530,116 +582,12 @@ fn copy_source_tree(source: &Path, destination: &Path) -> Result<Vec<ManifestFil
                 .filter(|total| *total <= MAX_BYTES)
                 .ok_or("Among Us source exceeds the managed storage limit")?;
             let mut copied = copy_file_hashed(&source_path, &target)?;
-            copied.path = safe_relative(&relative)?;
+            copied.path = portable;
             files.push(copied);
         }
     }
     files.sort_by(|left, right| left.path.cmp(&right.path));
     Ok(files)
-}
-
-fn base_validation_key(root: &Path, record: &LegacyBaseRecord) -> String {
-    format!(
-        "{}\0{}",
-        normalized_path(root),
-        record.manifest_sha256.to_ascii_lowercase()
-    )
-}
-
-fn base_metadata_fingerprint(root: &Path, record: &LegacyBaseRecord) -> Result<String, String> {
-    let game_dir = root.join("game");
-    let mut hasher = Sha256::new();
-    for expected in &record.files {
-        let path = game_dir.join(relative_path(&expected.path)?);
-        let metadata = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
-        if is_reparse(&metadata) || !metadata.is_file() || metadata.len() != expected.size {
-            return Err(format!("immutable base file changed: {}", expected.path));
-        }
-        let modified = metadata
-            .modified()
-            .map_err(|error| error.to_string())?
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_err(|_| format!("immutable base timestamp is invalid: {}", expected.path))?
-            .as_nanos();
-        hasher.update((expected.path.len() as u64).to_le_bytes());
-        hasher.update(expected.path.as_bytes());
-        hasher.update(expected.size.to_le_bytes());
-        hasher.update(modified.to_le_bytes());
-    }
-    Ok(hex_digest(hasher.finalize()))
-}
-
-fn base_is_validated(
-    root: &Path,
-    record: &LegacyBaseRecord,
-    fingerprint: &str,
-) -> Result<bool, String> {
-    let key = base_validation_key(root, record);
-    let validated = VALIDATED_BASES
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .map_err(|_| "managed base validation cache is poisoned".to_string())?
-        .get(&key)
-        .is_some_and(|cached| cached == fingerprint);
-    if validated {
-        return Ok(true);
-    }
-
-    let persisted = read_json::<BaseValidationRecord>(&root.join(BASE_VALIDATION_RECORD)).ok();
-    let validated = persisted.flatten().is_some_and(|cached| {
-        cached.schema == BASE_VALIDATION_SCHEMA
-            && cached.base_id == record.id
-            && cached
-                .manifest_sha256
-                .eq_ignore_ascii_case(&record.manifest_sha256)
-            && cached.metadata_fingerprint == fingerprint
-    });
-    if validated {
-        VALIDATED_BASES
-            .get_or_init(|| Mutex::new(HashMap::new()))
-            .lock()
-            .map_err(|_| "managed base validation cache is poisoned".to_string())?
-            .insert(key, fingerprint.to_string());
-    }
-    Ok(validated)
-}
-
-fn mark_base_validated(root: &Path, record: &LegacyBaseRecord) -> Result<(), String> {
-    let fingerprint = base_metadata_fingerprint(root, record)?;
-    write_json(
-        &root.join(BASE_VALIDATION_RECORD),
-        &BaseValidationRecord {
-            schema: BASE_VALIDATION_SCHEMA,
-            base_id: record.id.clone(),
-            manifest_sha256: record.manifest_sha256.clone(),
-            metadata_fingerprint: fingerprint.clone(),
-        },
-    )?;
-    VALIDATED_BASES
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .map_err(|_| "managed base validation cache is poisoned".to_string())?
-        .insert(base_validation_key(root, record), fingerprint);
-    Ok(())
-}
-
-fn validate_base_files(root: &Path, record: &LegacyBaseRecord) -> Result<(), String> {
-    let fingerprint = base_metadata_fingerprint(root, record)?;
-    if base_is_validated(root, record, &fingerprint)? {
-        return Ok(());
-    }
-    let game_dir = root.join("game");
-    let mut seen = HashSet::with_capacity(record.files.len());
-    for expected in &record.files {
-        if !seen.insert(expected.path.to_ascii_lowercase()) {
-            return Err("immutable base manifest has case-colliding paths".into());
-        }
-        let path = game_dir.join(relative_path(&expected.path)?);
-        if sha256_file(&path, Some(expected.size))? != expected.sha256 {
-            return Err(format!("immutable base file changed: {}", expected.path));
-        }
-    }
-    mark_base_validated(root, record)
 }
 
 fn manifest_digest(files: &[ManifestFile]) -> Result<String, String> {
@@ -709,100 +657,174 @@ fn retired_prefix(destination: &Path) -> Result<String, String> {
 }
 
 fn recover_destination(destination: &Path) -> Result<(), String> {
+    let _guard = PUBLICATION_LOCK
+        .lock()
+        .map_err(|_| "managed publication lock is poisoned")?;
+    recover_interrupted_rename(destination)
+}
+
+fn recover_interrupted_rename(destination: &Path) -> Result<(), String> {
     let parent = destination
         .parent()
         .ok_or("managed destination has no parent")?;
-    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    if !directory_exists(parent)? {
+        return Ok(());
+    }
+    let is_config = destination.file_name().is_some_and(|name| name == "config");
+    let exists = directory_exists(destination)?;
+    if exists && (!is_config || !sorted_entries(destination)?.is_empty()) {
+        return Ok(());
+    }
     let prefix = retired_prefix(destination)?;
-    let mut retired = sorted_entries(parent)?
-        .into_iter()
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
-        .collect::<Vec<_>>();
-    if retired.len() > 128 {
-        return Err("too many interrupted managed publications require recovery".into());
-    }
-    retired.sort_by_key(|entry| {
-        entry
-            .metadata()
-            .and_then(|metadata| metadata.modified())
-            .ok()
-    });
-    if destination.exists() {
-        for entry in retired {
-            remove_tree(&entry.path())?;
+    let mut recovery = None;
+    for entry in sorted_entries(parent)? {
+        let name = entry.file_name();
+        let Some(suffix) = name.to_str().and_then(|name| name.strip_prefix(&prefix)) else {
+            continue;
+        };
+        if !suffix.split_once('.').is_some_and(|(pid, serial)| {
+            pid.parse::<u32>().is_ok() && serial.parse::<u64>().is_ok()
+        }) {
+            continue;
         }
-        return Ok(());
+        let old = entry.path();
+        if !directory_exists(&old)? || recovery.replace(old).is_some() {
+            return Err(format!(
+                "Multiple interrupted copies of {} need manual recovery. All copies were kept.",
+                destination.display()
+            ));
+        }
     }
-    let Some(recovery) = retired.pop() else {
-        return Ok(());
-    };
-    fs::rename(recovery.path(), destination)
-        .map_err(|error| format!("could not recover the previous managed directory: {error}"))?;
-    for entry in retired {
-        remove_tree(&entry.path())?;
+    if let Some(old) = recovery {
+        if is_config {
+            config_manifest(&old)?.ok_or("Interrupted configuration is unavailable")?;
+            if exists {
+                fs::remove_dir(destination).map_err(|error| error.to_string())?;
+            }
+        } else {
+            let profile = parent
+                .file_name()
+                .and_then(|name| name.to_str())
+                .ok_or("Interrupted workspace has no profile identity")?;
+            let marker =
+                read_active_marker(&old, (parent != workspaces_root()).then_some(profile))?.ok_or(
+                    "Interrupted workspace has no ownership marker. The previous copy was kept.",
+                )?;
+            verify_workspace_executable(&old, &marker)?;
+            require_legacy_workspace_stopped(&old, process::try_is_executable_running)?;
+        }
+        fs::rename(old, destination).map_err(|error| {
+            format!("could not recover the previous managed directory: {error}")
+        })?;
     }
     Ok(())
 }
 
-fn remove_prefixed_children(parent: &Path, prefix: &str) -> Result<(), String> {
-    let entries = sorted_entries(parent)?
-        .into_iter()
-        .filter(|entry| entry.file_name().to_string_lossy().starts_with(prefix))
-        .collect::<Vec<_>>();
-    if entries.len() > 128 {
-        return Err("too many interrupted managed staging directories require recovery".into());
-    }
-    for entry in entries {
-        remove_tree(&entry.path())?;
-    }
-    Ok(())
-}
-
-fn publish_directory(stage: &Path, destination: &Path) -> Result<(), String> {
+fn publish_directory(stage: &Path, destination: &Path) -> Result<Option<PathBuf>, String> {
+    let _guard = PUBLICATION_LOCK
+        .lock()
+        .map_err(|_| "managed publication lock is poisoned")?;
     let parent = destination
         .parent()
         .ok_or("managed destination has no parent")?;
-    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    recover_destination(destination)?;
+    if stage.parent() != Some(parent) || !directory_exists(stage)? {
+        return Err("managed staging directory is missing or outside its destination".into());
+    }
+    recover_interrupted_rename(destination)?;
     let destination_name = destination
         .file_name()
         .and_then(|name| name.to_str())
         .ok_or("managed destination has no portable name")?;
     let old = unique_child(parent, &format!("{destination_name}-old"));
-    let had_destination = destination.exists();
+    if directory_exists(&old)? {
+        return Err("a previous managed publication still needs recovery".into());
+    }
+    let had_destination = directory_exists(destination)?;
     if had_destination {
         fs::rename(destination, &old)
             .map_err(|error| format!("could not retire the previous managed directory: {error}"))?;
     }
     if let Err(error) = fs::rename(stage, destination) {
         if had_destination {
-            let _ = fs::rename(&old, destination);
+            fs::rename(&old, destination).map_err(|rollback| {
+                format!("could not publish the managed directory: {error}. Restore {} manually: {rollback}", old.display())
+            })?;
         }
         return Err(format!("could not publish the managed directory: {error}"));
     }
-    if had_destination {
-        remove_tree(&old)?;
-    }
-    Ok(())
+    Ok(had_destination.then_some(old))
 }
 
-fn normalized_path(path: &Path) -> String {
-    path.to_string_lossy()
-        .replace('\\', "/")
-        .to_ascii_lowercase()
-}
-fn reject_source_storage_overlap(source: &Path, storage: &Path) -> Result<(), String> {
-    let storage = fs::canonicalize(storage)
-        .map_err(|error| format!("could not resolve managed storage: {error}"))?;
-    let metadata = fs::symlink_metadata(&storage)
-        .map_err(|error| format!("could not inspect managed storage: {error}"))?;
-    if is_reparse(&metadata) || !metadata.is_dir() {
-        return Err("managed storage must be a regular non-link directory".into());
+fn preserve_workspace_changes(
+    old: &Path,
+    source: &SourceRecord,
+    marker: &WorkspaceMarker,
+    marker_digest: &str,
+) -> Result<(), String> {
+    let parent = old.parent().ok_or("retired workspace has no parent")?;
+    check_managed_directory(old)?;
+    let preserved = unique_child(parent, "preserved");
+    if directory_exists(&preserved)? {
+        return Err("a preserved workspace already occupies the recovery path".into());
     }
-    if source.starts_with(&storage) || storage.starts_with(source) {
-        return Err(
-            "Managed storage cannot contain an Among Us source or be placed inside one".into(),
-        );
+    fs::rename(old, &preserved).map_err(|error| error.to_string())?;
+    if sha256_file(&preserved.join(INSTANCE_MARKER), None)? != marker_digest {
+        return Err("workspace marker changed during publication".into());
+    }
+    verify_workspace_executable(&preserved, marker)?;
+    let known: HashMap<_, _> = source
+        .files
+        .iter()
+        .chain(&marker.managed_files)
+        .map(|file| (file.path.as_str(), file))
+        .collect();
+    let mut directories = vec![preserved.clone()];
+    let mut owned = HashSet::new();
+    owned.insert(preserved.clone());
+    let mut index = 0;
+    while let Some(directory) = directories.get(index).cloned() {
+        index += 1;
+        for entry in sorted_entries(&directory)? {
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
+            if is_reparse(&metadata) {
+                return Err("retired workspace contains a link".into());
+            }
+            if metadata.is_dir() {
+                directories.push(path);
+                continue;
+            }
+            let relative = safe_relative(
+                path.strip_prefix(&preserved)
+                    .map_err(|error| error.to_string())?,
+            )?;
+            let Some(file) = known.get(relative.as_str()) else {
+                continue;
+            };
+            if metadata.is_file()
+                && metadata.len() == file.size
+                && sha256_file(&path, Some(file.size))? == file.sha256
+            {
+                fs::remove_file(&path).map_err(|error| error.to_string())?;
+                for ancestor in path.ancestors().skip(1) {
+                    if !owned.insert(ancestor.to_path_buf()) {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    fs::remove_file(preserved.join(INSTANCE_MARKER)).map_err(|error| error.to_string())?;
+    for directory in directories
+        .into_iter()
+        .rev()
+        .filter(|directory| owned.contains(directory))
+    {
+        match fs::remove_dir(&directory) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::DirectoryNotEmpty => {}
+            Err(error) => return Err(error.to_string()),
+        }
     }
     Ok(())
 }
@@ -836,7 +858,20 @@ fn source_record_path(instance_id: &str, record_id: &str) -> Result<PathBuf, Str
     if record_id.len() != 64 || !record_id.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err("managed source record identity is invalid".into());
     }
-    Ok(instance_source_records_root(instance_id).join(format!("{record_id}.json")))
+    let root = instance_source_records_root(instance_id);
+    check_managed_directory(&root)?;
+    Ok(root.join(format!("{record_id}.json")))
+}
+
+fn validate_manifest_paths(files: &[ManifestFile]) -> Result<(), String> {
+    let mut names = HashSet::with_capacity(files.len());
+    for file in files {
+        relative_path(&file.path)?;
+        if !valid_profile_revision(&file.sha256) || !names.insert(file.path.to_lowercase()) {
+            return Err("managed manifest contains invalid digests or case-colliding paths".into());
+        }
+    }
+    Ok(())
 }
 
 fn validate_source_record(record: &SourceRecord) -> Result<(), String> {
@@ -849,7 +884,13 @@ fn validate_source_record(record: &SourceRecord) -> Result<(), String> {
         || record.game_instance_id.trim().is_empty()
         || record.path.trim().is_empty()
         || !Path::new(&record.path).is_absolute()
-        || record.files.is_empty()
+        || Path::new(&record.path)
+            .components()
+            .any(|part| matches!(part, Component::ParentDir))
+        || !record
+            .files
+            .iter()
+            .any(|file| file.path.eq_ignore_ascii_case("Among Us.exe"))
         || record.files.len() > MAX_FILES
         || record.file_count != record.files.len() as u64
         || record.byte_count
@@ -866,7 +907,7 @@ fn validate_source_record(record: &SourceRecord) -> Result<(), String> {
     {
         return Err("Among Us source record is invalid".into());
     }
-    Ok(())
+    validate_manifest_paths(&record.files)
 }
 
 fn persist_source_record(record: &SourceRecord) -> Result<String, String> {
@@ -887,6 +928,7 @@ fn persist_source_record(record: &SourceRecord) -> Result<String, String> {
 }
 
 fn migrate_legacy_source_record(instance_id: &str) -> Result<(), String> {
+    check_managed_directory(&instance_source_records_root(instance_id))?;
     let path = legacy_source_record_path(instance_id);
     let Some(record) = read_json::<SourceRecord>(&path)? else {
         return Ok(());
@@ -929,12 +971,16 @@ fn load_instance_source_records(instance_id: &str) -> Result<Vec<SourceRecord>, 
     Ok(records)
 }
 
-fn source_matches_instance(record: &SourceRecord, instance: &GameInstance) -> bool {
+fn source_context_matches(record: &SourceRecord, instance: &GameInstance) -> bool {
     record.game_instance_id == instance.id
         && Path::new(&record.path) == Path::new(&instance.path)
         && record.arch == instance.arch
         && record.store == instance.store
         && record.runtime == instance.runtime
+}
+
+fn source_matches_instance(record: &SourceRecord, instance: &GameInstance) -> bool {
+    source_context_matches(record, instance)
         && (instance.build.is_none() || record.observed_build == instance.build)
         && instance
             .source_fingerprint
@@ -1020,8 +1066,7 @@ pub fn record_source(instance: &GameInstance) -> Result<ManagedSource, String> {
     if is_reparse(&metadata) || !metadata.is_dir() {
         return Err("Among Us source must be a regular non-link directory".into());
     }
-    fs::create_dir_all(managed_root()).map_err(|error| error.to_string())?;
-    reject_source_storage_overlap(&source, &settings::managed_data_dir())?;
+    settings::validate_source_location(&source)?;
     require_exact_source(&source)?;
     let files = collect_tree(&source, false)?;
     if !files
@@ -1054,6 +1099,12 @@ pub fn record_source(instance: &GameInstance) -> Result<ManagedSource, String> {
     };
     require_exact_source(&source)?;
     verify_source_fingerprint(&source, &record)?;
+    if game::exe_arch(&source.join("Among Us.exe")) != Some(instance.arch)
+        || game::store_for_path(&source, instance.store) != instance.store
+        || game::detect_build(&source) != instance.build
+    {
+        return Err("The selected Among Us architecture, store or build changed while recording it. Select the source again.".into());
+    }
     persist_source_record(&record)?;
     Ok(managed_source(record))
 }
@@ -1077,11 +1128,17 @@ pub fn rebind_source_record(
     if is_reparse(&metadata) || !metadata.is_dir() {
         return Err("Moved Among Us source must be a regular non-link directory".into());
     }
-    reject_source_storage_overlap(&canonical, &settings::managed_data_dir())?;
+    settings::validate_source_location(&canonical)?;
     require_exact_source(&canonical)?;
     verify_source_fingerprint(&canonical, &existing.record)?;
     let mut record = existing.record;
-    record.path = canonical.to_string_lossy().into_owned();
+    if game::store_for_path(&canonical, record.store) != record.store {
+        return Err("The moved Among Us source belongs to a different store".into());
+    }
+    record.path = canonical
+        .to_str()
+        .ok_or("Moved source path must be valid Unicode")?
+        .to_string();
     persist_source_record(&record)?;
     Ok(Some(managed_source(record)))
 }
@@ -1114,10 +1171,17 @@ pub fn ensure_source_build_allows_launch(source: &ManagedSource) -> Result<(), S
     if canonical != Path::new(&source.record.path) {
         return Err("The selected Among Us source path now resolves to a different folder".into());
     }
-    if !observed_build_matches(
-        &source.record,
-        perfect_sync_core::game::detect_build(&canonical).as_deref(),
-    ) {
+    let executable = canonical.join("Among Us.exe");
+    if fs::symlink_metadata(&executable).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    {
+        return Ok(());
+    }
+    if game::exe_arch(&executable) != Some(source.record.arch)
+        || game::store_for_path(&canonical, source.record.store) != source.record.store
+    {
+        return Err("The selected Among Us source architecture or store has changed. Select the source again before launching.".into());
+    }
+    if !observed_build_matches(&source.record, game::detect_build(&canonical).as_deref()) {
         return Err(
             "The selected Among Us source build has changed. Save the source again before launching."
                 .into(),
@@ -1149,7 +1213,9 @@ pub fn cached_active_source(
         return Ok(None);
     }
     let source = load_marker_source(&marker)?;
-    if preferred_build.is_some_and(|build| source.record.observed_build.as_deref() != Some(build))
+    if !source_context_matches(&source.record, instance)
+        || preferred_build
+            .is_some_and(|build| source.record.observed_build.as_deref() != Some(build))
         || !active_matches(
             &source,
             profile_id,
@@ -1183,7 +1249,15 @@ fn exact_source_path(source: &ManagedSource) -> Result<PathBuf, String> {
     if is_reparse(&metadata) || !metadata.is_dir() {
         return Err("Among Us source must be a regular non-link directory".into());
     }
-    reject_source_storage_overlap(&canonical, &settings::managed_data_dir())?;
+    settings::validate_source_location(&canonical)?;
+    if game::exe_arch(&canonical.join("Among Us.exe")) != Some(source.record.arch)
+        || game::store_for_path(&canonical, source.record.store) != source.record.store
+    {
+        return Err(
+            "The selected Among Us source no longer matches the recorded architecture or store"
+                .into(),
+        );
+    }
     require_exact_source(&canonical)?;
     Ok(canonical)
 }
@@ -1216,19 +1290,54 @@ pub fn ensure_exact_source_available(source: &ManagedSource) -> Result<(), Strin
     verify_source_fingerprint(&source_path, &source.record)
 }
 
-pub fn begin_workspace(source: &ManagedSource, workspace_id: &str) -> Result<PathBuf, String> {
-    let _guard = SOURCE_MUTATION_LOCK
-        .lock()
-        .map_err(|_| "managed source lock is poisoned".to_string())?;
+#[derive(Debug)]
+pub struct WorkspaceStage {
+    path: PathBuf,
+    identity: (u64, u64),
+    source_record_id: String,
+}
+
+impl std::ops::Deref for WorkspaceStage {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl WorkspaceStage {
+    fn check_owner(&self, workspace_id: &str) -> Result<(), String> {
+        let parent = workspace_root(workspace_id)?;
+        let metadata = fs::symlink_metadata(&self.path).map_err(|error| error.to_string())?;
+        if self.path.parent() != Some(parent.as_path())
+            || !metadata.is_dir()
+            || is_reparse(&metadata)
+            || file_identity(&metadata) != self.identity
+        {
+            return Err("Workspace staging directory changed or belongs to another profile".into());
+        }
+        Ok(())
+    }
+}
+
+pub fn begin_workspace(
+    source: &ManagedSource,
+    workspace_id: &str,
+) -> Result<WorkspaceStage, String> {
     let source_dir = exact_source_path(source)?;
     let workspace = workspace_root(workspace_id)?;
     fs::create_dir_all(&workspace).map_err(|error| error.to_string())?;
     let active = workspace_game_dir(workspace_id)?;
     recover_destination(&active)?;
-    remove_prefixed_children(&workspace, ".stage.")?;
-    let stage = unique_child(&workspace, "stage");
+    let path = unique_child(&workspace, "stage");
+    fs::create_dir(&path).map_err(|error| error.to_string())?;
+    let stage = WorkspaceStage {
+        identity: file_identity(&fs::symlink_metadata(&path).map_err(|error| error.to_string())?),
+        path,
+        source_record_id: source_record_id(&source.record),
+    };
     let result = (|| {
-        let copied_files = copy_source_tree(&source_dir, &stage)?;
+        let copied_files = copy_into_directory(&source_dir, &stage)?;
         let copied_bytes = copied_files
             .iter()
             .try_fold(0_u64, |total, file| {
@@ -1250,28 +1359,15 @@ pub fn begin_workspace(source: &ManagedSource, workspace_id: &str) -> Result<Pat
         Ok(())
     })();
     if let Err(error) = result {
-        let _ = remove_tree(&stage);
+        discard_workspace(&stage, workspace_id)
+            .map_err(|cleanup| format!("{error}. Could not remove staging directory: {cleanup}"))?;
         return Err(error);
     }
     Ok(stage)
 }
 
-pub fn discard_workspace(stage: &Path, workspace_id: &str) -> Result<(), String> {
-    let workspace = workspace_root(workspace_id)?;
-    fs::create_dir_all(&workspace).map_err(|error| error.to_string())?;
-    let canonical_parent = fs::canonicalize(&workspace).map_err(|error| error.to_string())?;
-    let stage_parent = stage
-        .parent()
-        .and_then(|parent| fs::canonicalize(parent).ok())
-        .ok_or("workspace stage has no valid parent")?;
-    if canonical_parent != stage_parent
-        || !stage
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.starts_with(".stage."))
-    {
-        return Err("refusing to remove a path outside managed workspace staging".into());
-    }
+pub fn discard_workspace(stage: &WorkspaceStage, workspace_id: &str) -> Result<(), String> {
+    stage.check_owner(workspace_id)?;
     remove_tree(stage)
 }
 
@@ -1295,9 +1391,6 @@ fn collect_tree(root: &Path, excluded_mutable: bool) -> Result<Vec<ManifestFile>
             }
             let relative = relative_root.join(entry.file_name());
             let portable = safe_relative(&relative)?;
-            if portable == INSTANCE_MARKER {
-                continue;
-            }
             if excluded_mutable
                 && MUTABLE_DIRECTORIES.iter().any(|prefix| {
                     portable.eq_ignore_ascii_case(prefix)
@@ -1335,11 +1428,7 @@ fn collect_tree(root: &Path, excluded_mutable: bool) -> Result<Vec<ManifestFile>
     Ok(files)
 }
 
-fn managed_delta(
-    source_record: &SourceRecord,
-    stage: &Path,
-    verify_source_contents: bool,
-) -> Result<Vec<ManifestFile>, String> {
+fn managed_delta(source_record: &SourceRecord, stage: &Path) -> Result<Vec<ManifestFile>, String> {
     let metadata = fs::symlink_metadata(stage).map_err(|error| error.to_string())?;
     if is_reparse(&metadata) || !metadata.is_dir() {
         return Err("managed workspace stage is not a regular directory".into());
@@ -1369,12 +1458,10 @@ fn managed_delta(
             if portable == INSTANCE_MARKER {
                 continue;
             }
-            if MUTABLE_DIRECTORIES.iter().any(|prefix| {
-                portable.eq_ignore_ascii_case(prefix)
-                    || portable
-                        .to_ascii_lowercase()
-                        .starts_with(&format!("{}/", prefix.to_ascii_lowercase()))
-            }) {
+            if is_mutable_path(&portable) {
+                if !metadata.is_dir() {
+                    return Err("mutable workspace path is not a directory".into());
+                }
                 continue;
             }
             if metadata.is_dir() {
@@ -1399,8 +1486,7 @@ fn managed_delta(
             if let Some(expected) = source_files.get(&key) {
                 seen_source.insert(key);
                 if metadata.len() != expected.size
-                    || verify_source_contents
-                        && sha256_file(&source, Some(expected.size))? != expected.sha256
+                    || sha256_file(&source, Some(expected.size))? != expected.sha256
                 {
                     return Err(format!(
                         "source file was replaced while building the workspace: {}",
@@ -1424,7 +1510,7 @@ fn managed_delta(
 }
 
 pub fn publish_workspace(
-    stage: &Path,
+    stage: &WorkspaceStage,
     source: &ManagedSource,
     profile_id: &str,
     profile_revision: &str,
@@ -1436,11 +1522,43 @@ pub fn publish_workspace(
     if !valid_profile_revision(profile_revision) || !valid_profile_revision(material_revision) {
         return Err("profile revision is invalid".into());
     }
-    let expected_parent = workspace_root(workspace_id)?;
-    if stage.parent() != Some(expected_parent.as_path()) {
-        return Err("workspace stage does not belong to the requested profile".into());
+    stage.check_owner(workspace_id)?;
+    if stage.source_record_id != source_record_id(&source.record)
+        || (profile_id != "_vanilla" && profile_id != workspace_id)
+    {
+        return Err("workspace stage does not belong to the requested profile or source".into());
     }
-    let managed_files = managed_delta(&source.record, stage, true)?;
+    let active = workspace_game_dir(workspace_id)?;
+    recover_destination(&active)?;
+    ensure_exact_source_available(source)?;
+    let previous = if directory_exists(&active)? {
+        let previous = active_marker(workspace_id)?
+            .ok_or("The current folder is not a managed workspace. Move it aside before preparing this profile.")?;
+        let previous_source = load_marker_source(&previous)?;
+        let bepinex = active.join("BepInEx");
+        directory_exists(&bepinex)?;
+        let quarantine = bepinex.join(loader::UNMANAGED_QUARANTINE_DIR);
+        if directory_exists(&quarantine)? {
+            let target = stage.join("BepInEx");
+            directory_exists(&target)?;
+            fs::create_dir_all(&target).map_err(|error| error.to_string())?;
+            let target = target.join(loader::UNMANAGED_QUARANTINE_DIR);
+            let copied = copy_source_tree(&quarantine, &target)?;
+            if copied != collect_tree(&target, false)?
+                || copied != collect_tree(&quarantine, false)?
+            {
+                return Err(
+                    "The plugin quarantine changed while copying. The previous workspace was kept."
+                        .into(),
+                );
+            }
+        }
+        let digest = sha256_file(&active.join(INSTANCE_MARKER), None)?;
+        Some((previous_source.record, previous, digest))
+    } else {
+        None
+    };
+    let managed_files = managed_delta(&source.record, stage)?;
     let marker = WorkspaceMarker {
         schema: SCHEMA,
         source_record_id: source_record_id(&source.record),
@@ -1451,46 +1569,23 @@ pub fn publish_workspace(
         material_revision: material_revision.to_string(),
         managed_files,
     };
+    load_marker_source(&marker)?;
     write_json(&stage.join(INSTANCE_MARKER), &marker)?;
-    let active = workspace_game_dir(workspace_id)?;
-    publish_directory(stage, &active)?;
+    stage.check_owner(workspace_id)?;
+    let retired = publish_directory(stage, &active)?;
+    if let (Some(old), Some((record, previous, digest))) = (retired, previous) {
+        if let Err(error) = preserve_workspace_changes(&old, &record, &previous, &digest) {
+            log::warn!("workspace published; previous files retained for recovery: {error}");
+        }
+    }
     if let Err(error) = persist_workspace_validation(source, &active, &marker, workspace_id) {
         log::warn!("could not cache published workspace validation: {error}");
     }
     Ok(active)
 }
 
-pub fn refresh_workspace_marker(
-    source: &ManagedSource,
-    profile_id: &str,
-    profile_revision: &str,
-    material_revision: &str,
-    workspace_id: &str,
-) -> Result<PathBuf, String> {
-    profile::validate_profile_id(profile_id).map_err(|error| error.to_string())?;
-    profile::validate_profile_id(workspace_id).map_err(|error| error.to_string())?;
-    if !valid_profile_revision(profile_revision) || !valid_profile_revision(material_revision) {
-        return Err("profile revision is invalid".into());
-    }
-    let active = workspace_game_dir(workspace_id)?;
-    let managed_files = managed_delta(&source.record, &active, false)?;
-    let marker = WorkspaceMarker {
-        schema: SCHEMA,
-        source_record_id: source_record_id(&source.record),
-        source_fingerprint: source.record.fingerprint.clone(),
-        game_instance_id: source.record.game_instance_id.clone(),
-        profile_id: profile_id.to_string(),
-        profile_revision: profile_revision.to_string(),
-        material_revision: material_revision.to_string(),
-        managed_files,
-    };
-    write_json(&active.join(INSTANCE_MARKER), &marker)?;
-    if let Err(error) = persist_workspace_validation(source, &active, &marker, workspace_id) {
-        log::warn!("could not cache updated workspace validation: {error}");
-    }
-    Ok(active)
-}
 fn load_legacy_base_at(root: &Path) -> Result<Option<LegacyBase>, String> {
+    check_managed_directory(root)?;
     let Some(record) = read_json::<LegacyBaseRecord>(&root.join(LEGACY_BASE_RECORD))? else {
         return Ok(None);
     };
@@ -1504,21 +1599,40 @@ fn load_legacy_base_at(root: &Path) -> Result<Option<LegacyBase>, String> {
     {
         return Err("legacy immutable base record is invalid".into());
     }
-    validate_base_files(root, &record)?;
+    validate_manifest_paths(&record.files)?;
+    if !record.files.iter().any(|file| {
+        file.path.eq_ignore_ascii_case("Among Us.exe")
+            && file.sha256 == record.source_executable_sha256
+    }) {
+        return Err("legacy base executable digest does not match its manifest".into());
+    }
     Ok(Some(LegacyBase { record }))
 }
 
 fn legacy_base_for_marker(marker: &LegacyWorkspaceMarker) -> Result<LegacyBase, String> {
     let container = bases_root().join(instance_slot(&marker.game_instance_id));
     let generation = container.join("versions").join(&marker.base_id);
-    let legacy = load_legacy_base_at(&generation)?
-        .or(load_legacy_base_at(&container)?)
-        .ok_or("legacy workspace has no verified base migration evidence")?;
+    let (root, legacy) = if let Some(base) = load_legacy_base_at(&generation)? {
+        (generation, base)
+    } else {
+        let base = load_legacy_base_at(&container)?
+            .ok_or("legacy workspace has no verified base migration evidence")?;
+        (container, base)
+    };
     if legacy.record.id != marker.base_id
         || legacy.record.manifest_sha256 != marker.base_manifest_sha256
         || legacy.record.game_instance_id != marker.game_instance_id
     {
         return Err("legacy workspace base evidence does not match its marker".into());
+    }
+    let game = root.join("game");
+    check_managed_directory(&game)?;
+    for expected in &legacy.record.files {
+        let path = game.join(relative_path(&expected.path)?);
+        check_managed_directory(path.parent().ok_or("legacy file has no parent")?)?;
+        if sha256_file(&path, Some(expected.size))? != expected.sha256 {
+            return Err(format!("immutable base file changed: {}", expected.path));
+        }
     }
     Ok(legacy)
 }
@@ -1578,10 +1692,18 @@ fn validate_legacy_workspace(
     }
     let mut managed_names = HashSet::with_capacity(marker.managed_files.len());
     for file in &marker.managed_files {
-        if verified_managed_path(active, file)?.is_none() {
-            return Err("legacy workspace managed files do not match its marker".into());
-        }
+        let path = verified_managed_path(active, file)?
+            .ok_or("legacy workspace managed files do not match its marker")?;
+        let relative = path
+            .strip_prefix(active)
+            .map_err(|error| error.to_string())?;
+        managed_names.insert(safe_relative(relative)?.to_ascii_lowercase());
+    }
+    for file in &base.record.files {
         managed_names.insert(file.path.to_ascii_lowercase());
+    }
+    if base.record.store == Store::Epic {
+        managed_names.insert("epicgamesstarter.exe".into());
     }
     for path in protected_files(active)? {
         if !managed_names.contains(&path.to_ascii_lowercase()) {
@@ -1596,12 +1718,19 @@ fn migrate_legacy_marker(
     marker: LegacyWorkspaceMarker,
 ) -> Result<WorkspaceMarker, String> {
     if !(1..=5).contains(&marker.schema)
+        || !valid_profile_revision(&marker.base_id)
+        || !valid_profile_revision(&marker.base_manifest_sha256)
         || !valid_profile_revision(&marker.profile_revision)
+        || marker
+            .material_revision
+            .as_deref()
+            .is_some_and(|revision| !valid_profile_revision(revision))
         || marker.managed_files.len() > MAX_FILES
     {
         return Err("legacy active workspace marker is invalid".into());
     }
     profile::validate_profile_id(&marker.profile_id).map_err(|error| error.to_string())?;
+    validate_manifest_paths(&marker.managed_files)?;
     let base = legacy_base_for_marker(&marker)?;
     validate_legacy_workspace(active, &marker, &base)?;
     let record = source_record_from_legacy(&base)?;
@@ -1625,11 +1754,15 @@ fn migrate_legacy_marker(
         material_revision,
         managed_files: marker.managed_files,
     };
+    require_legacy_workspace_stopped(active, process::try_is_executable_running)?;
     write_json(&active.join(INSTANCE_MARKER), &migrated)?;
     Ok(migrated)
 }
 
-fn read_active_marker(active: &Path) -> Result<Option<WorkspaceMarker>, String> {
+fn read_active_marker(
+    active: &Path,
+    workspace_id: Option<&str>,
+) -> Result<Option<WorkspaceMarker>, String> {
     let _guard = SOURCE_MUTATION_LOCK
         .lock()
         .map_err(|_| "managed source lock is poisoned".to_string())?;
@@ -1637,53 +1770,123 @@ fn read_active_marker(active: &Path) -> Result<Option<WorkspaceMarker>, String> 
     let Some(value) = read_json::<serde_json::Value>(&marker_path)? else {
         return Ok(None);
     };
-    if value.get("schema").and_then(serde_json::Value::as_u64) == Some(SCHEMA as u64) {
-        return serde_json::from_value(value)
-            .map(Some)
-            .map_err(|error| format!("could not read {}: {error}", marker_path.display()));
+    let profile = value
+        .get("profileId")
+        .and_then(serde_json::Value::as_str)
+        .ok_or("active workspace has no profile identity")?;
+    profile::validate_profile_id(profile).map_err(|error| error.to_string())?;
+    if profile != "_vanilla" && workspace_id.is_some_and(|expected| expected != profile) {
+        return Err("The managed workspace belongs to a different profile".into());
     }
-    let legacy = serde_json::from_value::<LegacyWorkspaceMarker>(value)
-        .map_err(|error| format!("could not read {}: {error}", marker_path.display()))?;
-    migrate_legacy_marker(active, legacy).map(Some)
+    let marker: WorkspaceMarker =
+        if value.get("schema").and_then(serde_json::Value::as_u64) == Some(SCHEMA as u64) {
+            serde_json::from_value(value)
+                .map_err(|error| format!("could not read {}: {error}", marker_path.display()))?
+        } else {
+            let legacy = serde_json::from_value::<LegacyWorkspaceMarker>(value)
+                .map_err(|error| format!("could not read {}: {error}", marker_path.display()))?;
+            migrate_legacy_marker(active, legacy)?
+        };
+    if !valid_profile_revision(&marker.source_fingerprint)
+        || !valid_profile_revision(&marker.source_record_id)
+        || !valid_profile_revision(&marker.profile_revision)
+        || !valid_profile_revision(&marker.material_revision)
+        || marker.managed_files.len() > MAX_FILES
+    {
+        return Err("active workspace marker is invalid".into());
+    }
+    validate_manifest_paths(&marker.managed_files)?;
+    Ok(Some(marker))
 }
 
-fn legacy_bases() -> Result<Vec<LegacyBase>, String> {
-    let root = bases_root();
-    let containers = match sorted_entries(&root) {
-        Ok(entries) => entries,
-        Err(_) if !root.exists() => return Ok(Vec::new()),
-        Err(error) => return Err(error),
+fn owned_legacy_base(
+    root: &Path,
+    slot: &str,
+    sources: &[SourceRecord],
+    container: bool,
+) -> Result<bool, String> {
+    let Some(base) = load_legacy_base_at(root)? else {
+        return Ok(false);
     };
-    let mut bases = Vec::new();
-    for container in containers {
-        let metadata = fs::symlink_metadata(container.path()).map_err(|error| error.to_string())?;
-        if is_reparse(&metadata) || !metadata.is_dir() {
-            return Err("obsolete base storage contains an unsafe entry".into());
+    let record = base.record;
+    if instance_slot(&record.game_instance_id) != slot
+        || (!container
+            && root
+                .file_name()
+                .is_none_or(|name| name != record.id.as_str()))
+        || !sources.iter().any(|source| {
+            source.game_instance_id == record.game_instance_id
+                && source.path == record.source_path
+                && source.fingerprint == record.manifest_sha256
+        })
+    {
+        return Ok(false);
+    }
+    for entry in sorted_entries(root)? {
+        let name = entry.file_name();
+        if name == LEGACY_BASE_RECORD || name == "game" || (container && name == "versions") {
+            continue;
         }
-        if let Some(base) = load_legacy_base_at(&container.path())? {
-            bases.push(base);
+        if name != BASE_VALIDATION_RECORD {
+            return Ok(false);
         }
-        let versions = container.path().join("versions");
-        let generations = match sorted_entries(&versions) {
-            Ok(entries) => entries,
-            Err(_) if !versions.exists() => continue,
-            Err(error) => return Err(error),
+        let Some(validation) = read_json::<BaseValidationRecord>(&entry.path())? else {
+            return Ok(false);
         };
-        for generation in generations {
-            let metadata =
-                fs::symlink_metadata(generation.path()).map_err(|error| error.to_string())?;
-            if is_reparse(&metadata) || !metadata.is_dir() {
-                return Err("obsolete base generations contain an unsafe entry".into());
+        if validation.base_id != record.id || validation.manifest_sha256 != record.manifest_sha256 {
+            return Ok(false);
+        }
+    }
+    Ok(collect_tree(&root.join("game"), false)? == record.files)
+}
+
+fn all_bases_owned(sources: &[SourceRecord]) -> Result<bool, String> {
+    let mut found = false;
+    for entry in sorted_entries(&bases_root())? {
+        let container = entry.path();
+        let name = entry.file_name();
+        let Some(slot) = name.to_str().filter(|name| {
+            sources
+                .iter()
+                .any(|source| instance_slot(&source.game_instance_id) == *name)
+        }) else {
+            return Ok(false);
+        };
+        if !directory_exists(&container)? {
+            return Ok(false);
+        }
+        let versions = container.join("versions");
+        if container
+            .join(LEGACY_BASE_RECORD)
+            .try_exists()
+            .map_err(|error| error.to_string())?
+        {
+            if !owned_legacy_base(&container, slot, sources, true)? {
+                return Ok(false);
             }
-            if let Some(base) = load_legacy_base_at(&generation.path())? {
-                bases.push(base);
+            found = true;
+        } else if sorted_entries(&container)?
+            .iter()
+            .any(|entry| entry.file_name() != "versions")
+        {
+            return Ok(false);
+        }
+        if directory_exists(&versions)? {
+            for version in sorted_entries(&versions)? {
+                if !owned_legacy_base(&version.path(), slot, sources, false)? {
+                    return Ok(false);
+                }
+                found = true;
             }
         }
     }
-    Ok(bases)
+    Ok(found)
 }
 
 fn cleanup_obsolete_bases(sources: &[SourceRecord]) -> Result<bool, String> {
+    if sources.is_empty() {
+        return Ok(false);
+    }
     let metadata = match fs::symlink_metadata(bases_root()) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
@@ -1751,6 +1954,9 @@ fn cleanup_obsolete_bases(sources: &[SourceRecord]) -> Result<bool, String> {
             }
         }
     }
+    if !all_bases_owned(sources)? {
+        return Ok(false);
+    }
     remove_tree(&bases)?;
     Ok(true)
 }
@@ -1763,7 +1969,38 @@ fn marker_schema(active: &Path) -> Result<Option<u32>, String> {
     )
 }
 
-fn migrate_global_profile_workspace() -> Result<bool, String> {
+pub(crate) fn check_deferred_workspace_idle() -> Result<(), String> {
+    let global = workspaces_root().join("current");
+    check_managed_directory(&global)?;
+    if directory_exists(&global)? {
+        require_legacy_workspace_stopped(&global, process::try_is_executable_running)?;
+    }
+    Ok(())
+}
+
+fn require_legacy_workspace_stopped(
+    active: &Path,
+    is_running: impl Fn(&Path) -> io::Result<bool>,
+) -> Result<(), String> {
+    for name in [process::GAME_EXE, "EpicGamesStarter.exe"] {
+        let executable = active.join(name);
+        if name != process::GAME_EXE
+            && !executable.try_exists().map_err(|error| error.to_string())?
+        {
+            continue;
+        }
+        if is_running(&executable)
+            .map_err(|error| format!("Cannot verify whether the previous workspace is running. Close the game and retry: {error}"))?
+        {
+            return Err("Close Among Us and its launcher before migrating the previous workspace.".into());
+        }
+    }
+    Ok(())
+}
+
+fn migrate_global_profile_workspace(
+    is_running: impl Fn(&Path) -> io::Result<bool>,
+) -> Result<bool, String> {
     let global = workspaces_root().join("current");
     recover_destination(&global)?;
     if !global.exists() {
@@ -1781,9 +2018,14 @@ fn migrate_global_profile_workspace() -> Result<bool, String> {
     profile::validate_profile_id(profile_id).map_err(|error| error.to_string())?;
     let destination_root = workspace_root(profile_id)?;
     let destination = destination_root.join("current");
-    if destination.exists() {
+    recover_destination(&destination)?;
+    if directory_exists(&destination)? {
         return Ok(true);
     }
+    require_legacy_workspace_stopped(&global, is_running)?;
+    let marker = read_active_marker(&global, Some(profile_id))?
+        .ok_or("legacy workspace marker disappeared during migration")?;
+    verify_workspace_executable(&global, &marker)?;
     fs::create_dir_all(&destination_root).map_err(|error| error.to_string())?;
     fs::rename(&global, &destination)
         .map_err(|error| format!("could not migrate the global managed workspace: {error}"))?;
@@ -1791,7 +2033,9 @@ fn migrate_global_profile_workspace() -> Result<bool, String> {
 }
 
 pub fn migrate_direct_source_storage() -> Result<(), String> {
-    let mut legacy_marker_remains = migrate_global_profile_workspace()?;
+    check_managed_directory(&workspaces_root())?;
+    let mut legacy_marker_remains =
+        migrate_global_profile_workspace(process::try_is_executable_running)?;
     let root = workspaces_root();
     let entries = match sorted_entries(&root) {
         Ok(entries) => entries,
@@ -1807,12 +2051,6 @@ pub fn migrate_direct_source_storage() -> Result<(), String> {
         let workspace = entry.path();
         let metadata = fs::symlink_metadata(&workspace).map_err(|error| error.to_string())?;
         if entry_name == ".DS_Store" && !is_reparse(&metadata) && metadata.is_file() {
-            fs::remove_file(&workspace).map_err(|error| {
-                format!(
-                    "could not remove macOS workspace metadata at {}: {error}",
-                    workspace.display()
-                )
-            })?;
             continue;
         }
         if is_reparse(&metadata) || !metadata.is_dir() {
@@ -1821,14 +2059,23 @@ pub fn migrate_direct_source_storage() -> Result<(), String> {
                 workspace.display()
             ));
         }
-        let active = workspace.join("current");
-        recover_destination(&active)?;
-        if !active.exists() {
+        let workspace_id = entry_name
+            .to_str()
+            .ok_or("workspace identity is not Unicode")?;
+        if workspace_id.starts_with('.') {
+            legacy_marker_remains = true;
             continue;
         }
-        if let Some(marker) = read_active_marker(&active)? {
+        let active = workspace_game_dir(workspace_id)?;
+        recover_destination(&active)?;
+        if !directory_exists(&active)? {
+            continue;
+        }
+        if let Some(marker) = active_marker(workspace_id)? {
             let source = load_marker_source(&marker)?;
             migrated_sources.push(source.record);
+        } else {
+            legacy_marker_remains = true;
         }
         if marker_schema(&active)?.is_some_and(|schema| schema != SCHEMA) {
             legacy_marker_remains = true;
@@ -1841,41 +2088,75 @@ pub fn migrate_direct_source_storage() -> Result<(), String> {
         return Ok(());
     }
 
-    let legacy = legacy_bases()?;
-    for base in legacy {
-        let source = source_record_from_legacy(&base)?;
-        if !migrated_sources
-            .iter()
-            .any(|record| source_record_id(record) == source_record_id(&source))
-        {
-            return Ok(());
-        }
+    if let Err(error) = cleanup_obsolete_bases(&migrated_sources) {
+        log::warn!(
+            "could not verify obsolete bases for cleanup; previous copies retained: {error}"
+        );
     }
-    let _ = cleanup_obsolete_bases(&migrated_sources)?;
     Ok(())
 }
 
 pub fn active_marker(workspace_id: &str) -> Result<Option<WorkspaceMarker>, String> {
     let active = workspace_game_dir(workspace_id)?;
     recover_destination(&active)?;
-    let Some(marker) = read_active_marker(&active)? else {
+    read_active_marker(&active, Some(workspace_id))
+}
+
+fn profile_workspace_binding(
+    profile_id: &str,
+) -> Result<Option<(PathBuf, WorkspaceMarker)>, String> {
+    let Some(marker) = active_marker(profile_id)? else {
         return Ok(None);
     };
-    if marker.schema != SCHEMA
-        || marker.source_fingerprint.len() != 64
-        || marker.source_record_id.len() != 64
-        || !marker
-            .source_record_id
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit())
-        || !valid_profile_revision(&marker.profile_revision)
-        || !valid_profile_revision(&marker.material_revision)
-        || marker.managed_files.len() > MAX_FILES
-    {
-        return Err("active workspace marker is invalid".into());
+    if marker.profile_id == "_vanilla" {
+        return Ok(None);
     }
-    profile::validate_profile_id(&marker.profile_id).map_err(|error| error.to_string())?;
-    Ok(Some(marker))
+    let active = workspace_game_dir(profile_id)?;
+    check_managed_directory(&active.join("BepInEx/plugins"))?;
+    check_managed_directory(
+        &active
+            .join("BepInEx")
+            .join(loader::UNMANAGED_QUARANTINE_DIR),
+    )?;
+    check_managed_directory(&active.join("BepInEx/config"))?;
+    let executable = active.join(process::GAME_EXE);
+    match fs::symlink_metadata(&executable) {
+        Ok(metadata) if crate::storage::is_regular_file(&executable, &metadata) => {}
+        Ok(_) => return Err("Managed executable is not a regular, unlinked file.".into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    Ok(Some((active, marker)))
+}
+
+pub fn inspect_profile_workspace(profile_id: &str) -> Result<Option<PathBuf>, String> {
+    let Some((active, marker)) = profile_workspace_binding(profile_id)? else {
+        return Ok(None);
+    };
+    load_marker_source(&marker)?;
+    Ok(Some(active))
+}
+
+pub fn bound_profile_workspace(profile_id: &str) -> Result<Option<PathBuf>, String> {
+    let Some((active, marker)) = profile_workspace_binding(profile_id)? else {
+        return Ok(None);
+    };
+    verify_workspace_executable(&active, &marker)?;
+    Ok(Some(active))
+}
+
+fn verify_workspace_executable(active: &Path, marker: &WorkspaceMarker) -> Result<(), String> {
+    let source = load_marker_source(marker)?;
+    let executable = source
+        .record
+        .files
+        .iter()
+        .find(|file| file.path.eq_ignore_ascii_case("Among Us.exe"))
+        .ok_or("managed source has no game executable")?;
+    if verified_managed_path(active, executable)?.is_none() {
+        return Err("Managed executable differs from the selected workspace record. Repair this profile first.".into());
+    }
+    Ok(())
 }
 
 fn is_mutable_path(path: &str) -> bool {
@@ -1889,48 +2170,51 @@ fn is_mutable_path(path: &str) -> bool {
 
 fn protected_files(root: &Path) -> Result<Vec<String>, String> {
     let mut paths = Vec::new();
-    for prefix in PROTECTED_DIRECTORIES {
-        let directory = root.join(relative_path(prefix)?);
-        let metadata = match fs::symlink_metadata(&directory) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(error.to_string()),
-        };
-        if is_reparse(&metadata) || !metadata.is_dir() {
-            return Err(format!("protected workspace path is invalid: {prefix}"));
-        }
-
-        let mut pending = vec![(directory, PathBuf::from(prefix))];
-        while let Some((current, relative_root)) = pending.pop() {
-            for entry in sorted_entries(&current)? {
-                let metadata =
-                    fs::symlink_metadata(entry.path()).map_err(|error| error.to_string())?;
-                if is_reparse(&metadata) {
-                    return Err(format!(
-                        "protected workspace contains a link: {}",
-                        entry.path().display()
-                    ));
+    let mut pending = vec![(root.to_path_buf(), PathBuf::new())];
+    while let Some((directory, relative_root)) = pending.pop() {
+        for entry in sorted_entries(&directory)? {
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
+            if is_reparse(&metadata) || !(metadata.is_dir() || metadata.is_file()) {
+                return Err(format!(
+                    "invalid protected workspace entry: {}",
+                    path.display()
+                ));
+            }
+            let relative = relative_root.join(entry.file_name());
+            let portable = safe_relative(&relative)?;
+            if is_mutable_path(&portable) {
+                if !metadata.is_dir() {
+                    return Err(format!("invalid mutable workspace directory: {portable}"));
                 }
-                let relative = relative_root.join(entry.file_name());
-                let portable = safe_relative(&relative)?;
-                if is_mutable_path(&portable) {
-                    continue;
-                }
-                if metadata.is_dir() {
-                    pending.push((entry.path(), relative));
-                } else if metadata.is_file() {
-                    paths.push(portable);
-                } else {
-                    return Err(format!(
-                        "protected workspace contains unsupported entry {}",
-                        entry.path().display()
-                    ));
+                continue;
+            }
+            if metadata.is_dir() {
+                pending.push((path, relative));
+                continue;
+            }
+            if portable == THETA_RUNTIME_LOG {
+                continue;
+            }
+            let lower = portable.to_ascii_lowercase();
+            if lower.ends_with(".dll")
+                || lower.ends_with(".exe")
+                || lower == "doorstop_config.ini"
+                || PROTECTED_DIRECTORIES.iter().any(|prefix| {
+                    portable
+                        .get(..prefix.len())
+                        .is_some_and(|value| value.eq_ignore_ascii_case(prefix))
+                        && portable.as_bytes().get(prefix.len()) == Some(&b'/')
+                })
+            {
+                paths.push(portable);
+                if paths.len() > MAX_FILES {
+                    return Err("workspace contains too many protected files".into());
                 }
             }
         }
     }
     paths.sort();
-    paths.dedup();
     Ok(paths)
 }
 fn valid_profile_revision(revision: &str) -> bool {
@@ -1953,24 +2237,11 @@ pub fn refresh_active_profile_revision(
     if marker.profile_id != profile_id || marker.profile_revision != expected_revision {
         return Ok(false);
     }
-    let old_marker_sha256 =
-        sha256_bytes(&serde_json::to_vec(&marker).map_err(|error| error.to_string())?);
-    let validation_path = workspace_root(workspace_id)?.join(WORKSPACE_VALIDATION_RECORD);
-    let validation = read_json::<WorkspaceValidationRecord>(&validation_path)
-        .ok()
-        .flatten();
     marker.profile_revision = revision.to_string();
     write_json(
         &workspace_game_dir(workspace_id)?.join(INSTANCE_MARKER),
         &marker,
     )?;
-    if let Some(mut validation) = validation.filter(|record| {
-        record.schema == WORKSPACE_VALIDATION_SCHEMA && record.marker_sha256 == old_marker_sha256
-    }) {
-        validation.marker_sha256 =
-            sha256_bytes(&serde_json::to_vec(&marker).map_err(|error| error.to_string())?);
-        write_json(&validation_path, &validation)?;
-    }
     Ok(true)
 }
 
@@ -2093,6 +2364,9 @@ fn workspace_metadata_fingerprint(
         hasher.update(identity.0.to_le_bytes());
         hasher.update(identity.1.to_le_bytes());
     }
+    if source_record.store == Store::Epic {
+        known_names.insert("epicgamesstarter.exe".into());
+    }
     for path in protected_files(active)? {
         if !known_names.contains(&path.to_ascii_lowercase()) {
             return Ok(None);
@@ -2161,6 +2435,14 @@ pub fn active_matches(
                 && record.metadata_fingerprint == metadata_fingerprint
         })
     {
+        for file in source.record.files.iter().chain(&marker.managed_files) {
+            let name = file.path.to_ascii_lowercase();
+            if (name.ends_with(".dll") || name.ends_with(".exe") || name == "doorstop_config.ini")
+                && verified_managed_path(&active, file)?.is_none()
+            {
+                return Ok(false);
+            }
+        }
         log::info!(
             target: "perfect_sync::performance",
             "workspace_validation_cache completed in {} ms ({} files)",
@@ -2285,7 +2567,7 @@ fn profile_metadata_fingerprint(profile_root: &Path) -> Result<String, String> {
 }
 
 pub fn profile_revisions(profile_root: &Path) -> Result<(String, String), String> {
-    if !profile_root.is_dir() {
+    if !directory_exists(profile_root)? {
         return Ok((
             hex_digest(Sha256::digest([])),
             hex_digest(Sha256::digest([])),
@@ -2334,6 +2616,12 @@ pub fn profile_revisions(profile_root: &Path) -> Result<(String, String), String
     }
     let revision = hex_digest(revision.finalize());
     let material_revision = hex_digest(material_revision.finalize());
+    if profile_metadata_fingerprint(profile_root)? != metadata_fingerprint {
+        return Err(
+            "Profile files changed while computing their revision. Retry after updates finish."
+                .into(),
+        );
+    }
     write_json(
         &record_path,
         &ProfileRevisionRecord {
@@ -2349,10 +2637,6 @@ pub fn profile_revisions(profile_root: &Path) -> Result<(String, String), String
         started.elapsed().as_millis()
     );
     Ok((revision, material_revision))
-}
-
-pub fn profile_revision(profile_root: &Path) -> Result<String, String> {
-    profile_revisions(profile_root).map(|(revision, _)| revision)
 }
 
 fn config_manifest(root: &Path) -> Result<Option<Vec<ManifestFile>>, String> {
@@ -2404,90 +2688,163 @@ fn config_manifest(root: &Path) -> Result<Option<Vec<ManifestFile>>, String> {
     Ok(Some(manifest))
 }
 
-fn copy_config_tree(source: &Path, destination: &Path, replace: bool) -> Result<(), String> {
-    let metadata = fs::symlink_metadata(source).map_err(|error| error.to_string())?;
-    if is_reparse(&metadata) || !metadata.is_dir() {
-        return Err("profile configuration is not a regular directory".into());
-    }
-    fs::create_dir_all(destination).map_err(|error| error.to_string())?;
-    let mut pending = vec![(source.to_path_buf(), destination.to_path_buf())];
-    let mut files = 0_usize;
-    let mut bytes = 0_u64;
-    while let Some((from, to)) = pending.pop() {
-        for entry in sorted_entries(&from)? {
-            let metadata = fs::symlink_metadata(entry.path()).map_err(|error| error.to_string())?;
-            if is_reparse(&metadata) {
-                return Err(format!(
-                    "profile configuration contains a link: {}",
-                    entry.path().display()
-                ));
-            }
-            let target = to.join(entry.file_name());
-            if metadata.is_dir() {
-                fs::create_dir_all(&target).map_err(|error| error.to_string())?;
-                pending.push((entry.path(), target));
-            } else if metadata.is_file() {
-                files += 1;
-                bytes = bytes
-                    .checked_add(metadata.len())
-                    .filter(|total| *total <= MAX_CONFIG_BYTES)
-                    .ok_or("profile configuration exceeds its byte limit")?;
-                if files > MAX_CONFIG_FILES {
-                    return Err("profile configuration contains too many files".into());
-                }
-                let mut input = File::open(entry.path()).map_err(|error| error.to_string())?;
-                let mut options = OpenOptions::new();
-                options.write(true);
-                if replace {
-                    options.create(true).truncate(true);
-                } else {
-                    options.create_new(true);
-                }
-                let mut output = options.open(&target).map_err(|error| error.to_string())?;
-                let copied =
-                    io::copy(&mut input, &mut output).map_err(|error| error.to_string())?;
-                if copied != metadata.len() {
-                    return Err("profile configuration changed while it was copied".into());
-                }
-                output.sync_all().map_err(|error| error.to_string())?;
-            } else {
-                return Err("profile configuration contains an unsupported entry".into());
-            }
-        }
-    }
-    Ok(())
-}
-
-fn publish_config_if_changed(source: &Path, destination: &Path) -> Result<bool, String> {
-    if config_manifest(source)? == config_manifest(destination)? {
+fn merge_config(
+    source: &Path,
+    destination: &Path,
+    excluded: &HashSet<String>,
+) -> Result<bool, String> {
+    let Some(incoming) = config_manifest(source)? else {
         return Ok(false);
-    }
+    };
     let parent = destination
         .parent()
         .ok_or("profile configuration has no parent")?;
+    directory_exists(parent)?;
     fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    recover_destination(destination)?;
+    let existing = config_manifest(destination)?;
+    let mut merged = HashMap::new();
+    for file in existing.iter().flatten() {
+        if merged
+            .insert(file.path.to_lowercase(), (destination, file))
+            .is_some()
+        {
+            return Err("Configuration filenames collide case-insensitively".into());
+        }
+    }
+    for file in &incoming {
+        let name = file.path.to_lowercase();
+        if excluded.contains(&name) {
+            continue;
+        }
+        if let Some((_, prior)) = merged.insert(name, (source, file)) {
+            if prior.path != file.path {
+                return Err("Configuration filenames collide case-insensitively".into());
+            }
+        }
+    }
+    if existing.as_ref().is_some_and(|files| {
+        files.len() == merged.len()
+            && files
+                .iter()
+                .all(|file| merged[&file.path.to_lowercase()].1 == file)
+    }) {
+        return Ok(false);
+    }
+    if merged.len() > MAX_CONFIG_FILES
+        || merged.values().map(|(_, file)| file.size).sum::<u64>() > MAX_CONFIG_BYTES
+    {
+        return Err("Combined configuration exceeds the profile limits".into());
+    }
     let stage = unique_child(parent, "config-stage");
+    fs::create_dir(&stage).map_err(|error| error.to_string())?;
     let result = (|| {
-        copy_config_tree(source, &stage, false)?;
-        publish_directory(&stage, destination)?;
+        for (root, expected) in merged.values() {
+            let relative = relative_path(&expected.path)?;
+            let copied = copy_file_hashed(&root.join(&relative), &stage.join(relative))?;
+            if copied.size != expected.size || copied.sha256 != expected.sha256 {
+                return Err(
+                    "Profile configuration changed while copying. Retry after the game closes."
+                        .into(),
+                );
+            }
+        }
+        let staged = config_manifest(&stage)?.ok_or("staged configuration disappeared")?;
+        if staged.len() != merged.len()
+            || !staged.iter().all(|file| {
+                merged
+                    .get(&file.path.to_lowercase())
+                    .is_some_and(|(_, expected)| *expected == file)
+            })
+            || config_manifest(source)?.as_ref() != Some(&incoming)
+            || config_manifest(destination)? != existing
+        {
+            return Err(
+                "Profile configuration changed during capture. Both original folders were kept."
+                    .into(),
+            );
+        }
+        if let Some(retired) = publish_directory(&stage, destination)? {
+            if let Err(error) = remove_tree(&retired) {
+                log::warn!(
+                    "configuration published; previous files retained for recovery: {error}"
+                );
+            }
+        }
         Ok(true)
     })();
     if result.is_err() {
-        let _ = remove_tree(&stage);
+        remove_tree(&stage)?;
     }
     result
 }
 
+fn stale_tou_config(
+    active: &Path,
+    marker: &WorkspaceMarker,
+    profile_root: &Path,
+) -> Result<HashSet<String>, String> {
+    let mut excluded = profile::tou_bundle_config_names(&profile_root.join("BepInEx"))
+        .map_err(|error| error.to_string())?;
+    let managed_marker = |name: &str| {
+        marker.managed_files.iter().find(|file| {
+            file.path.split_once('/').is_some_and(|(directory, file)| {
+                directory.eq_ignore_ascii_case("BepInEx") && file.eq_ignore_ascii_case(name)
+            })
+        })
+    };
+    let bundle = managed_marker(profile::TOU_BUNDLE_MARKER);
+    let Some(previous) = bundle.or_else(|| managed_marker(loader::MANAGED_TOU_PACKAGE_MARKER))
+    else {
+        return Ok(excluded);
+    };
+    let same_bundle = if bundle.is_some() {
+        verified_managed_path(profile_root, previous)?.is_some()
+    } else {
+        !excluded.is_empty() && marker.material_revision == profile_revisions(profile_root)?.1
+    };
+    if same_bundle {
+        return Ok(HashSet::new());
+    }
+    let path = verified_managed_path(active, previous)?.ok_or_else(|| {
+        format!(
+            "Town of Us configuration ownership changed. Move {} aside before rebuilding. Both configurations were kept.",
+            active.display()
+        )
+    })?;
+    if bundle.is_some() {
+        excluded.extend(
+            profile::tou_bundle_config_names(&active.join("BepInEx"))
+                .map_err(|error| error.to_string())?,
+        );
+    } else {
+        #[derive(Deserialize)]
+        struct PackageFiles {
+            files: Vec<String>,
+        }
+        loader::managed_tou_package_key(active)
+            .map_err(|error| error.to_string())?
+            .ok_or("Town of Us package marker disappeared during configuration capture")?;
+        let package = read_json::<PackageFiles>(&path)?
+            .ok_or("Town of Us package marker disappeared during configuration capture")?;
+        excluded.extend(
+            package
+                .files
+                .iter()
+                .filter_map(|file| profile::tou_package_config_name(file))
+                .map(str::to_ascii_lowercase),
+        );
+    }
+    Ok(excluded)
+}
+
 pub fn capture_workspace_config(profiles_root: &Path, workspace_id: &str) -> Result<(), String> {
-    let Some(marker) = active_marker(workspace_id)? else {
+    let Some((active, marker)) = profile_workspace_binding(workspace_id)? else {
         return Ok(());
     };
-    if marker.profile_id == "_vanilla" {
-        return Ok(());
-    }
-    let source = workspace_game_dir(workspace_id)?
-        .join("BepInEx")
-        .join("config");
+    load_marker_source(&marker)?;
+    let source = active.join("BepInEx/config");
+    directory_exists(profiles_root)?;
     let metadata = match fs::symlink_metadata(&source) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -2496,25 +2853,37 @@ pub fn capture_workspace_config(profiles_root: &Path, workspace_id: &str) -> Res
     if is_reparse(&metadata) || !metadata.is_dir() {
         return Err("active workspace configuration is not a regular directory".into());
     }
-    let profile_root = profiles_root.join(&marker.profile_id);
+    let profile_root = profiles_root.join(workspace_id);
     let profile_metadata =
         fs::symlink_metadata(&profile_root).map_err(|error| error.to_string())?;
     if is_reparse(&profile_metadata) || !profile_metadata.is_dir() {
         return Err("active workspace refers to an unavailable profile".into());
     }
-    publish_config_if_changed(&source, &profile_root.join("BepInEx").join("config")).map(|_| ())
+    let excluded = stale_tou_config(&active, &marker, &profile_root)?;
+    merge_config(&source, &profile_root.join("BepInEx/config"), &excluded).map(|_| ())
 }
 
 pub fn overlay_profile_config(profile_root: &Path, game_dir: &Path) -> Result<(), String> {
-    let source = profile_root.join("BepInEx").join("config");
-    match fs::symlink_metadata(&source) {
-        Ok(metadata) if !is_reparse(&metadata) && metadata.is_dir() => {
-            copy_config_tree(&source, &game_dir.join("BepInEx").join("config"), true)
-        }
-        Ok(_) => Err("profile configuration is not a regular directory".into()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.to_string()),
+    directory_exists(profile_root)?;
+    directory_exists(game_dir)?;
+    let source = profile_root.join("BepInEx");
+    if !directory_exists(&source)? {
+        return Ok(());
     }
+    let target = game_dir.join("BepInEx");
+    directory_exists(&target)?;
+    if !profile::tou_bundle_config_names(&source)
+        .map_err(|error| error.to_string())?
+        .is_empty()
+    {
+        copy_file_hashed(
+            &source.join(profile::TOU_BUNDLE_MARKER),
+            &target.join(profile::TOU_BUNDLE_MARKER),
+        )?;
+    }
+    let source = source.join("config");
+    recover_destination(&source)?;
+    merge_config(&source, &target.join("config"), &HashSet::new()).map(|_| ())
 }
 
 fn preference_path(profile_root: &Path) -> PathBuf {
@@ -2528,7 +2897,7 @@ pub fn loader_preference(profile_root: &Path) -> Result<LoaderPreference, String
             ..LoaderPreference::default()
         });
     };
-    if preference.schema != SCHEMA {
+    if !(1..=SCHEMA).contains(&preference.schema) {
         return Err("profile loader preference has an unsupported schema".into());
     }
     Ok(preference)
@@ -2550,6 +2919,31 @@ pub fn save_loader_preference(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn with_managed_root(run: impl FnOnce(&Path)) {
+        const CHILD: &str = "PERFECT_SYNC_ISOLATED_WORKSPACE_CHILD";
+        let thread = std::thread::current();
+        let test = thread.name().unwrap();
+        if std::env::var_os(CHILD).is_some() {
+            let root = tempfile::tempdir().unwrap();
+            let canonical = fs::canonicalize(root.path()).unwrap();
+            settings::initialize_app_data_dir(canonical.join("app")).unwrap();
+            settings::initialize_managed_data_dir(canonical.join("managed")).unwrap();
+            run(&canonical);
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .env(CHILD, "1")
+            .args(["--exact", test, "--nocapture"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
 
     fn source_record(root: &Path, build: Option<&str>) -> SourceRecord {
         let files = collect_tree(root, false).unwrap();
@@ -2574,7 +2968,11 @@ mod tests {
     fn game_tree() -> tempfile::TempDir {
         let temporary = tempfile::tempdir().unwrap();
         fs::create_dir_all(temporary.path().join("Among Us_Data")).unwrap();
-        fs::write(temporary.path().join("Among Us.exe"), b"executable").unwrap();
+        let mut exe = [0u8; 70];
+        exe[..2].copy_from_slice(b"MZ");
+        exe[60..64].copy_from_slice(&64_u32.to_le_bytes());
+        exe[64..70].copy_from_slice(b"PE\0\0\x4c\x01");
+        fs::write(temporary.path().join("Among Us.exe"), exe).unwrap();
         fs::write(
             temporary.path().join("Among Us_Data").join("data.unity3d"),
             b"game data",
@@ -2666,10 +3064,10 @@ mod tests {
         validate_source_record(&record).unwrap();
         assert_eq!(record.schema, 6);
         assert_eq!(record.file_count, 2);
-        assert_eq!(record.byte_count, 19);
+        assert_eq!(record.byte_count, 79);
         assert_eq!(
-            normalized_path(Path::new(&record.path)),
-            normalized_path(&fs::canonicalize(source.path()).unwrap())
+            Path::new(&record.path),
+            fs::canonicalize(source.path()).unwrap()
         );
     }
 
@@ -2712,6 +3110,23 @@ mod tests {
     }
 
     #[test]
+    fn source_growth_after_first_read_rejects_the_mixed_copy() {
+        let game = game_tree();
+        let source = game.path().join("Among Us_Data/data.unity3d");
+        let destination = tempfile::tempdir().unwrap();
+        let mut stream = File::open(&source).unwrap();
+        let metadata = stream.metadata().unwrap();
+        let mut first = [0; 1];
+        stream.read_exact(&mut first).unwrap();
+        fs::write(&source, b"replacement game data").unwrap();
+        let mixed = first.as_slice().chain(stream);
+        let error = write_hashed_copy(&source, &destination.path().join("data"), metadata, mixed)
+            .unwrap_err();
+        assert!(error.contains("changed while it was copied"));
+        assert_eq!(fs::read(source).unwrap(), b"replacement game data");
+    }
+
+    #[test]
     fn source_race_verification_detects_mutation_after_copy() {
         let source = game_tree();
         let record = source_record(source.path(), None);
@@ -2725,6 +3140,13 @@ mod tests {
 
     #[test]
     fn launch_build_guard_allows_unavailable_and_same_build_sources() {
+        let original = game_tree();
+        let managed = managed_source(source_record(original.path(), None));
+        let executable = original.path().join("Among Us.exe");
+        let mut bytes = fs::read(&executable).unwrap();
+        bytes[68..70].copy_from_slice(&0x8664_u16.to_le_bytes());
+        fs::write(&executable, bytes).unwrap();
+        assert!(ensure_source_build_allows_launch(&managed).is_err());
         let source = game_tree();
         let record = source_record(source.path(), Some("2026.8.4"));
         assert!(observed_build_matches(&record, Some("2026.8.4")));
@@ -2780,7 +3202,7 @@ mod tests {
         fs::create_dir_all(stage.join("BepInEx/plugins")).unwrap();
         fs::write(stage.join("BepInEx/plugins/mod.dll"), b"mod").unwrap();
 
-        let managed = managed_delta(&record, &stage, true).unwrap();
+        let managed = managed_delta(&record, &stage).unwrap();
 
         assert_eq!(managed.len(), 1);
         assert_eq!(managed[0].path, "BepInEx/plugins/mod.dll");
@@ -2850,22 +3272,738 @@ mod tests {
     }
 
     #[test]
-    fn interrupted_publication_recovers_the_newest_retired_workspace() {
+    #[cfg(windows)]
+    fn locked_stage_rolls_back_the_retired_workspace_and_can_retry() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let temporary = tempfile::tempdir().unwrap();
+        let current = temporary.path().join("current");
+        let stage = temporary.path().join("stage");
+        fs::create_dir(&current).unwrap();
+        fs::create_dir(&stage).unwrap();
+        fs::write(current.join("state"), b"old").unwrap();
+        fs::write(stage.join("state"), b"new").unwrap();
+        let locked = OpenOptions::new()
+            .read(true)
+            .custom_flags(0x0200_0000)
+            .share_mode(3)
+            .open(&stage)
+            .unwrap();
+        assert!(publish_directory(&stage, &current).is_err());
+        assert_eq!(fs::read(current.join("state")).unwrap(), b"old");
+        drop(locked);
+        let old = publish_directory(&stage, &current).unwrap().unwrap();
+        assert_eq!(fs::read(old.join("state")).unwrap(), b"old");
+        assert_eq!(fs::read(current.join("state")).unwrap(), b"new");
+    }
+
+    #[test]
+    fn ambiguous_publication_preserves_every_retired_copy() {
         let temporary = tempfile::tempdir().unwrap();
         let destination = temporary.path().join("current");
-        let older = temporary.path().join(".current-old.1");
-        let newer = temporary.path().join(".current-old.2");
-        fs::create_dir(&older).unwrap();
-        fs::write(older.join("state"), b"older").unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(5));
-        fs::create_dir(&newer).unwrap();
-        fs::write(newer.join("state"), b"newer").unwrap();
-
+        let older = temporary.path().join(".current-old.1.1");
+        let newer = temporary.path().join(".current-old.2.1");
+        for dir in [&older, &newer] {
+            fs::create_dir(dir).unwrap();
+            fs::write(dir.join("state"), b"recoverable").unwrap();
+        }
+        assert!(recover_destination(&destination).is_err());
+        assert!(!destination.exists());
+        fs::create_dir(&destination).unwrap();
         recover_destination(&destination).unwrap();
+        for dir in [&older, &newer] {
+            assert_eq!(fs::read(dir.join("state")).unwrap(), b"recoverable");
+        }
+    }
 
-        assert_eq!(fs::read(destination.join("state")).unwrap(), b"newer");
-        assert!(!older.exists());
-        assert!(!newer.exists());
+    #[test]
+    fn migration_preserves_unowned_and_offline_bases_through_restart() {
+        with_managed_root(|_| {
+            let unknown = bases_root().join("unrelated");
+            fs::create_dir_all(&unknown).unwrap();
+            fs::write(unknown.join("only-copy"), b"sentinel").unwrap();
+            migrate_direct_source_storage().unwrap();
+            assert_eq!(fs::read(unknown.join("only-copy")).unwrap(), b"sentinel");
+            remove_tree(&unknown).unwrap();
+            let source = game_tree();
+            let record = source_record(source.path(), None);
+            let active = legacy_workspace(&record, "crew", false);
+            let base = bases_root()
+                .join(instance_slot(&record.game_instance_id))
+                .join("versions")
+                .join(&record.fingerprint)
+                .join("game");
+            fs::write(base.join("personal"), b"sentinel").unwrap();
+            migrate_direct_source_storage().unwrap();
+            assert_eq!(fs::read(base.join("personal")).unwrap(), b"sentinel");
+            assert_eq!(marker_schema(&active).unwrap(), Some(6));
+            fs::remove_file(base.join("personal")).unwrap();
+            drop(source);
+            migrate_direct_source_storage().unwrap();
+            assert_eq!(
+                fs::read(base.join("Among Us_Data/data.unity3d")).unwrap(),
+                b"game data"
+            );
+        });
+    }
+
+    #[test]
+    fn every_supported_legacy_schema_keeps_exact_offline_history() {
+        with_managed_root(|_| {
+            for schema in 1..=5 {
+                let source = game_tree();
+                let profile = format!("crew-{schema}");
+                let mut record = source_record(source.path(), None);
+                record.game_instance_id = format!("game-{schema}");
+                let active = legacy_workspace(&record, &profile, false);
+                let path = active.join(INSTANCE_MARKER);
+                let mut marker = read_json::<LegacyWorkspaceMarker>(&path).unwrap().unwrap();
+                marker.schema = schema;
+                write_json(&path, &marker).unwrap();
+                let base = bases_root()
+                    .join(instance_slot(&record.game_instance_id))
+                    .join("versions")
+                    .join(&record.fingerprint)
+                    .join(LEGACY_BASE_RECORD);
+                let mut legacy = read_json::<LegacyBaseRecord>(&base).unwrap().unwrap();
+                legacy.schema = schema;
+                write_json(&base, &legacy).unwrap();
+                let preference = settings::profiles_root().join(&profile);
+                write_json(
+                    &preference_path(&preference),
+                    &LoaderPreference {
+                        schema,
+                        apply_doorstop_fix: true,
+                        loader_version: Some("be.753".into()),
+                    },
+                )
+                .unwrap();
+                drop(source);
+                migrate_direct_source_storage().unwrap();
+                let migrated = active_marker(&profile).unwrap().unwrap();
+                assert_eq!(migrated.source_fingerprint, record.fingerprint);
+                assert_eq!(bound_profile_workspace(&profile).unwrap().unwrap(), active);
+                assert!(loader_preference(&preference).unwrap().apply_doorstop_fix);
+                assert!(base.exists());
+            }
+        });
+    }
+
+    #[test]
+    fn invalid_manifest_paths_and_case_aliases_cannot_define_a_source() {
+        let game = game_tree();
+        let mut record = source_record(game.path(), None);
+        for path in [
+            "../escape",
+            "dir//file",
+            "A:stream",
+            "file.",
+            "dir/./x",
+            "among us.exe",
+        ] {
+            record.files[1].path = path.into();
+            record.fingerprint = manifest_digest(&record.files).unwrap();
+            assert!(validate_source_record(&record).is_err(), "{path}");
+        }
+    }
+
+    #[test]
+    fn invalid_source_history_is_not_used_or_removed_during_repair() {
+        with_managed_root(|_| {
+            let game = game_tree();
+            let instance = game_instance(game.path(), "source", None);
+            let source = record_source(&instance).unwrap();
+            let history = instance_source_records_root(&instance.id);
+            let unknown = history.join("unknown.json");
+            fs::write(&unknown, b"broken").unwrap();
+            assert!(saved_source(&instance).is_err());
+            assert_eq!(fs::read(&unknown).unwrap(), b"broken");
+            let path = source_record_path(&instance.id, &source_record_id(&source.record)).unwrap();
+            assert_eq!(
+                read_json::<SourceRecord>(&path).unwrap().unwrap().files,
+                source.record.files
+            );
+            fs::remove_file(unknown).unwrap();
+            let unrelated = history.join("unrelated");
+            fs::create_dir(&unrelated).unwrap();
+            fs::write(unrelated.join("keep"), b"sentinel").unwrap();
+            assert!(saved_source(&instance).is_err());
+            assert_eq!(fs::read(unrelated.join("keep")).unwrap(), b"sentinel");
+        });
+    }
+
+    #[test]
+    fn links_in_config_never_replace_the_link_target() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let destination = root.path().join("config");
+        fs::create_dir(&source).unwrap();
+        fs::create_dir(&destination).unwrap();
+        let personal = root.path().join("personal");
+        fs::write(&personal, b"preserve").unwrap();
+        fs::hard_link(&personal, destination.join("shared.cfg")).unwrap();
+        fs::write(source.join("shared.cfg"), b"runtime").unwrap();
+        merge_config(&source, &destination, &HashSet::new()).unwrap();
+        assert_eq!(fs::read(personal).unwrap(), b"preserve");
+        assert_eq!(
+            fs::read(destination.join("shared.cfg")).unwrap(),
+            b"runtime"
+        );
+    }
+
+    #[test]
+    fn app_data_cannot_be_registered_or_rebound_as_a_source() {
+        with_managed_root(|_| {
+            let game = game_tree();
+            let instance = game_instance(game.path(), "source", None);
+            let original = record_source(&instance).unwrap();
+            let inside = settings::app_data_dir().join("game");
+            copy_source_tree(game.path(), &inside).unwrap();
+            let inside = fs::canonicalize(inside).unwrap();
+            let invalid = game_instance(&inside, "another", None);
+            assert!(record_source(&invalid).is_err());
+            assert!(rebind_source_record(&instance, &inside).is_err());
+            assert!(saved_source(&invalid).unwrap().is_none());
+            let records = load_instance_source_records(&instance.id).unwrap();
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].path, original.record.path);
+            assert_eq!(collect_tree(&inside, false).unwrap(), original.record.files);
+        });
+    }
+
+    #[test]
+    fn repair_inspection_rejects_a_managed_executable_linked_to_the_source() {
+        with_managed_root(|_| {
+            let game = game_tree();
+            let instance = game_instance(game.path(), "source", None);
+            let source = record_source(&instance).unwrap();
+            let revision = "e".repeat(64);
+            let stage = begin_workspace(&source, "crew").unwrap();
+            let active =
+                publish_workspace(&stage, &source, "crew", &revision, &revision, "crew").unwrap();
+            let executable = active.join(process::GAME_EXE);
+            fs::remove_file(&executable).unwrap();
+            fs::hard_link(game.path().join(process::GAME_EXE), &executable).unwrap();
+            assert!(inspect_profile_workspace("crew").is_err());
+            assert!(bound_profile_workspace("crew").is_err());
+            assert!(capture_workspace_config(&settings::profiles_root(), "crew").is_err());
+            assert_eq!(
+                collect_tree(game.path(), false).unwrap(),
+                source.record.files
+            );
+        });
+    }
+
+    #[test]
+    fn damaged_executable_allows_inspection_not_launch_or_deletion() {
+        with_managed_root(|_| {
+            let game = game_tree();
+            let instance = game_instance(game.path(), "source", None);
+            let source = record_source(&instance).unwrap();
+            let revision = "e".repeat(64);
+            for profile in ["missing", "modified"] {
+                let stage = begin_workspace(&source, profile).unwrap();
+                let active =
+                    publish_workspace(&stage, &source, profile, &revision, &revision, profile)
+                        .unwrap();
+                let exe = active.join(process::GAME_EXE);
+                if profile == "missing" {
+                    fs::remove_file(&exe).unwrap();
+                } else {
+                    fs::write(&exe, b"altered").unwrap();
+                }
+                let profiles = settings::profiles_root();
+                fs::create_dir_all(profiles.join(profile)).unwrap();
+                fs::create_dir_all(active.join("BepInEx/config")).unwrap();
+                fs::write(active.join("BepInEx/config/mod.cfg"), b"personal").unwrap();
+                assert_eq!(inspect_profile_workspace(profile).unwrap().unwrap(), active);
+                assert!(bound_profile_workspace(profile).is_err());
+                assert!(!active_matches(&source, profile, &revision, &revision, profile).unwrap());
+                capture_workspace_config(&profiles, profile).unwrap();
+                assert_eq!(
+                    fs::read(profiles.join(profile).join("BepInEx/config/mod.cfg")).unwrap(),
+                    b"personal"
+                );
+                let stage = begin_workspace(&source, profile).unwrap();
+                publish_workspace(&stage, &source, profile, &revision, &revision, profile).unwrap();
+                assert_eq!(bound_profile_workspace(profile).unwrap().unwrap(), active);
+                if profile == "modified" {
+                    assert!(fs::read_dir(active.parent().unwrap())
+                        .unwrap()
+                        .flatten()
+                        .any(|entry| {
+                            entry
+                                .file_name()
+                                .to_string_lossy()
+                                .starts_with(".preserved.")
+                                && fs::read(entry.path().join(process::GAME_EXE))
+                                    .is_ok_and(|bytes| bytes == b"altered")
+                        }));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn source_overlap_and_unowned_staging_leave_original_bytes_untouched() {
+        with_managed_root(|root| {
+            let source = game_tree();
+            let instance = game_instance(source.path(), "source", None);
+            let before = collect_tree(source.path(), false).unwrap();
+            let original = settings::managed_data_dir();
+            settings::set_managed_data_dir(fs::canonicalize(source.path()).unwrap()).unwrap();
+            assert!(record_source(&instance).is_err());
+            assert!(!source.path().join("managed-games").exists());
+            settings::set_managed_data_dir(original).unwrap();
+            let managed = record_source(&instance).unwrap();
+            let workspace = workspace_root("crew").unwrap();
+            let abandoned = workspace.join(".stage.personal");
+            fs::create_dir_all(&abandoned).unwrap();
+            fs::write(abandoned.join("only-copy"), b"keep").unwrap();
+            let stage = begin_workspace(&managed, "crew").unwrap();
+            let current = workspace.join("current");
+            fs::create_dir(&current).unwrap();
+            fs::write(current.join("unowned"), b"keep").unwrap();
+            let revision = "a".repeat(64);
+            assert!(
+                publish_workspace(&stage, &managed, "crew", &revision, &revision, "crew").is_err()
+            );
+            discard_workspace(&stage, "crew").unwrap();
+            assert_eq!(fs::read(abandoned.join("only-copy")).unwrap(), b"keep");
+            assert_eq!(fs::read(current.join("unowned")).unwrap(), b"keep");
+            assert_eq!(collect_tree(source.path(), false).unwrap(), before);
+            let outside = root.join("outside");
+            fs::rename(&current, &outside).unwrap();
+            fs::write(
+                source.path().join("Among Us_Data/data.unity3d"),
+                b"new bytes",
+            )
+            .unwrap();
+            assert!(begin_workspace(&managed, "crew").is_err());
+            assert_eq!(fs::read(outside.join("unowned")).unwrap(), b"keep");
+        });
+    }
+
+    #[test]
+    fn cached_workspace_binds_historical_context_and_preserves_quarantine() {
+        with_managed_root(|_| {
+            let game = game_tree();
+            let instance = game_instance(game.path(), "selected", None);
+            let managed = record_source(&instance).unwrap();
+            let revision = "b".repeat(64);
+            let stage = begin_workspace(&managed, "crew").unwrap();
+            let current =
+                publish_workspace(&stage, &managed, "crew", &revision, &revision, "crew").unwrap();
+            let batch = current.join("BepInEx/.perfectsync-quarantine/batch");
+            fs::create_dir_all(&batch).unwrap();
+            fs::write(batch.join("user.dll"), b"quarantined").unwrap();
+            let retired = current.with_file_name(".current-old.42.0");
+            fs::rename(&current, &retired).unwrap();
+            migrate_direct_source_storage().unwrap();
+            assert_eq!(bound_profile_workspace("crew").unwrap().unwrap(), current);
+            fs::write(
+                game.path().join("Among Us_Data/data.unity3d"),
+                b"new build bytes",
+            )
+            .unwrap();
+            let refreshed = record_source(&instance).unwrap();
+            let mut selected = instance.clone();
+            selected.source_fingerprint = Some(refreshed.record.fingerprint.clone());
+            let cached = |instance: &GameInstance| {
+                cached_active_source(instance, None, "crew", &revision, &revision, "crew").unwrap()
+            };
+            assert_eq!(
+                cached(&selected).unwrap().record.fingerprint,
+                managed.record.fingerprint
+            );
+            let mut different = selected.clone();
+            different.path = game.path().join("different").to_string_lossy().into_owned();
+            assert!(cached(&different).is_none());
+            different = selected.clone();
+            different.store = Store::Epic;
+            assert!(cached(&different).is_none());
+            let stage = begin_workspace(&refreshed, "crew").unwrap();
+            publish_workspace(&stage, &refreshed, "_vanilla", &revision, &revision, "crew")
+                .unwrap();
+            assert_eq!(fs::read(batch.join("user.dll")).unwrap(), b"quarantined");
+            assert!(bound_profile_workspace("crew").unwrap().is_none());
+            fs::write(current.join("personal.txt"), b"only copy").unwrap();
+            let stage = begin_workspace(&refreshed, "crew").unwrap();
+            publish_workspace(&stage, &refreshed, "crew", &revision, &revision, "crew").unwrap();
+            assert!(fs::read_dir(current.parent().unwrap())
+                .unwrap()
+                .flatten()
+                .any(|entry| entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".preserved.")
+                    && !entry.path().join("Among Us.exe").exists()
+                    && fs::read(entry.path().join("personal.txt"))
+                        .is_ok_and(|bytes| bytes == b"only copy")));
+            drop(game);
+            assert!(cached(&selected).is_some());
+            fs::write(current.join("version.dll"), b"unexpected").unwrap();
+            assert!(cached(&selected).is_none());
+            fs::remove_file(current.join("version.dll")).unwrap();
+            fs::write(
+                current.join("Among Us_Data/data.unity3d"),
+                b"bad build bytes",
+            )
+            .unwrap();
+            let changed = "d".repeat(64);
+            assert!(refresh_active_profile_revision("crew", "crew", &revision, &changed).unwrap());
+            assert!(!active_matches(&refreshed, "crew", &changed, &revision, "crew").unwrap());
+            assert!(cached(&selected).is_none());
+        });
+    }
+
+    #[test]
+    fn running_or_unqueryable_legacy_workspaces_are_not_moved() {
+        with_managed_root(|_| {
+            let game = game_tree();
+            let record = source_record(game.path(), None);
+            let global = legacy_workspace(&record, "crew", true);
+            let helper = global.join("EpicGamesStarter.exe");
+            fs::write(&helper, b"starter").unwrap();
+            assert!(migrate_global_profile_workspace(|path| Ok(
+                path == global.join(process::GAME_EXE)
+            ))
+            .is_err());
+            assert!(migrate_global_profile_workspace(|path| Ok(path == helper)).is_err());
+            assert!(migrate_global_profile_workspace(|_| Err(
+                io::ErrorKind::PermissionDenied.into()
+            ))
+            .is_err());
+            assert_eq!(marker_schema(&global).unwrap(), Some(5));
+            assert_eq!(fs::read(helper).unwrap(), b"starter");
+            assert!(!workspace_game_dir("crew").unwrap().exists());
+        });
+    }
+
+    #[test]
+    fn runtime_logs_and_splash_alias_do_not_invalidate_checked_epic_workspace() {
+        with_managed_root(|_| {
+            let game = game_tree();
+            let mut instance = game_instance(game.path(), "source", None);
+            instance.store = Store::Epic;
+            let managed = record_source(&instance).unwrap();
+            let revision = "a".repeat(64);
+            let stage = begin_workspace(&managed, "crew").unwrap();
+            let splash = stage.join(SPLASH_SCREEN_ORIGINAL);
+            fs::create_dir_all(splash.parent().unwrap()).unwrap();
+            fs::write(splash, b"splash").unwrap();
+            let active =
+                publish_workspace(&stage, &managed, "crew", &revision, &revision, "crew").unwrap();
+            fs::rename(
+                active.join(SPLASH_SCREEN_ORIGINAL),
+                active.join(SPLASH_SCREEN_RUNTIME_NAME),
+            )
+            .unwrap();
+            fs::write(active.join("EpicGamesStarter.exe"), b"starter").unwrap();
+            fs::write(active.join("EGSAuth.json"), b"null\n").unwrap();
+            fs::write(active.join("BepInEx/LogOutput.log"), b"runtime").unwrap();
+            let log = active.join(THETA_RUNTIME_LOG);
+            fs::create_dir_all(log.parent().unwrap()).unwrap();
+            fs::write(&log, b"runtime log").unwrap();
+            assert!(active_matches(&managed, "crew", &revision, &revision, "crew").unwrap());
+            fs::write(log.with_extension("dll"), b"unreviewed").unwrap();
+            assert!(!active_matches(&managed, "crew", &revision, &revision, "crew").unwrap());
+            fs::remove_file(log.with_extension("dll")).unwrap();
+            fs::write(active.join(SPLASH_SCREEN_RUNTIME_NAME), b"edited").unwrap();
+            assert!(!active_matches(&managed, "crew", &revision, &revision, "crew").unwrap());
+            let stage = begin_workspace(&managed, "crew").unwrap();
+            publish_workspace(&stage, &managed, "_vanilla", &revision, &revision, "crew").unwrap();
+            assert!(fs::read_dir(active.parent().unwrap())
+                .unwrap()
+                .flatten()
+                .any(|entry| {
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".preserved.")
+                        && fs::read(entry.path().join("BepInEx/LogOutput.log"))
+                            .is_ok_and(|bytes| bytes == b"runtime")
+                        && fs::read(entry.path().join("EGSAuth.json"))
+                            .is_ok_and(|bytes| bytes == b"null\n")
+                }));
+        });
+    }
+
+    #[test]
+    fn invalid_global_marker_cannot_move_or_replace_a_profile() {
+        with_managed_root(|_| {
+            let game = game_tree();
+            let record = source_record(game.path(), None);
+            let global = legacy_workspace(&record, "crew", true);
+            let path = global.join(INSTANCE_MARKER);
+            let mut marker = read_json::<LegacyWorkspaceMarker>(&path).unwrap().unwrap();
+            marker.base_id = "../outside".into();
+            write_json(&path, &marker).unwrap();
+            assert!(migrate_direct_source_storage().is_err());
+            assert_eq!(
+                fs::read(global.join("Among Us_Data/data.unity3d")).unwrap(),
+                b"game data"
+            );
+            assert!(!workspace_game_dir("crew").unwrap().exists());
+            assert!(bases_root().exists());
+        });
+    }
+
+    #[test]
+    fn source_change_before_publication_keeps_the_previous_workspace() {
+        with_managed_root(|_| {
+            let game = game_tree();
+            let instance = game_instance(game.path(), "source", None);
+            let managed = record_source(&instance).unwrap();
+            let revision = "a".repeat(64);
+            let initial = begin_workspace(&managed, "crew").unwrap();
+            let active =
+                publish_workspace(&initial, &managed, "crew", &revision, &revision, "crew")
+                    .unwrap();
+            let stage = begin_workspace(&managed, "crew").unwrap();
+            fs::write(game.path().join("Among Us_Data/data.unity3d"), b"new bytes").unwrap();
+            assert!(publish_workspace(
+                &stage,
+                &managed,
+                "crew",
+                &"b".repeat(64),
+                &revision,
+                "crew"
+            )
+            .is_err());
+            discard_workspace(&stage, "crew").unwrap();
+            assert_eq!(
+                fs::read(active.join("Among Us_Data/data.unity3d")).unwrap(),
+                b"game data"
+            );
+            assert!(active_matches(&managed, "crew", &revision, &revision, "crew").unwrap());
+        });
+    }
+
+    #[test]
+    fn conflicting_config_file_and_directory_leave_both_copies_intact() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join("config");
+        let source = root.path().join("source");
+        fs::create_dir_all(source.join("conflict.cfg")).unwrap();
+        fs::create_dir_all(&destination).unwrap();
+        fs::write(source.join("conflict.cfg/nested"), b"incoming").unwrap();
+        fs::write(destination.join("conflict.cfg"), b"original").unwrap();
+        assert!(merge_config(&source, &destination, &HashSet::new()).is_err());
+        assert_eq!(
+            fs::read(destination.join("conflict.cfg")).unwrap(),
+            b"original"
+        );
+        assert_eq!(
+            fs::read(source.join("conflict.cfg/nested")).unwrap(),
+            b"incoming"
+        );
+    }
+
+    #[test]
+    fn interrupted_config_capture_recovers_before_merging_new_files() {
+        let root = tempfile::tempdir().unwrap();
+        let destination = root.path().join("config");
+        let old = root.path().join(".config-old.101.1");
+        let source = root.path().join("source");
+        for dir in [&old, &destination, &source] {
+            fs::create_dir(dir).unwrap();
+        }
+        fs::write(old.join("personal.cfg"), b"last copy").unwrap();
+        fs::write(source.join("latest.cfg"), b"new config").unwrap();
+        merge_config(&source, &destination, &HashSet::new()).unwrap();
+        assert_eq!(
+            fs::read(destination.join("personal.cfg")).unwrap(),
+            b"last copy"
+        );
+        assert_eq!(
+            fs::read(destination.join("latest.cfg")).unwrap(),
+            b"new config"
+        );
+        assert!(!merge_config(&source, &destination, &HashSet::new()).unwrap());
+    }
+
+    fn tou_package(config: &[u8]) -> Vec<u8> {
+        let mut zip = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        for path in [
+            "winhttp.dll",
+            "doorstop_config.ini",
+            "dotnet/coreclr.dll",
+            "BepInEx/core/BepInEx.Unity.IL2CPP.dll",
+            "BepInEx/patchers/Il2CppInteropGcFix.dll",
+            "BepInEx/config/BepInEx.cfg",
+            "BepInEx/config/Optional.cfg",
+            "BepInEx/config/at.duikbo.regioninstall.cfg",
+            "BepInEx/plugins/Mini.RegionInstall.dll",
+            "BepInEx/plugins/Reactor.dll",
+            "BepInEx/plugins/MiraAPI.dll",
+            "BepInEx/plugins/TownOfUsMira.dll",
+            "BepInEx/plugins/AchievementsAPI.dll",
+            "BepInEx/plugins/CorsacCosmetics.dll",
+            "CorsacCosmetics/Bundles/TownOfUs.Tori.ccb",
+        ] {
+            zip.start_file(format!("TouMira-x64-Release /{path}"), options)
+                .unwrap();
+            zip.write_all(if path.ends_with(".cfg") {
+                config
+            } else {
+                b"dll"
+            })
+            .unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn capture_after_tou_removal_keeps_user_config_and_allows_reinstall() {
+        with_managed_root(|_| {
+            let game = game_tree();
+            let source = record_source(&game_instance(game.path(), "source", None)).unwrap();
+            let profiles = settings::profiles_root();
+            let package = tou_package(b"release");
+            for id in ["prepared", "previous-format", "disabled"] {
+                profile::install_tou_bundle_zip_bytes(&profiles, id, &package).unwrap();
+                let root = profiles.join(id);
+                let config = root.join("BepInEx/config");
+                let (revision, material) = profile_revisions(&root).unwrap();
+                let stage = begin_workspace(&source, id).unwrap();
+                if id != "disabled" {
+                    loader::install_tou_package(&package, &stage, "ab", "be.999", Runtime::Native)
+                        .unwrap();
+                }
+                if id != "previous-format" {
+                    overlay_profile_config(&root, &stage).unwrap();
+                }
+                let active =
+                    publish_workspace(&stage, &source, id, &revision, &material, id).unwrap();
+                let runtime = active.join("BepInEx/config");
+                fs::write(runtime.join("BepInEx.cfg"), b"console").unwrap();
+                fs::write(runtime.join("personal.cfg"), b"my setting").unwrap();
+                fs::write(runtime.join("Optional.cfg"), b"edited in game").unwrap();
+                fs::write(config.join("saved.cfg"), b"profile only").unwrap();
+                profile::remove_tou_bundle(&profiles, id).unwrap();
+                capture_workspace_config(&profiles, id).unwrap();
+                assert!(!config.join("at.duikbo.regioninstall.cfg").exists());
+                assert!(!config.join("Optional.cfg").exists());
+                assert_eq!(fs::read(config.join("BepInEx.cfg")).unwrap(), b"console");
+                assert_eq!(
+                    fs::read(config.join("personal.cfg")).unwrap(),
+                    b"my setting"
+                );
+                assert_eq!(fs::read(config.join("saved.cfg")).unwrap(), b"profile only");
+                let (revision, material) = profile_revisions(&root).unwrap();
+                let next = begin_workspace(&source, id).unwrap();
+                overlay_profile_config(&root, &next).unwrap();
+                publish_workspace(&next, &source, id, &revision, &material, id).unwrap();
+                assert!(!runtime.join("at.duikbo.regioninstall.cfg").exists());
+                assert!(fs::read_dir(active.parent().unwrap())
+                    .unwrap()
+                    .flatten()
+                    .any(|entry| {
+                        entry
+                            .file_name()
+                            .to_string_lossy()
+                            .starts_with(".preserved.")
+                            && fs::read(entry.path().join("BepInEx/config/Optional.cfg"))
+                                .is_ok_and(|bytes| bytes == b"edited in game")
+                    }));
+                profile::install_tou_bundle_zip_bytes(&profiles, id, &package).unwrap();
+                assert_eq!(
+                    fs::read(config.join("at.duikbo.regioninstall.cfg")).unwrap(),
+                    b"release"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn capture_accepts_live_tou_edits_but_never_reverts_an_updated_bundle() {
+        with_managed_root(|_| {
+            let game = game_tree();
+            let source = record_source(&game_instance(game.path(), "source", None)).unwrap();
+            let profiles = settings::profiles_root();
+            let root = profiles.join("crew");
+            let package = tou_package(b"old");
+            profile::install_tou_bundle_zip_bytes(&profiles, "crew", &package).unwrap();
+            let (revision, material) = profile_revisions(&root).unwrap();
+            let stage = begin_workspace(&source, "crew").unwrap();
+            loader::install_tou_package(&package, &stage, "ab", "be.999", Runtime::Native).unwrap();
+            overlay_profile_config(&root, &stage).unwrap();
+            let active =
+                publish_workspace(&stage, &source, "crew", &revision, &material, "crew").unwrap();
+            let region = "BepInEx/config/at.duikbo.regioninstall.cfg";
+            fs::write(active.join(region), b"runtime edit").unwrap();
+            capture_workspace_config(&profiles, "crew").unwrap();
+            assert_eq!(fs::read(root.join(region)).unwrap(), b"runtime edit");
+            profile::remove_tou_bundle(&profiles, "crew").unwrap();
+            profile::install_tou_bundle_zip_bytes(&profiles, "crew", &tou_package(b"new")).unwrap();
+            fs::write(active.join("BepInEx/config/mod.cfg"), b"unrelated").unwrap();
+            capture_workspace_config(&profiles, "crew").unwrap();
+            assert_eq!(fs::read(root.join(region)).unwrap(), b"new");
+            assert_eq!(fs::read(active.join(region)).unwrap(), b"runtime edit");
+            assert_eq!(
+                fs::read(root.join("BepInEx/config/mod.cfg")).unwrap(),
+                b"unrelated"
+            );
+        });
+    }
+
+    #[test]
+    fn capture_rejects_foreign_profile_and_keeps_profile_only_configs() {
+        with_managed_root(|_| {
+            let game = game_tree();
+            let instance = game_instance(game.path(), "source", None);
+            let managed = record_source(&instance).unwrap();
+            let revision = "c".repeat(64);
+            let stage = begin_workspace(&managed, "crew").unwrap();
+            assert!(discard_workspace(&stage, "other").is_err());
+            assert!(stage.join("Among Us.exe").is_file());
+            let config = stage.join("BepInEx/config");
+            fs::create_dir_all(&config).unwrap();
+            fs::write(config.join("mod.cfg"), b"runtime").unwrap();
+            fs::write(config.join("at.duikbo.regioninstall.cfg"), b"personal").unwrap();
+            let current =
+                publish_workspace(&stage, &managed, "crew", &revision, &revision, "crew").unwrap();
+            let profiles = settings::profiles_root();
+            let saved = profiles.join("crew/BepInEx/config");
+            fs::create_dir_all(&saved).unwrap();
+            fs::write(saved.join("other.cfg"), b"only-copy").unwrap();
+            capture_workspace_config(&profiles, "crew").unwrap();
+            assert_eq!(fs::read(saved.join("other.cfg")).unwrap(), b"only-copy");
+            assert_eq!(fs::read(saved.join("mod.cfg")).unwrap(), b"runtime");
+            let conflict =
+                profile::install_tou_bundle_zip_bytes(&profiles, "crew", &tou_package(b"release"))
+                    .unwrap_err();
+            assert_eq!(conflict.kind(), io::ErrorKind::AlreadyExists);
+            assert_eq!(
+                fs::read(saved.join("at.duikbo.regioninstall.cfg")).unwrap(),
+                b"personal"
+            );
+            let mut marker = active_marker("crew").unwrap().unwrap();
+            marker.profile_id = "other".into();
+            write_json(&current.join(INSTANCE_MARKER), &marker).unwrap();
+            fs::create_dir_all(profiles.join("other")).unwrap();
+            assert!(capture_workspace_config(&profiles, "crew").is_err());
+            assert!(!profiles.join("other/BepInEx").exists());
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redirected_workspace_cannot_capture_or_publish_into_another_tree() {
+        with_managed_root(|root| {
+            let game = game_tree();
+            let instance = game_instance(game.path(), "source", None);
+            let managed = record_source(&instance).unwrap();
+            let outside = root.join("outside");
+            fs::create_dir_all(&outside).unwrap();
+            fs::create_dir_all(workspaces_root()).unwrap();
+            std::os::unix::fs::symlink(&outside, workspaces_root().join("crew")).unwrap();
+            assert!(begin_workspace(&managed, "crew").is_err());
+            assert!(active_marker("crew").is_err());
+            assert_eq!(fs::read_dir(outside).unwrap().count(), 0);
+        });
     }
 
     #[test]
@@ -2879,6 +4017,11 @@ mod tests {
             let root = PathBuf::from(std::env::var_os(ROOT).unwrap());
             settings::initialize_managed_data_dir(root.join("managed")).unwrap();
             let source = game_tree();
+            fs::write(
+                source.path().join("Among Us_Data/globalgamemanagers"),
+                b"2026.8.4",
+            )
+            .unwrap();
             let instance = game_instance(source.path(), "source-1", Some("2026.8.4"));
             let first = record_source(&instance).unwrap();
             let mut old_settings = instance.clone();
@@ -2893,6 +4036,7 @@ mod tests {
             .unwrap();
             let second = record_source(&instance).unwrap();
             assert_ne!(first.record.fingerprint, second.record.fingerprint);
+            assert!(saved_source(&instance).unwrap().is_none());
             assert_eq!(
                 saved_source(&old_settings)
                     .unwrap()
@@ -2947,7 +4091,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .env(CHILD, "1")
-            .env(ROOT, root.path())
+            .env(ROOT, fs::canonicalize(root.path()).unwrap())
             .args(["--exact", TEST, "--nocapture"])
             .output()
             .unwrap();
@@ -3018,6 +4162,9 @@ mod tests {
                 fs::read(active.join("Among Us_Data/globalgamemanagers")).unwrap(),
                 b"2026.8.4 original"
             );
+            fs::remove_file(source.path().join("Among Us.exe")).unwrap();
+            ensure_source_build_allows_launch(&managed).unwrap();
+            assert!(ensure_exact_source_available(&managed).is_err());
             fs::remove_dir_all(source.path()).unwrap();
             ensure_source_build_allows_launch(&managed).unwrap();
             assert!(active_matches(
@@ -3040,7 +4187,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .env(CHILD, "1")
-            .env(ROOT, root.path())
+            .env(ROOT, fs::canonicalize(root.path()).unwrap())
             .args(["--exact", TEST, "--nocapture"])
             .output()
             .unwrap();
@@ -3181,7 +4328,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .env(CHILD, "1")
-            .env(ROOT, root.path())
+            .env(ROOT, fs::canonicalize(root.path()).unwrap())
             .args(["--exact", TEST, "--nocapture"])
             .output()
             .unwrap();
@@ -3246,7 +4393,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .env(CHILD, "1")
-            .env(ROOT, root.path())
+            .env(ROOT, fs::canonicalize(root.path()).unwrap())
             .args(["--exact", TEST, "--nocapture"])
             .output()
             .unwrap();
@@ -3284,7 +4431,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .env(CHILD, "1")
-            .env(ROOT, root.path())
+            .env(ROOT, fs::canonicalize(root.path()).unwrap())
             .args(["--exact", TEST, "--nocapture"])
             .output()
             .unwrap();
@@ -3311,7 +4458,7 @@ mod tests {
             fs::write(&metadata, b"Finder metadata").unwrap();
 
             migrate_direct_source_storage().unwrap();
-            assert!(!metadata.exists());
+            assert_eq!(fs::read(&metadata).unwrap(), b"Finder metadata");
 
             let unexpected = workspaces_root().join("unexpected-file");
             fs::write(&unexpected, b"unrecognized").unwrap();
@@ -3324,7 +4471,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .env(CHILD, "1")
-            .env(ROOT, root.path())
+            .env(ROOT, fs::canonicalize(root.path()).unwrap())
             .args(["--exact", TEST, "--nocapture"])
             .output()
             .unwrap();

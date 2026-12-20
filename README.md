@@ -63,19 +63,17 @@ and apply a shared lobby mod set.
 </table>
 
 Plus architecture detection (x86 or x64 from the game executable), a global list of
-named Among Us instances with one assigned independently to each profile, and persistent
-personal GitHub or local-DLL defaults merged into every applied lobby profile. Local DLLs
-remain device-only and are never serialized into lobby codes.
+named installations with one assigned independently to each profile, and optional
+personal GitHub mods or local DLLs added when you apply a lobby. Personal additions
+and local DLLs stay on this device when you share the resulting profile.
 
 > [!TIP]
 > **The selected Among Us folder is a read-only source.** Perfect Sync never installs
 > BepInEx, mods, configs, or compatibility files into it. Before the first import, the
 > app rejects known existing mod-loader artifacts instead of silently omitting them.
-> It then records and copies every source file into a SHA-256-manifested immutable base
-> under local application data. Profiles are rebuilt into one disposable private
-> workspace with verified copies, so game writes cannot mutate the base. Existing
-> Steam, Epic, Microsoft Store, Game Pass, manual, Wine, Proton, CrossOver, Whisky, and
-> Bottles game folders remain unchanged.
+> Perfect Sync records the files and their SHA-256 digests. It builds each profile
+> directly from that source in a separate managed folder. Leave enough free space for
+> a full copy per profile and a temporary copy while rebuilding.
 
 <img src="docs/assets/divider.svg" alt="" width="100%">
 
@@ -85,29 +83,31 @@ remain device-only and are never serialized into lobby codes.
    Steam, Epic, Microsoft Store, or Game Pass locations without known mod-loader
    artifacts. You can also inspect a folder containing `Among Us.exe`, then add and
    name other read-only game sources later in Settings.
-2. **Build the clean base.** Perfect Sync first rejects known BepInEx and mod-loader
-   artifacts, then copies every file from the selected source and verifies an exact
-   SHA-256 manifest. Bases are immutable and versioned by source executable, game
-   build, architecture, store, and content. Profiles pinned to an older build retain
-   its base; unreferenced generations are garbage-collected after successful use.
-   The wizard also lets you keep managed data in local app data or select an empty
-   custom storage folder on another drive.
+2. **Confirm the game.** Check the store, game build, executable architecture and
+   runtime. Select the exact folder for this profile, even when other installations
+   have the same name. Use the default storage location or an empty folder on another
+   drive. Source files, mods and settings have separate locations.
 3. **Add mods.** Browse the catalog or enter an exact HTTPS GitHub repository URL,
    then choose a release asset. Unknown repositories and assets require explicit
    confirmation before native code is installed.
 4. **Manage.** Toggle mods, change versions, create or switch profiles, and assign a
    game source to each profile. Profile-owned DLLs and mutable BepInEx configuration
    live under application data, never in the selected source.
-5. **Materialize.** Perfect Sync stages a fresh workspace from the clean base, applies
-   the profile's exact loader, dependencies, mods, maps, cosmetics, and saved config,
-   verifies the managed files, then atomically publishes it. Failed builds leave the
-   previous workspace launchable.
-6. **Share or apply.** Export a `PERFECT-` code containing every enabled shareable
-   mod's exact repository identity, release version, selected asset, and exact
-   LevelImposter map IDs. Local DLLs and game-build restrictions remain device-local.
-7. **Launch.** Perfect Sync launches only the validated private workspace. On Linux
-   and macOS it uses the selected Proton, Wine, CrossOver, Whisky, or Bottles context.
-   **Set up mods** performs the same publication without launch.
+5. **Prepare mods.** Perfect Sync checks the selected source, stages the game and
+   adds the loader, selected plugins, maps, cosmetics and profile config. It checks
+   the copy before replacing the current workspace. A valid, unchanged workspace can
+   start with its source drive disconnected. A new build or repair needs the original
+   files. If the game has updated, keep the old profile and use a new profile for the
+   new build. Perfect Sync does not download old game builds.
+6. **Share or join.** Use **Share lobby** to copy a `PERFECT-` code or link. In
+   **Join lobby**, review the repositories, release tags, selected files, map IDs
+   and separate personal additions. Applying the same code again refreshes its
+   lobby profile for the chosen installation. A different installation gets its own
+   profile. A valid checksum is not evidence that a mod is safe.
+7. **Launch.** Start the selected managed copy, or use **Play vanilla** to start it
+   without mods. **Stop** targets this profile, not another installation. A running
+   process does not prove that all plugins loaded. Check the game menu and join a
+   private lobby before relying on a particular combination.
 
 <img src="docs/assets/divider.svg" alt="" width="100%">
 
@@ -122,9 +122,10 @@ remain device-only and are never serialized into lobby codes.
 ## Install and run
 
 Download the bundle for your host from
-[Releases](https://github.com/artriy/Perfect-Sync/releases). The release page is also
-where the in-app update notification sends you: v0.1.0 does not download or install
-application updates automatically.
+[Releases](https://github.com/artriy/Perfect-Sync/releases). The desktop app checks
+for signed updates at startup. Close game sessions and finish edits before choosing
+**Install & restart**. If the check fails, retry or download the package for your
+host from Releases.
 
 | Perfect Sync host | Package and first-run restriction |
 | --- | --- |
@@ -152,22 +153,24 @@ Perfect Sync keeps small user state separate from large managed game data:
 | --- | --- |
 | Settings, profiles, and catalog overrides | `%APPDATA%\Perfect-Sync\` |
 | A profile's owned DLLs and mutable BepInEx configuration | `%APPDATA%\Perfect-Sync\profiles\<profile-id>\BepInEx\` |
-| Immutable game bases | `%LOCALAPPDATA%\Perfect-Sync\managed-games\bases\<instance-id-hash>\versions\<base-id>\game\` |
+| Source manifests and history | `%LOCALAPPDATA%\Perfect-Sync\managed-games\sources\records\` |
 | Each runnable profile workspace | `%LOCALAPPDATA%\Perfect-Sync\managed-games\workspace\<profile-id>\current\` |
 | Downloaded package caches | `%APPDATA%\Perfect-Sync\cache\` |
 
-Each prepared profile keeps one runnable workspace. Because workspaces are isolated by
-profile, Steam, Epic, and other instances can run concurrently; Perfect Sync tracks the
-exact executable path for each session and blocks file-changing actions only for that
-profile. Profiles permanently store their owned mods and configuration, while downloaded
-Town of Us and BepInEx packages remain shared caches. The selected Steam, Epic, Microsoft
-Store, or manual source folder remains outside these paths and is never changed.
+Steam, Epic and other installations can have separate workspaces. Store clients
+may restrict simultaneous sessions. Town of Us and BepInEx downloads share a cache.
 
-The first-run wizard and Settings can relocate the large managed data to an empty
-custom folder. Perfect Sync copies and SHA-256-verifies the bases, profile workspaces,
-and package caches before switching, then removes the old copy. A custom root uses
-`<selected-folder>\managed-games\` and `<selected-folder>\cache\`; profiles and
-settings remain under `%APPDATA%`.
+To move storage, close your games and choose an empty folder in Settings. Perfect
+Sync copies and verifies the source records, profile workspaces and package caches
+before switching locations. Custom storage uses `<selected-folder>\managed-games\`
+and `<selected-folder>\cache\`. Profiles and settings stay under `%APPDATA%`.
+
+If storage is unavailable, reconnect the drive at its original path and retry.
+Do not delete the settings file or copy a different game over a managed workspace.
+An interrupted move or an unassigned older workspace can leave both copies on disk.
+Back up both folders before resolving a conflict. Reconnect the original game drives
+and restart to retry migration. Do not discard old bases or an unassigned vanilla
+copy until you have checked every profile.
 
 ## Build from source
 
@@ -189,8 +192,8 @@ Stack: Tauri 2, React 19, TypeScript, Vite, Tailwind v4, with a Rust core crate.
 | --- | --- | --- |
 | Windows 10/11 x64 | Native Steam, Epic, Microsoft Store / Game Pass, or manual source | **Primary supported target**; sources are imported into private managed storage and never modified |
 | Linux x86_64 / Steam Deck | Steam/Flatpak Steam + Proton, Wine, or Bottles | **Experimental**; the private workspace launches through the source's compatibility context |
-| macOS Intel or Apple Silicon | CrossOver, Whisky, or Wine | **Experimental**; the private workspace launches through the selected bottle or prefix |
-| Windows Perfect Sync executable under Wine/Proton | Any | **Unsupported** — use the native host build |
+| macOS Intel or Apple Silicon | CrossOver, Whisky, or Wine | **Experimental**; select the game inside its working bottle or prefix |
+| Windows Perfect Sync executable under Wine/Proton | Any | **Unsupported**; use the native host build |
 | Android, iOS, BSD, ChromeOS, Linux ARM64, Windows ARM64 | Any | **Unsupported** |
 
 Release CI builds Windows x64, Linux x86_64, macOS Intel, and macOS Apple Silicon
@@ -199,6 +202,13 @@ Its filesystem/runtime tests and bundle checks validate build portability, host-
 behavior, command construction, and package structure only. They do **not** establish
 that a package launches and modifies the game correctly on real hardware, under a
 particular store client, or through every compatibility frontend.
+
+For CrossOver, install and sign in to Steam or Epic in the same bottle as the game.
+Start the unmodified game there once. Select its original `Among Us.exe` folder in
+Perfect Sync. Keep the bottle’s graphics settings. If startup times out, check the
+store prompt, close the game in that bottle, and retry. GameHub containers are not a
+supported launch path. The Windows game's architecture comes from its executable,
+not the CPU running the Mac app.
 
 ## Security and ownership
 
@@ -228,6 +238,12 @@ publication and must be imported into the selected profile, moved transactionall
 `BepInEx/.perfectsync-quarantine`, or explicitly deleted after confirmation. They are
 never removed silently. Name collisions fail instead of overwriting user files.
 Replacement of previously owned DLLs is deliberate when changing profiles or versions.
+
+Diagnostic logging is optional. Open **Settings > Support** to refresh the support
+snapshot. It omits raw game logs and personal profile details. Inspect the folder
+for older files before sharing it. A separate game log export filters known paths and
+credentials, but third-party plugins can write other private text. Review that file
+before sending it to anyone.
 
 ## Credits
 

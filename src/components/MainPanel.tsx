@@ -1,17 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import { ArrowsClockwise, CaretDown, DotsThree, GameController, PencilSimple, PlusCircle, ShareNetwork, Stack, TrashSimple, Warning } from "@phosphor-icons/react";
+import { ArrowsClockwise, CaretDown, DotsThree, GameController, PencilSimple, Plus, ShareNetwork, Stack, TrashSimple, Warning } from "@phosphor-icons/react";
 import { ModRow } from "./ModRow";
 import { LaunchBar } from "./LaunchBar";
 import type { GameInstance, GameStatus, Profile, Trust, UnmanagedPlugin } from "../lib/types";
 import { useModalFocus } from "../lib/useModalFocus";
 import { displayPath } from "../lib/displayPath";
 
-const TOWN_OF_US_BUNDLED_IDS: Record<string, true> = {
-  "all-of-us-mods/miraapi": true,
-  "nuclearpowered/reactor": true,
-  "miniduikboot/mini.regioninstall": true,
-};
+import { isTou, isTouProvider, touBundleFiles } from "../lib/bundles";
+import { ProfileMark } from "./ProfileMark";
 
 interface MainPanelProps {
   profile: Profile;
@@ -21,7 +18,11 @@ interface MainPanelProps {
   quickActionsBlocked: boolean;
   gameInstancePending: boolean;
   pendingModIds: ReadonlySet<string>;
-  launchBusy: boolean;
+  sessionError?: string;
+  refreshWarning: string | null;
+  onCheckUpdates: () => void;
+  onCheckSession: () => void;
+  onVanilla: () => void;
   unmanagedPlugins: readonly UnmanagedPlugin[];
   unmanagedLoading: boolean;
   unmanagedError: string | null;
@@ -46,24 +47,15 @@ interface MainPanelProps {
 export function MainPanel(props: MainPanelProps) {
   const { profile, game, busy } = props;
   const reduce = useReducedMotion();
-  const hasTownOfUs = profile.mods.some(
-    (mod) =>
-      mod.enabled &&
-      (mod.packageId.toLowerCase() === "au-avengers/tou-mira" ||
-        mod.repo?.toLowerCase() === "au-avengers/tou-mira"),
-  );
-  const userMods = profile.mods.filter(
-    (mod) =>
-      !mod.managed &&
-      !(
-        hasTownOfUs &&
-        (TOWN_OF_US_BUNDLED_IDS[mod.packageId.toLowerCase()] === true ||
-          (mod.repo ? TOWN_OF_US_BUNDLED_IDS[mod.repo.toLowerCase()] === true : false))
-      ),
-  );
-  const updates = userMods.filter((m) => m.update).length;
-  const selectedGame =
-    props.gameInstances.find((instance) => instance.id === profile.gameInstanceId) ?? null;
+  const selectedGame = props.gameInstances.find((instance) => instance.id === profile.gameInstanceId);
+  const town = profile.mods.find((mod) => mod.enabled && isTou(mod.packageId));
+  const visible = profile.mods.filter((mod) => !town || !isTouProvider(mod.packageId));
+  const userMods = visible.filter((mod) => !mod.managed);
+  const supplied = visible.filter((mod) => mod.managed);
+  const updates = userMods.filter((mod) => mod.update).length;
+  const enabled = userMods.filter((mod) => mod.enabled).length;
+  const editsBlocked = busy || (!!selectedGame && game !== "stopped");
+  const [deleteError, setDeleteError] = useState<string | null>(null);
 
   const [menuOpen, setMenuOpen] = useState(false);
   const [renaming, setRenaming] = useState(false);
@@ -75,6 +67,7 @@ export function MainPanel(props: MainPanelProps) {
   const deleteDialogRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
+    setDeleteError(null);
     setDraft(profile.name.slice(0, 80));
     setRenaming(false);
     setMenuOpen(false);
@@ -124,8 +117,8 @@ export function MainPanel(props: MainPanelProps) {
     try {
       await props.onDelete();
       setDeleteOpen(false);
-    } catch {
-      // The parent reports the backend error; keep the confirmation visible for retry or cancel.
+    } catch (error) {
+      setDeleteError(error instanceof Error ? error.message : String(error));
     } finally {
       deletePendingRef.current = false;
       setDeleting(false);
@@ -133,89 +126,11 @@ export function MainPanel(props: MainPanelProps) {
   };
 
   return (
-    <section className="flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden max-[720px]:overflow-visible">
-      <div className="flex items-center gap-3 border-b border-white/[0.06] px-6 py-2.5 max-[720px]:flex-wrap max-[720px]:px-3">
-        <span className="text-[12px] font-medium tracking-[0.1em] text-ink-faint uppercase">
-          Original Among Us source
-        </span>
-        {selectedGame ? (
-          <>
-            <label className="glass relative flex max-w-[360px] min-w-0 flex-1 items-center gap-2 rounded-lg px-2.5 py-1.5 max-[720px]:max-w-none">
-              <GameController size={14} className="shrink-0 text-accent-2" />
-              <select
-                value={selectedGame.id}
-                disabled={props.quickActionsBlocked}
-                onChange={(e) => props.onSelectGameInstance(e.target.value)}
-                aria-label="Original Among Us source for this profile"
-                aria-busy={props.gameInstancePending}
-                aria-describedby={props.gameInstancePending ? "game-instance-pending" : undefined}
-                title={`${selectedGame.name} · ${selectedGame.store} · ${selectedGame.arch}`}
-                className="min-w-0 flex-1 appearance-none truncate bg-transparent pr-5 text-[12.5px] font-medium text-ink focus:outline-none disabled:cursor-not-allowed disabled:opacity-60"
-              >
-                {props.gameInstances.map((instance) => (
-                  <option key={instance.id} value={instance.id} className="bg-[#171225] text-ink">
-                    {instance.name} · {instance.store} · {instance.arch}
-                  </option>
-                ))}
-              </select>
-              <CaretDown size={12} weight="bold" className="pointer-events-none absolute right-2.5 text-ink-faint" />
-              {props.gameInstancePending && (
-                <span id="game-instance-pending" role="status" className="sr-only">
-                  Saving the selected original source and rebuilding the direct profile instance
-                </span>
-              )}
-            </label>
-            <span
-              className="min-w-0 flex-1 truncate font-mono text-[12px] text-ink-faint max-[720px]:basis-full"
-              title={displayPath(selectedGame.path)}
-            >
-              {displayPath(selectedGame.path)}
-            </span>
-          </>
-        ) : (
-          <button
-            type="button"
-            disabled={busy}
-            onClick={props.onManageGameInstances}
-            className="ring-focus glass rounded-lg px-2.5 py-1.5 text-[12px] font-semibold text-accent-2 hover:text-ink disabled:cursor-not-allowed disabled:opacity-60"
-          >
-            Add an Among Us folder in Settings
-          </button>
-        )}
-      </div>
-      {(props.unmanagedPlugins.length > 0 || props.unmanagedError) && (
-        <button
-          type="button"
-          disabled={busy || props.unmanagedLoading}
-          onClick={props.onReviewUnmanaged}
-          className="ring-focus mx-3 mt-3 flex min-w-0 items-center gap-3 rounded-2xl border border-[rgba(255,193,92,0.24)] bg-[rgba(255,193,92,0.075)] px-3.5 py-3 text-left transition-colors hover:bg-[rgba(255,193,92,0.11)] disabled:cursor-not-allowed disabled:opacity-60 sm:mx-6"
-        >
-          <Warning size={19} weight="fill" className="shrink-0 text-[#ffd9a8]" aria-hidden="true" />
-          <span className="min-w-0 flex-1">
-            <span className="block text-[13.5px] font-semibold text-[#ffe2b7]">
-              {props.unmanagedError
-                ? "Could not verify the game’s plugin folder"
-                : `${props.unmanagedPlugins.length} extra plugin${props.unmanagedPlugins.length === 1 ? "" : "s"} will load`}
-            </span>
-            <span
-              className="mt-0.5 block truncate text-[12px] text-[#d8c4aa]"
-              title={props.unmanagedError ?? props.unmanagedPlugins.map((plugin) => plugin.path).join(", ")}
-            >
-              {props.unmanagedError ?? (
-                <>
-                  {props.unmanagedPlugins.slice(0, 3).map((plugin) => plugin.name).join(", ")}
-                  {props.unmanagedPlugins.length > 3 ? ` and ${props.unmanagedPlugins.length - 3} more` : ""}
-                </>
-              )}
-            </span>
-          </span>
-          <span className="shrink-0 text-[12.5px] font-semibold text-[#ffe2b7]">
-            {props.unmanagedError ? "Retry" : "Review"}
-          </span>
-        </button>
-      )}
-      <div className="flex min-w-0 items-end gap-3 px-6 pt-5 pb-3 max-[720px]:flex-wrap max-[720px]:px-3 max-[720px]:pt-4">
-        <div className="min-w-0 flex-1">
+    <section aria-label="Active profile" className="active-profile flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden max-[720px]:overflow-visible">
+      <header className="profile-header border-b border-white/10 px-[var(--gutter)] pt-5 pb-4">
+        <div className="flex min-w-0 items-center gap-3 max-[520px]:flex-wrap">
+          <ProfileMark color={profile.crewColor} size={52} />
+          <div className="min-w-0 flex-1 max-[520px]:min-w-32">
           {renaming ? (
             <input
               value={draft}
@@ -225,7 +140,7 @@ export function MainPanel(props: MainPanelProps) {
               onChange={(e) => setDraft(e.target.value.slice(0, 80))}
               onKeyDown={(e) => {
                 if (e.key === "Enter") commitRename();
-                if (e.key === "Escape") setRenaming(false);
+                if (e.key === "Escape") { e.preventDefault(); setRenaming(false); }
               }}
               onBlur={commitRename}
               aria-label="Profile name"
@@ -237,8 +152,8 @@ export function MainPanel(props: MainPanelProps) {
               disabled={busy}
               onClick={beginRename}
               aria-label={`Rename profile ${profile.name}`}
-              title="Click to rename profile"
-              className="ring-focus group flex max-w-full items-center gap-2 rounded-lg text-left text-[26px] leading-tight font-semibold text-ink hover:text-white disabled:cursor-not-allowed disabled:opacity-60"
+              title="Rename profile"
+              className="ring-focus group flex max-w-full items-center gap-2 rounded-lg text-left text-[clamp(23px,2.5vw,31px)] tracking-[-0.025em] leading-tight font-semibold text-ink hover:text-white disabled:cursor-not-allowed disabled:opacity-60"
             >
               <span className="truncate">{profile.name}</span>
               <PencilSimple
@@ -248,43 +163,28 @@ export function MainPanel(props: MainPanelProps) {
               />
             </button>
           )}
-          <div className="mt-1 flex items-center gap-2 text-[13px] text-ink-dim">
-            <span>
-              {userMods.length} mods
-              {updates > 0 ? ` · ${updates} update${updates > 1 ? "s" : ""} available` : ""}
-            </span>
+            <p className="mt-0.5 text-[13px] text-ink-muted">{enabled} of {userMods.length} mods enabled</p>
           </div>
-        </div>
-
-
-        {updates > 0 && (
-          <button
-            type="button"
-            disabled={busy}
-            onClick={props.onReviewUpdates}
-            className="ring-focus flex shrink-0 items-center gap-1.5 rounded-xl bg-[#9b7bff]/14 px-3 py-2 text-[13px] font-semibold text-[#d4c6ff] transition-colors hover:bg-[#9b7bff]/22 disabled:cursor-not-allowed disabled:opacity-50"
-          >
-            <ArrowsClockwise size={15} weight="bold" />
-            Review {updates} update{updates === 1 ? "" : "s"}
+          <button type="button" disabled={busy} onClick={props.onShare} className="ring-focus glass flex h-9 items-center gap-2 rounded-lg px-3 text-[13.5px] font-medium text-ink disabled:opacity-50">
+            <ShareNetwork size={16} aria-hidden="true" /> Share lobby
           </button>
-        )}
-
-        <button
-          type="button"
-          disabled={busy}
-          onClick={props.onShare}
-          className="ring-focus glass flex shrink-0 items-center gap-1.5 rounded-xl px-3 py-2 text-[13px] text-ink-dim transition-colors hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+        <div className="relative" ref={menuRef}
+          onKeyDown={(event) => {
+            if (event.key === "Escape" && menuOpen) {
+              event.preventDefault();
+              setMenuOpen(false);
+              menuRef.current?.querySelector("button")?.focus();
+            }
+          }}
+          onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setMenuOpen(false); }}
         >
-          <ShareNetwork size={15} /> Share lobby
-        </button>
-        <div className="relative" ref={menuRef}>
           <button
             type="button"
             aria-label="More profile actions"
             aria-expanded={menuOpen}
             disabled={busy}
             onClick={() => setMenuOpen((o) => !o)}
-            className="ring-focus glass grid h-9 w-9 shrink-0 place-items-center rounded-xl text-ink-dim transition-colors hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
+            className="ring-focus glass grid h-9 w-9 shrink-0 place-items-center rounded-lg text-ink-dim transition-colors hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
           >
             <DotsThree size={18} weight="bold" />
           </button>
@@ -305,9 +205,12 @@ export function MainPanel(props: MainPanelProps) {
                 >
                   <PencilSimple size={15} /> Rename profile
                 </button>
+                <button type="button" disabled={busy} onClick={() => { setMenuOpen(false); props.onManageGameInstances(); }} className="ring-focus flex w-full items-center gap-2 rounded-lg px-2.5 py-2 text-left text-[13px] text-ink-dim hover:bg-white/10">
+                  <GameController size={15} /> Game setup
+                </button>
                 <button
                   type="button"
-                  disabled={busy}
+                  disabled={editsBlocked}
                   onClick={() => {
                     setMenuOpen(false);
                     setDeleteOpen(true);
@@ -320,45 +223,139 @@ export function MainPanel(props: MainPanelProps) {
             )}
           </AnimatePresence>
         </div>
-      </div>
-
-      <motion.div
-        key={profile.id}
-        initial={reduce ? false : { opacity: 0, y: 8 }}
-        animate={{ opacity: 1, y: 0 }}
-        transition={{ duration: 0.25, ease: [0.16, 1, 0.3, 1] }}
-        className="scroll-region flex min-h-0 flex-1 flex-col gap-2.5 overflow-y-auto px-6 pb-4 max-[720px]:overflow-visible max-[720px]:px-3"
-      >
-        {userMods.length === 0 ? (
-          <EmptyState onAddMod={props.onAddMod} busy={busy} />
-        ) : (
-          userMods.map((mod) => (
-            <ModRow
-              key={mod.packageId}
-              mod={mod}
-              trust={props.trustOf(mod.packageId)}
-              busy={busy}
-              toggleBlocked={props.quickActionsBlocked}
-              togglePending={props.pendingModIds.has(mod.packageId)}
-              onToggle={() => props.onToggle(mod.packageId)}
-              onRemove={() => props.onRemove(mod.packageId)}
-              onPickRelease={() => props.onPickRelease(mod.packageId)}
-              onBrowseMaps={
-                mod.packageId.toLowerCase() === "digiworm0/levelimposter"
-                  ? props.onBrowseMaps
-                  : undefined
-              }
-            />
-          ))
+        </div>
+        <div className="mt-4 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1.5">
+          <label className="glass relative flex min-w-0 items-center gap-2 rounded-lg px-3 text-[13px] text-ink-dim">
+            <GameController size={17} className="shrink-0 text-accent-2" aria-hidden="true" />
+            <select
+              aria-label="Original Among Us source for this profile"
+              value={selectedGame?.id ?? ""}
+              disabled={props.quickActionsBlocked || !!props.pendingModIds.size || !props.gameInstances.length}
+              onChange={(event) => props.onSelectGameInstance(event.target.value)}
+              aria-busy={props.gameInstancePending}
+              className="ring-focus h-9 min-w-0 max-w-[clamp(180px,29vw,400px)] appearance-none truncate bg-transparent pr-5 font-medium"
+              title={selectedGame ? `${selectedGame.name} · ${selectedGame.store} · ${selectedGame.arch} · ${selectedGame.runtime}` : "Choose an original game"}
+            >
+              {!selectedGame && <option value="" disabled>Choose original game</option>}
+              {props.gameInstances.map((instance) => (
+                <option key={instance.id} value={instance.id}>
+                  {instance.name} · {instance.arch} · {instance.runtime}
+                </option>
+              ))}
+            </select>
+            <CaretDown size={12} weight="bold" className="pointer-events-none absolute right-3" aria-hidden="true" />
+          </label>
+          {selectedGame ? (
+            <div className="min-w-32 flex-1 truncate text-[12.5px] text-ink-faint" title={displayPath(selectedGame.path)}>
+              {props.gameInstancePending ? <span role="status">Saving game selection…</span> : (
+                <><span className="text-ink-dim">{selectedGame.build ?? "Build unknown"}</span> · {displayPath(selectedGame.path)}</>
+              )}
+            </div>
+          ) : <span className="text-[13px] text-ink-muted">Assign a game before installing mods.</span>}
+        </div>
+      </header>
+      <div key={profile.id} className="scroll-region flex min-h-0 flex-1 flex-col overflow-y-auto px-[var(--gutter)] pb-5 max-[720px]:overflow-visible">
+      {(props.unmanagedPlugins.length > 0 || props.unmanagedError) && (
+        <button
+          type="button"
+          disabled={editsBlocked || props.unmanagedLoading}
+          onClick={props.onReviewUnmanaged}
+          className="ring-focus mt-3 flex min-w-0 items-center gap-3 rounded-2xl border border-[rgba(255,193,92,0.24)] bg-[rgba(255,193,92,0.075)] px-3.5 py-3 text-left transition-colors hover:bg-[rgba(255,193,92,0.11)] disabled:cursor-not-allowed disabled:opacity-60"
+        >
+          <Warning size={19} weight="fill" className="shrink-0 text-[#ffd9a8]" aria-hidden="true" />
+          <span className="min-w-0 flex-1">
+            <span className="block text-[13.5px] font-semibold text-[#ffe2b7]">
+              {props.unmanagedError
+                ? "Could not verify the game’s plugin folder"
+                : `${props.unmanagedPlugins.length} extra ${props.unmanagedPlugins.length === 1 ? "plugin needs" : "plugins need"} review before launch`}
+            </span>
+            <span
+              className="mt-0.5 block truncate text-[12px] text-[#d8c4aa]"
+              title={props.unmanagedError ?? props.unmanagedPlugins.map((plugin) => plugin.path).join(", ")}
+            >
+              {props.unmanagedError ?? (
+                <>
+                  {props.unmanagedPlugins.slice(0, 3).map((plugin) => plugin.name).join(", ")}
+                  {props.unmanagedPlugins.length > 3 ? ` and ${props.unmanagedPlugins.length - 3} more` : ""}
+                </>
+              )}
+            </span>
+          </span>
+          <span className="shrink-0 text-[12.5px] font-semibold text-[#ffe2b7]">
+            {props.unmanagedError ? "Retry" : "Review"}
+          </span>
+        </button>
+      )}
+        {props.refreshWarning && (
+          <div role="status" className="mt-4 flex items-start gap-2 rounded-lg border border-amber-300/20 bg-amber-200/5 px-3 py-2 text-[13px] text-amber-100">
+            <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">{props.refreshWarning}</span>
+            <button type="button" disabled={busy} onClick={props.onCheckUpdates} className="ring-focus rounded px-2 font-semibold underline">Retry</button>
+          </div>
         )}
-      </motion.div>
-
+        <div className="flex flex-wrap items-center gap-2 pt-5 pb-3">
+          <h2 className="mr-auto text-[18px] font-semibold tracking-[-0.01em]">Mods</h2>
+          {updates > 0 && (
+            <button type="button" disabled={editsBlocked || !selectedGame} onClick={props.onReviewUpdates} className="ring-focus flex h-9 items-center gap-1.5 rounded-lg px-3 text-[13px] font-medium text-accent hover:bg-white/8 disabled:opacity-50">
+              <ArrowsClockwise size={16} weight="bold" aria-hidden="true" /> Review {updates} update{updates === 1 ? "" : "s"}
+            </button>
+          )}
+          <button type="button" disabled={editsBlocked || !selectedGame} onClick={props.onAddMod} className="ring-focus flex h-9 items-center gap-1.5 rounded-lg border border-[#ae99ff]/35 bg-[#9f84ff]/15 px-3.5 text-[14px] font-semibold text-[#e2daff] hover:bg-[#9f84ff]/25 disabled:opacity-50">
+            <Plus size={16} weight="bold" aria-hidden="true" /> Add mod
+          </button>
+        </div>
+        {!userMods.length && (
+          <div className="grid flex-1 place-items-center py-5 text-center">
+            <div className="max-w-sm">
+              <Stack size={34} className="mx-auto text-accent" aria-hidden="true" />
+              <h3 className="mt-3 text-[18px] font-medium">No mods in this profile yet</h3>
+              <p className="mt-1 text-sm text-ink-muted">{selectedGame ? "Add a mod from the catalog or a file. Join lobby creates a separate profile from a friend’s code." : "Choose your game folder to get started. Perfect Sync leaves the original files alone."}</p>
+            </div>
+          </div>
+        )}
+        {!!userMods.length && (
+          <div className="mod-list rounded-xl border border-white/10">
+            {userMods.map((mod) => (
+              <ModRow
+                key={mod.packageId}
+                mod={mod}
+                trust={mod.source === "file" ? "flagged" : props.trustOf(mod.repo ?? mod.packageId)}
+                busy={editsBlocked || !selectedGame}
+                toggleBlocked={props.quickActionsBlocked || props.gameInstancePending || !selectedGame}
+                togglePending={props.pendingModIds.has(mod.packageId)}
+                onToggle={() => props.onToggle(mod.packageId)}
+                onRemove={() => props.onRemove(mod.packageId)}
+                onPickRelease={() => props.onPickRelease(mod.packageId)}
+                onBrowseMaps={mod.packageId.toLowerCase() === "digiworm0/levelimposter" ? props.onBrowseMaps : undefined}
+              />
+            ))}
+          </div>
+        )}
+        {(supplied.length > 0 || town) && (
+          <details className="mt-3 text-[13px] text-ink-muted">
+            <summary className="ring-focus w-fit cursor-pointer rounded py-2 font-medium hover:text-ink">Loader and dependencies</summary>
+            <ul className="divide-y divide-white/8 rounded-lg border border-white/8 px-4">
+              {supplied.map((mod) => (
+                <li key={mod.packageId} className="flex items-baseline justify-between gap-3 py-2">
+                  <span className="min-w-0 break-words">{mod.name} · {mod.tags.includes("loader") ? "Loader" : "Dependency"}{!mod.enabled && " · Disabled"}</span>
+                  <span className="truncate font-mono text-[12px]">{mod.version}</span>
+                </li>
+              ))}
+              {town && <li className="py-2 [overflow-wrap:anywhere]">Included with {town.name}: {touBundleFiles(town.version).slice(1).join(", ")}</li>}
+            </ul>
+          </details>
+        )}
+      </div>
       <LaunchBar
         profileName={profile.name}
-        running={game.running}
-        busy={busy || props.launchBusy}
+        game={game}
+        error={props.sessionError}
+        assigned={!!selectedGame}
+        busy={busy}
         onLaunch={props.onLaunch}
-      onStop={props.onStop}
+        onVanilla={props.onVanilla}
+        onCheck={props.onCheckSession}
+        onAssign={props.onManageGameInstances}
+        onStop={props.onStop}
         onSetup={props.onSetup}
       />
 
@@ -393,9 +390,9 @@ export function MainPanel(props: MainPanelProps) {
                 Delete profile?
               </h2>
               <p id="delete-profile-description" className="mt-2 break-words text-[13.5px] leading-relaxed text-ink-dim">
-                Delete “<strong className="font-semibold text-ink">{profile.name}</strong>”? This removes the
-                profile and its saved mod selection.
+                Delete “<strong className="font-semibold text-ink">{profile.name}</strong>” and its saved mod selection? This cannot be undone. Other profiles and the original game stay in place.
               </p>
+              {deleteError && <p role="alert" className="mt-3 text-sm text-red-200 [overflow-wrap:anywhere]">{deleteError}</p>}
               <div className="mt-5 flex justify-end gap-2.5">
                 <button
                   type="button"
@@ -423,26 +420,3 @@ export function MainPanel(props: MainPanelProps) {
   );
 }
 
-function EmptyState({ onAddMod, busy }: { onAddMod: () => void; busy: boolean }) {
-  return (
-    <div className="grid flex-1 place-items-center py-16 text-center">
-      <div className="max-w-sm">
-        <div className="glass mx-auto grid h-14 w-14 place-items-center rounded-2xl text-ink-dim">
-          <Stack size={26} />
-        </div>
-        <h2 className="mt-4 text-[18px] font-semibold text-ink">No mods in this profile yet</h2>
-        <p className="mt-1.5 text-[13.5px] leading-relaxed text-ink-dim">
-          Add a mod from the catalog, paste a GitHub release URL, or apply a friend's lobby code to fill this profile.
-        </p>
-        <button
-          type="button"
-          onClick={onAddMod}
-          disabled={busy}
-          className="ring-focus accent-grad mx-auto mt-5 flex items-center gap-1.5 rounded-xl px-4 py-2.5 text-[13.5px] font-semibold text-[#0d0820] transition-transform active:scale-[0.97] disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          <PlusCircle size={16} weight="bold" /> Add a mod
-        </button>
-      </div>
-    </div>
-  );
-}

@@ -10,6 +10,7 @@ use crate::types::{
     valid_levelimposter_map_id, LobbyManifest, ManifestMod, ModSource, ModTag, MAX_MANIFEST_MAPS,
 };
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Cursor, Read, Write};
@@ -37,8 +38,6 @@ pub const TOU_REQUIRED_FILES: &[&str] = &[
     "plugins/Mini.RegionInstall.dll",
     "plugins/MiraAPI.dll",
     "plugins/Reactor.dll",
-    "plugins/touhats.bundle",
-    "plugins/touhats.catalog",
     "plugins/TownOfUsMira.dll",
     "config/at.duikbo.regioninstall.cfg",
 ];
@@ -68,11 +67,17 @@ pub struct InstalledMod {
     pub tags: Vec<ModTag>,
     #[serde(default)]
     pub managed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub personal: bool,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub update: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub update_asset: Option<String>,
     /// installed plugin file name, used to enable/disable/remove the mod
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub file: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub plugin_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none", default)]
     pub asset: Option<String>,
 }
@@ -81,6 +86,8 @@ pub struct InstalledMod {
 #[serde(deny_unknown_fields)]
 struct TouBundleManifest {
     files: Vec<String>,
+    #[serde(default)]
+    archive_sha256: Option<[u8; 32]>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -108,18 +115,21 @@ fn invalid(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
-fn is_windows_device_name(name: &str) -> bool {
+pub(crate) fn is_windows_device_name(name: &str) -> bool {
     let stem = name
         .trim_end_matches(['.', ' '])
         .split('.')
         .next()
         .unwrap_or("")
+        .trim_end_matches(' ')
         .to_ascii_uppercase();
-    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$")
-        || stem
-            .strip_prefix("COM")
-            .or_else(|| stem.strip_prefix("LPT"))
-            .is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"))
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$" | "CONIN$" | "CONOUT$"
+    ) || stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|n| matches!(n, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"))
 }
 
 /// Validate the one portable component used for every profile directory.
@@ -172,13 +182,13 @@ pub fn validate_dll_name(name: &str) -> io::Result<()> {
 }
 
 #[cfg(windows)]
-fn is_reparse(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_reparse(metadata: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     metadata.file_attributes() & 0x400 != 0
 }
 
 #[cfg(not(windows))]
-fn is_reparse(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_reparse(metadata: &fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
@@ -391,7 +401,7 @@ impl ProfileStore {
                 }
             }
             if created_dir && reject_reparse(&dir).is_ok() {
-                match fs::remove_dir_all(&dir) {
+                match fs::remove_dir(&dir) {
                     Ok(()) => {}
                     Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                     Err(_) => {}
@@ -487,7 +497,11 @@ impl ProfileStore {
             Ok(metadata) if is_reparse(&metadata) => {
                 return Err(invalid("refusing to delete a profile reparse point"));
             }
-            Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(dir)?,
+            Ok(metadata) if metadata.is_dir() => {
+                self.load(id)?
+                    .ok_or_else(|| invalid("profile directory has no manifest"))?;
+                fs::remove_dir_all(dir)?;
+            }
             Ok(_) => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
@@ -504,45 +518,42 @@ impl ProfileStore {
 /// Encode a profile's enabled, shareable mods into a lobby manifest.
 /// Mod versions, release assets, and LevelImposter maps are preserved exactly.
 pub fn to_manifest(profile: &ProfileRecord) -> LobbyManifest {
-    let levelimposter_enabled = profile.mods.iter().any(|installed| {
-        installed.enabled
-            && (installed
-                .package_id
-                .eq_ignore_ascii_case("DigiWorm0/LevelImposter")
-                || installed
-                    .repo
-                    .as_deref()
-                    .is_some_and(|repo| repo.eq_ignore_ascii_case("DigiWorm0/LevelImposter")))
+    let shared = profile.mods.iter().filter(|installed| {
+        installed.enabled && !installed.personal && installed.source != ModSource::File
     });
-    let town_of_us_enabled = profile.mods.iter().any(|installed| {
-        installed.enabled
-            && (installed.package_id.eq_ignore_ascii_case(TOU_PACKAGE_ID)
-                || installed
-                    .repo
-                    .as_deref()
-                    .is_some_and(|repo| repo.eq_ignore_ascii_case(TOU_PACKAGE_ID)))
+    let levelimposter_enabled = shared.clone().any(|installed| {
+        installed
+            .package_id
+            .eq_ignore_ascii_case("DigiWorm0/LevelImposter")
+            || installed
+                .repo
+                .as_deref()
+                .is_some_and(|repo| repo.eq_ignore_ascii_case("DigiWorm0/LevelImposter"))
+    });
+    let town_of_us_enabled = shared.clone().any(|installed| {
+        installed.package_id.eq_ignore_ascii_case(TOU_PACKAGE_ID)
+            || installed
+                .repo
+                .as_deref()
+                .is_some_and(|repo| repo.eq_ignore_ascii_case(TOU_PACKAGE_ID))
     });
     LobbyManifest {
         v: 1,
         name: Some(profile.name.clone()),
         platform: None,
         game_build: None,
-        mods: profile
-            .mods
-            .iter()
+        mods: shared
             .filter(|m| {
-                m.enabled
-                    && m.source != ModSource::File
-                    && !(town_of_us_enabled
-                        && TOU_BUNDLED_PACKAGE_IDS.iter().any(|bundled| {
-                            m.package_id.eq_ignore_ascii_case(bundled)
-                                || m.repo
-                                    .as_deref()
-                                    .is_some_and(|repo| repo.eq_ignore_ascii_case(bundled))
-                        }))
+                !(town_of_us_enabled
+                    && TOU_BUNDLED_PACKAGE_IDS.iter().any(|bundled| {
+                        m.package_id.eq_ignore_ascii_case(bundled)
+                            || m.repo
+                                .as_deref()
+                                .is_some_and(|repo| repo.eq_ignore_ascii_case(bundled))
+                    }))
             })
             .map(|m| ManifestMod {
-                id: m.package_id.clone(),
+                id: m.repo.as_ref().unwrap_or(&m.package_id).clone(),
                 v: m.version.clone(),
                 asset: m.asset.clone(),
             })
@@ -593,6 +604,7 @@ fn publish_plugin<R: Read>(
     id: &str,
     name: &str,
     mut reader: R,
+    expected: u64,
 ) -> io::Result<PathBuf> {
     validate_dll_name(name)?;
     let plugins = checked_plugins_dir(profiles_root, id, true)?;
@@ -602,11 +614,16 @@ fn publish_plugin<R: Read>(
     let tmp = unique_sibling(&destination, "install")?;
     let result = (|| {
         let mut output = OpenOptions::new().create_new(true).write(true).open(&tmp)?;
-        let written = io::copy(&mut reader.by_ref().take(MAX_PLUGIN_BYTES + 1), &mut output)?;
-        if written == 0 || written > MAX_PLUGIN_BYTES {
+        if expected == 0 || expected > MAX_PLUGIN_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "plugin DLL is empty or exceeds the expanded-size limit",
+            ));
+        }
+        if io::copy(&mut reader.by_ref().take(expected + 1), &mut output)? != expected {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "plugin DLL size changed during installation",
             ));
         }
         output.sync_all()?;
@@ -621,6 +638,24 @@ fn publish_plugin<R: Read>(
     result
 }
 
+pub fn plugin_sha256(profiles_root: &Path, profile_id: &str, file: &str) -> io::Result<String> {
+    validate_dll_name(file)?;
+    let plugins = checked_plugins_dir(profiles_root, profile_id, false)?;
+    reject_case_collision(&plugins, file)?;
+    let path = plugins.join(file);
+    let metadata = fs::symlink_metadata(&path)?;
+    if is_reparse(&metadata)
+        || !metadata.is_file()
+        || metadata.len() == 0
+        || metadata.len() > MAX_PLUGIN_BYTES
+    {
+        return Err(invalid("installed plugin is not a valid regular DLL file"));
+    }
+    crate::loader::regular_file_digest(&path)?
+        .map(crate::loader::digest_hex)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "installed plugin disappeared"))
+}
+
 /// Copy a bare mod DLL into a profile's plugins directory. Returns the path.
 pub fn install_plugin_dll(profiles_root: &Path, id: &str, dll_src: &Path) -> io::Result<PathBuf> {
     reject_reparse(dll_src)?;
@@ -632,7 +667,13 @@ pub fn install_plugin_dll(profiles_root: &Path, id: &str, dll_src: &Path) -> io:
         .file_name()
         .and_then(|n| n.to_str())
         .ok_or_else(|| invalid("source has no portable file name"))?;
-    publish_plugin(profiles_root, id, name, File::open(dll_src)?)
+    publish_plugin(
+        profiles_root,
+        id,
+        name,
+        File::open(dll_src)?,
+        metadata.len(),
+    )
 }
 
 /// Write downloaded plugin bytes into a profile's plugins directory atomically.
@@ -642,7 +683,13 @@ pub fn install_plugin_bytes(
     file_name: &str,
     bytes: &[u8],
 ) -> io::Result<PathBuf> {
-    publish_plugin(profiles_root, id, file_name, Cursor::new(bytes))
+    publish_plugin(
+        profiles_root,
+        id,
+        file_name,
+        Cursor::new(bytes),
+        bytes.len() as u64,
+    )
 }
 
 /// Extract one catalog-declared DLL from a release ZIP without materializing
@@ -676,10 +723,11 @@ pub fn install_plugin_zip_bytes(
                 "plugin ZIP contains an overlong path",
             ));
         }
-        let basename = entry_name.rsplit('/').next().unwrap_or_default();
+        let basename = entry_name.rsplit(['/', '\\']).next().unwrap_or_default();
         if !basename.eq_ignore_ascii_case(dll_name) {
             continue;
         }
+        crate::loader::normalized_zip_path(entry_name)?;
         if entry.is_dir() || entry.enclosed_name().is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -718,28 +766,22 @@ pub fn install_plugin_zip_bytes(
     let entry = archive
         .by_index(index)
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    publish_plugin(profiles_root, id, dll_name, entry)
+    let expected = entry.size();
+    publish_plugin(profiles_root, id, dll_name, entry, expected)
 }
 
 fn valid_tou_bundle_name(name: &str) -> bool {
     !name.is_empty()
         && name.len() <= MAX_DLL_NAME_BYTES
         && name.is_ascii()
-        && !name.bytes().any(|byte| byte < 0x20 || byte == 0x7f)
+        && !name.chars().any(|c| {
+            c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+        })
         && !name.ends_with(['.', ' '])
         && !is_windows_device_name(name)
 }
 
-fn tou_bundle_relative(entry: &zip::read::ZipFile<'_>) -> io::Result<Option<PathBuf>> {
-    if entry.is_dir() {
-        return Ok(None);
-    }
-    let enclosed = entry.enclosed_name().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Town of Us ZIP contains an unsafe path",
-        )
-    })?;
+fn tou_bundle_relative(enclosed: &Path) -> io::Result<Option<PathBuf>> {
     let components: Vec<_> = enclosed
         .components()
         .filter_map(|component| match component {
@@ -764,14 +806,7 @@ fn tou_bundle_relative(entry: &zip::read::ZipFile<'_>) -> io::Result<Option<Path
             "Town of Us ZIP contains a non-portable package filename",
         ));
     }
-    let lower = name.to_ascii_lowercase();
-    let selected = if directory.eq_ignore_ascii_case("plugins") {
-        lower.ends_with(".dll") || lower.ends_with(".bundle") || lower.ends_with(".catalog")
-    } else if directory.eq_ignore_ascii_case("config") {
-        lower.ends_with(".cfg") && !lower.eq("bepinex.cfg")
-    } else {
-        false
-    };
+    let selected = tou_bundle_file(directory, name);
     Ok(selected.then(|| {
         PathBuf::from(if directory.eq_ignore_ascii_case("plugins") {
             "plugins"
@@ -780,6 +815,23 @@ fn tou_bundle_relative(entry: &zip::read::ZipFile<'_>) -> io::Result<Option<Path
         })
         .join(name)
     }))
+}
+
+fn tou_bundle_file(directory: &str, name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    (directory.eq_ignore_ascii_case("plugins")
+        && (lower.ends_with(".dll") || lower.ends_with(".bundle") || lower.ends_with(".catalog")))
+        || (directory.eq_ignore_ascii_case("config")
+            && lower.ends_with(".cfg")
+            && lower != "bepinex.cfg")
+}
+
+pub fn tou_package_config_name(path: &str) -> Option<&str> {
+    let (directory, name) = path.rsplit_once('/')?;
+    (directory.eq_ignore_ascii_case("BepInEx/config")
+        && valid_tou_bundle_name(name)
+        && tou_bundle_file("config", name))
+    .then_some(name)
 }
 
 fn validate_tou_relative(relative: &Path) -> io::Result<()> {
@@ -795,7 +847,10 @@ fn validate_tou_relative(relative: &Path) -> io::Result<()> {
     }
     let directory = components[0].as_os_str().to_str().unwrap_or_default();
     let name = components[1].as_os_str().to_str().unwrap_or_default();
-    if !matches!(directory, "plugins" | "config") || !valid_tou_bundle_name(name) {
+    if !matches!(directory, "plugins" | "config")
+        || !valid_tou_bundle_name(name)
+        || !tou_bundle_file(directory, name)
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "Town of Us bundle manifest contains an invalid file",
@@ -819,12 +874,12 @@ fn checked_profile_bepinex_dir(
     Ok(bepinex)
 }
 
-fn read_tou_bundle_manifest(bepinex: &Path) -> io::Result<Vec<PathBuf>> {
+fn read_tou_bundle_manifest(bepinex: &Path) -> io::Result<(Vec<PathBuf>, Option<[u8; 32]>)> {
     let marker = bepinex.join(TOU_BUNDLE_MARKER);
     reject_reparse(&marker)?;
     let metadata = match fs::metadata(&marker) {
         Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok((Vec::new(), None)),
         Err(error) => return Err(error),
     };
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_PROFILE_JSON_BYTES {
@@ -842,7 +897,7 @@ fn read_tou_bundle_manifest(bepinex: &Path) -> io::Result<Vec<PathBuf>> {
         ));
     }
     let mut seen = HashSet::new();
-    manifest
+    let files = manifest
         .files
         .into_iter()
         .map(|name| {
@@ -860,53 +915,112 @@ fn read_tou_bundle_manifest(bepinex: &Path) -> io::Result<Vec<PathBuf>> {
             }
             Ok(relative)
         })
-        .collect()
+        .collect::<io::Result<Vec<_>>>()?;
+    Ok((files, manifest.archive_sha256))
+}
+
+pub fn tou_bundle_matches_archive(
+    profiles_root: &Path,
+    id: &str,
+    bytes: &[u8],
+) -> io::Result<bool> {
+    let bepinex = checked_profile_bepinex_dir(profiles_root, id, false)?;
+    let (_, expected) = read_tou_bundle_manifest(&bepinex)?;
+    Ok(expected.is_some_and(|hash| hash == <[u8; 32]>::from(Sha256::digest(bytes))))
 }
 
 /// Return the profile-relative files owned by the complete Town of Us release.
 pub fn tou_bundle_files(profiles_root: &Path, id: &str) -> io::Result<Vec<PathBuf>> {
     let bepinex = checked_profile_bepinex_dir(profiles_root, id, false)?;
-    read_tou_bundle_manifest(&bepinex)
+    read_tou_bundle_manifest(&bepinex).map(|(files, _)| files)
+}
+
+pub fn tou_bundle_config_names(bepinex: &Path) -> io::Result<HashSet<String>> {
+    reject_reparse(bepinex)?;
+    let (files, _) = read_tou_bundle_manifest(bepinex)?;
+    Ok(files
+        .iter()
+        .filter_map(|file| file.strip_prefix("config").ok())
+        .map(|name| name.to_string_lossy().to_ascii_lowercase())
+        .collect())
+}
+
+fn publish_tou_bundle(bepinex: &Path, stage: &Path, incoming: &[PathBuf]) -> io::Result<()> {
+    let (mut targets, _) = read_tou_bundle_manifest(bepinex)?;
+    for folder in ["plugins", "config"] {
+        reject_reparse(&bepinex.join(folder))?;
+    }
+    for relative in &mut targets {
+        let path = bepinex.join(&*relative);
+        if path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
+        {
+            let disabled = path.with_file_name(format!(
+                "{}.disabled",
+                path.file_name().unwrap().to_string_lossy()
+            ));
+            reject_reparse(&disabled)?;
+            if disabled.try_exists()? {
+                if path.try_exists()? {
+                    return Err(invalid("both enabled and disabled package plugins exist"));
+                }
+                relative.set_file_name(disabled.file_name().unwrap());
+            }
+        }
+    }
+    for relative in incoming {
+        let path = bepinex.join(relative);
+        let parent = path.parent().unwrap();
+        let name = path.file_name().unwrap().to_str().unwrap();
+        if parent.try_exists()? {
+            reject_case_collision(parent, name)?;
+        }
+        let mut candidates = vec![relative.clone()];
+        if name.to_ascii_lowercase().ends_with(".dll") {
+            let disabled = format!("{name}.disabled");
+            if parent.try_exists()? {
+                reject_case_collision(parent, &disabled)?;
+            }
+            candidates.push(relative.with_file_name(disabled));
+        }
+        for candidate in candidates {
+            let destination = bepinex.join(&candidate);
+            reject_reparse(&destination)?;
+            if destination.try_exists()? && !targets.contains(&candidate) {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "Town of Us package would overwrite an unowned file {}",
+                        candidate.display()
+                    ),
+                ));
+            }
+        }
+    }
+    targets.extend_from_slice(incoming);
+    targets.sort();
+    targets.dedup();
+    let marker = Path::new(TOU_BUNDLE_MARKER);
+    targets.push(marker.to_path_buf());
+    let backup = unique_sibling(&bepinex.join(marker), "backup")?;
+    crate::loader::commit_staged_files_with_sentinel(
+        stage,
+        bepinex,
+        &backup,
+        &targets,
+        &[],
+        Some(marker),
+        |source, destination| fs::rename(source, destination),
+    )
 }
 
 /// Remove every file owned by a previously installed Town of Us release bundle.
 pub fn remove_tou_bundle(profiles_root: &Path, id: &str) -> io::Result<()> {
     let bepinex = checked_profile_bepinex_dir(profiles_root, id, false)?;
-    for relative in read_tou_bundle_manifest(&bepinex)? {
-        let target = bepinex.join(&relative);
-        reject_reparse(&target)?;
-        match fs::remove_file(&target) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        if relative
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| extension.eq_ignore_ascii_case("dll"))
-        {
-            let disabled = target.with_file_name(format!(
-                "{}.disabled",
-                target
-                    .file_name()
-                    .and_then(|name| name.to_str())
-                    .unwrap_or_default()
-            ));
-            reject_reparse(&disabled)?;
-            match fs::remove_file(disabled) {
-                Ok(()) => {}
-                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error),
-            }
-        }
-    }
-    let marker = bepinex.join(TOU_BUNDLE_MARKER);
-    reject_reparse(&marker)?;
-    match fs::remove_file(marker) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
+    let stage = unique_sibling(&bepinex.join(TOU_BUNDLE_MARKER), "remove")?;
+    publish_tou_bundle(&bepinex, &stage, &[])
 }
 
 /// Extract the complete, bounded Town of Us plugin/config payload into a
@@ -925,6 +1039,7 @@ pub fn install_tou_bundle_zip_bytes(
             "Town of Us ZIP is empty or has too many entries",
         ));
     }
+    let layout = crate::loader::ZipLayout::town_of_us(&archive)?;
     let mut selected = Vec::new();
     let mut archive_names = HashSet::new();
     let mut total_bytes = 0_u64;
@@ -932,22 +1047,10 @@ pub fn install_tou_bundle_zip_bytes(
         let entry = archive
             .by_index(index)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        if entry.name().len() > MAX_PLUGIN_ARCHIVE_PATH_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Town of Us ZIP contains an overlong path",
-            ));
-        }
-        if entry
-            .unix_mode()
-            .is_some_and(|mode| mode & 0o170000 == 0o120000)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Town of Us ZIP contains a symbolic link",
-            ));
-        }
-        let Some(relative) = tou_bundle_relative(&entry)? else {
+        let Some((path, false)) = layout.entry_path(&entry)? else {
+            continue;
+        };
+        let Some(relative) = tou_bundle_relative(&path)? else {
             continue;
         };
         if entry.size() == 0 || entry.size() > MAX_PLUGIN_BYTES {
@@ -980,52 +1083,17 @@ pub fn install_tou_bundle_zip_bytes(
         }
         if TOU_RUNTIME_PLUGIN_FILES
             .iter()
+            .chain(crate::tou_cosmetics::MODERN_PACKAGE_FILES)
             .any(|runtime_file| folded.eq_ignore_ascii_case(runtime_file))
         {
             continue;
         }
         selected.push((index, relative, entry.size()));
     }
-    for required in TOU_REQUIRED_FILES {
-        if !archive_names.contains(&required.to_ascii_lowercase()) {
-            return Err(io::Error::new(
-                io::ErrorKind::NotFound,
-                format!("Town of Us ZIP is missing required file {required}"),
-            ));
-        }
-    }
-
+    crate::tou_cosmetics::validate_package_files(|name| {
+        archive_names.contains(&name.to_ascii_lowercase())
+    })?;
     let bepinex = checked_profile_bepinex_dir(profiles_root, id, true)?;
-    let old_files = read_tou_bundle_manifest(&bepinex)?;
-    let old_names: HashSet<String> = old_files
-        .iter()
-        .map(|path| {
-            path.to_string_lossy()
-                .replace('\\', "/")
-                .to_ascii_lowercase()
-        })
-        .collect();
-    for (_, relative, _) in &selected {
-        let destination = bepinex.join(relative);
-        reject_reparse(&destination)?;
-        if destination.exists()
-            && !old_names.contains(
-                &relative
-                    .to_string_lossy()
-                    .replace('\\', "/")
-                    .to_ascii_lowercase(),
-            )
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::AlreadyExists,
-                format!(
-                    "Town of Us package would overwrite an unowned file {}",
-                    relative.display()
-                ),
-            ));
-        }
-    }
-
     let stage = unique_sibling(&bepinex.join(".perfectsync-tou-mira"), "install")?;
     fs::create_dir(&stage)?;
     let result = (|| {
@@ -1051,33 +1119,24 @@ pub fn install_tou_bundle_zip_bytes(
             }
             output.sync_all()?;
         }
-        remove_tou_bundle(profiles_root, id)?;
-        for (_, relative, _) in &selected {
-            let destination = bepinex.join(relative);
-            let parent = destination
-                .parent()
-                .ok_or_else(|| invalid("Town of Us destination has no parent"))?;
-            fs::create_dir_all(parent)?;
-            reject_reparse(&destination)?;
-            atomic_replace(&stage.join(relative), &destination)?;
-        }
-        let files: Vec<String> = selected
-            .iter()
-            .map(|(_, relative, _)| relative.to_string_lossy().replace('\\', "/"))
+        let incoming: Vec<_> = selected
+            .into_iter()
+            .map(|(_, relative, _)| relative)
             .collect();
-        let marker_bytes = serde_json::to_vec(&TouBundleManifest { files })
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        let marker = bepinex.join(TOU_BUNDLE_MARKER);
-        let temporary = unique_sibling(&marker, "write")?;
-        let mut output = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary)?;
+        let files: Vec<String> = incoming
+            .iter()
+            .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+            .collect();
+        let marker_bytes = serde_json::to_vec(&TouBundleManifest {
+            files,
+            archive_sha256: Some(Sha256::digest(bytes).into()),
+        })
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let mut output = File::create(stage.join(TOU_BUNDLE_MARKER))?;
         output.write_all(&marker_bytes)?;
         output.sync_all()?;
         drop(output);
-        atomic_replace(&temporary, &marker)?;
-        sync_parent(&bepinex)?;
+        publish_tou_bundle(&bepinex, &stage, &incoming)?;
         Ok(TOU_ROOT_DLL.to_string())
     })();
     let _ = fs::remove_dir_all(&stage);
@@ -1088,16 +1147,15 @@ pub fn install_tou_bundle_zip_bytes(
 pub fn remove_plugin(profiles_root: &Path, id: &str, file_name: &str) -> io::Result<()> {
     validate_dll_name(file_name)?;
     let plugins = checked_plugins_dir(profiles_root, id, false)?;
-    for candidate in [
-        plugins.join(file_name),
-        plugins.join(format!("{file_name}.disabled")),
-    ] {
-        reject_reparse(&candidate)?;
-        match fs::remove_file(&candidate) {
-            Ok(()) => {}
-            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e),
-        }
+    let active = plugins.join(file_name);
+    let disabled = plugins.join(format!("{file_name}.disabled"));
+    reject_reparse(&active)?;
+    reject_reparse(&disabled)?;
+    match (active.try_exists()?, disabled.try_exists()?) {
+        (true, true) => return Err(invalid("both enabled and disabled plugin files exist")),
+        (true, false) => fs::remove_file(active)?,
+        (false, true) => fs::remove_file(disabled)?,
+        (false, false) => {}
     }
     Ok(())
 }
@@ -1186,7 +1244,10 @@ mod tests {
                 source: ModSource::Github,
                 tags: vec![ModTag::Role, ModTag::AllClient],
                 managed: false,
+                personal: false,
                 update: None,
+                update_asset: None,
+                plugin_sha256: None,
                 file: Some("TownOfUsMira.dll".into()),
                 asset: Some("TownOfUsMira.zip".into()),
             }],
@@ -1276,6 +1337,24 @@ mod tests {
     }
 
     #[test]
+    fn failed_first_save_and_delete_leave_unowned_files_alone() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ProfileStore::new(tmp.path());
+        let profile = sample_profile();
+        let sentinel = tmp.path().join(&profile.id).join("personal.txt");
+        let error = store
+            .save_with_publisher(&profile, |_, _| {
+                fs::write(&sentinel, b"keep")?;
+                Err(io::ErrorKind::PermissionDenied.into())
+            })
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read(&sentinel).unwrap(), b"keep");
+        assert!(store.delete(&profile.id).is_err());
+        assert_eq!(fs::read(sentinel).unwrap(), b"keep");
+    }
+
+    #[test]
     fn failed_update_preserves_the_existing_profile_and_directory() {
         let tmp = tempfile::tempdir().unwrap();
         let store = ProfileStore::new(tmp.path());
@@ -1289,20 +1368,23 @@ mod tests {
 
         let mut update = old_profile.clone();
         update.name = "replacement".into();
-        let error = store
-            .save_with_publisher(&update, |_, _| {
-                Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "injected publication failure",
-                ))
-            })
-            .unwrap_err();
-
-        assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
-        assert!(profile_dir.is_dir());
-        assert_eq!(fs::read(manifest).unwrap(), old_manifest);
+        for failure in [io::ErrorKind::PermissionDenied, io::ErrorKind::StorageFull] {
+            let error = store
+                .save_with_publisher(&update, |_, _| Err(failure.into()))
+                .unwrap_err();
+            assert_eq!(error.kind(), failure);
+            assert!(profile_dir.is_dir());
+            assert_eq!(fs::read(&manifest).unwrap(), old_manifest);
+            assert_eq!(fs::read(&marker).unwrap(), b"existing profile data");
+            let reopened = ProfileStore::new(tmp.path());
+            assert_eq!(
+                reopened.load(&old_profile.id).unwrap().as_ref(),
+                Some(&old_profile)
+            );
+        }
+        store.save(&update).unwrap();
+        assert_eq!(store.load(&update.id).unwrap(), Some(update));
         assert_eq!(fs::read(marker).unwrap(), b"existing profile data");
-        assert_eq!(store.load(&old_profile.id).unwrap(), Some(old_profile));
     }
 
     #[test]
@@ -1339,7 +1421,10 @@ mod tests {
             source: ModSource::Github,
             tags: vec![],
             managed: false,
+            personal: false,
             update: None,
+            update_asset: None,
+            plugin_sha256: None,
             file: None,
             asset: None,
         });
@@ -1356,6 +1441,34 @@ mod tests {
     }
 
     #[test]
+    fn personal_additions_survive_restart_without_changing_shared_requirements() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = ProfileStore::new(tmp.path());
+        let mut profile = sample_profile();
+        profile.mods[0].personal = true;
+        let mut maps = profile.mods[0].clone();
+        maps.package_id = "DigiWorm0/LevelImposter".into();
+        maps.repo = Some(maps.package_id.clone());
+        maps.file = Some("LevelImposter.dll".into());
+        profile.mods.push(maps);
+        profile
+            .levelimposter_maps
+            .push("0ed1f569-eaf5-4ef6-b91c-f41ad78d4018".into());
+        let mut shared = profile.mods[0].clone();
+        shared.package_id = "NuclearPowered/Reactor".into();
+        shared.repo = Some(shared.package_id.clone());
+        shared.file = Some("Reactor.dll".into());
+        shared.personal = false;
+        profile.mods.push(shared);
+        store.save(&profile).unwrap();
+        let persisted = store.load(&profile.id).unwrap().unwrap();
+        let manifest = to_manifest(&persisted);
+        assert_eq!(manifest.mods.len(), 1);
+        assert_eq!(manifest.mods[0].id, "NuclearPowered/Reactor");
+        assert!(manifest.levelimposter_maps.is_empty());
+    }
+
+    #[test]
     fn to_manifest_keeps_town_of_us_bundle_dependencies_atomic() {
         let mut p = sample_profile();
         p.mods.push(InstalledMod {
@@ -1368,7 +1481,10 @@ mod tests {
             source: ModSource::Github,
             tags: vec![ModTag::Library],
             managed: true,
+            personal: false,
             update: None,
+            update_asset: None,
+            plugin_sha256: None,
             file: Some("Reactor.dll".into()),
             asset: Some("Reactor.dll".into()),
         });
@@ -1398,7 +1514,10 @@ mod tests {
             source: ModSource::Github,
             tags: vec![ModTag::Map],
             managed: false,
+            personal: false,
             update: None,
+            update_asset: None,
+            plugin_sha256: None,
             file: Some("LevelImposter.dll".into()),
             asset: Some("LevelImposter.dll".into()),
         });
@@ -1431,6 +1550,7 @@ mod tests {
     fn tou_profile_zip(identity: u8, include_legacy: bool) -> Vec<u8> {
         let mut entries = TOU_REQUIRED_FILES
             .iter()
+            .chain(crate::tou_cosmetics::LEGACY_PACKAGE_FILES)
             .map(|relative| (format!("Release/BepInEx/{relative}"), vec![identity]))
             .collect::<Vec<_>>();
         entries.push(("Release/BepInEx/config/BepInEx.cfg".into(), vec![identity]));
@@ -1452,6 +1572,22 @@ mod tests {
             archive.finish().unwrap();
         }
         bytes.into_inner()
+    }
+
+    #[test]
+    fn cached_bundle_must_match_the_exact_approved_archive() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let zip = tou_profile_zip(b'1', false);
+        assert!(!tou_bundle_matches_archive(root, "p1", &zip).unwrap());
+        install_tou_bundle_zip_bytes(root, "p1", &zip).unwrap();
+        assert!(tou_bundle_matches_archive(root, "p1", &zip).unwrap());
+        assert!(!tou_bundle_matches_archive(root, "p1", &tou_profile_zip(b'2', false)).unwrap());
+        let marker = root.join("p1/BepInEx").join(TOU_BUNDLE_MARKER);
+        fs::write(&marker, br#"{"files":["plugins/TownOfUsMira.dll"]}"#).unwrap();
+        assert!(!tou_bundle_matches_archive(root, "p1", &zip).unwrap());
+        fs::write(&marker, br#"{"files":[],"extra":true}"#).unwrap();
+        assert!(tou_bundle_matches_archive(root, "p1", &zip).is_err());
     }
 
     #[test]
@@ -1522,6 +1658,68 @@ mod tests {
 
         remove_tou_bundle(tmp.path(), "p1").unwrap();
         assert!(!config.exists());
+
+        fs::write(&config, b"personal config").unwrap();
+        let error = install_tou_bundle_zip_bytes(tmp.path(), "p1", &tou_profile_zip(b'2', false))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&config).unwrap(), b"personal config");
+    }
+
+    #[test]
+    fn package_collision_preserves_disabled_plugin_and_prior_release() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        install_tou_bundle_zip_bytes(root, "p1", &tou_profile_zip(b'1', false)).unwrap();
+        let plugins = loader::profile_plugins_dir(root, "p1");
+        let disabled = plugins.join("LegacyBundled.dll.disabled");
+        fs::write(&disabled, b"personal").unwrap();
+        assert!(install_tou_bundle_zip_bytes(root, "p1", &tou_profile_zip(b'2', true)).is_err());
+        assert_eq!(fs::read(plugins.join(TOU_ROOT_DLL)).unwrap(), b"1");
+        remove_tou_bundle(root, "p1").unwrap();
+        assert_eq!(fs::read(disabled).unwrap(), b"personal");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn package_removal_refuses_redirected_config_before_removing_plugins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        install_tou_bundle_zip_bytes(root, "p1", &tou_profile_zip(b'1', false)).unwrap();
+        let config = root.join("p1/BepInEx/config");
+        let external = root.join("external");
+        fs::rename(&config, &external).unwrap();
+        std::os::unix::fs::symlink(&external, &config).unwrap();
+        assert!(remove_tou_bundle(root, "p1").is_err());
+        assert_eq!(
+            fs::read(external.join("at.duikbo.regioninstall.cfg")).unwrap(),
+            b"1"
+        );
+        assert_eq!(
+            fs::read(root.join("p1/BepInEx/plugins/TownOfUsMira.dll")).unwrap(),
+            b"1"
+        );
+    }
+
+    #[test]
+    fn plugin_zip_rejects_aliases_and_size_mismatch_before_replacement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let installed = install_plugin_bytes(root, "p1", "Mod.dll", b"old").unwrap();
+        let mut wrong_size = plugin_zip(&[("Mod.dll", b"replacement")]);
+        let central = wrong_size
+            .windows(4)
+            .position(|b| b == b"PK\x01\x02")
+            .unwrap();
+        wrong_size[central + 24] = 1;
+        for zip in [
+            plugin_zip(&[("x/../Mod.dll", b"new")]),
+            plugin_zip(&[("Mod.dll", b"new"), ("dir\\Mod.dll", b"other")]),
+            wrong_size,
+        ] {
+            assert!(install_plugin_zip_bytes(root, "p1", "Mod.dll", &zip).is_err());
+            assert_eq!(fs::read(&installed).unwrap(), b"old");
+        }
     }
 
     #[test]
@@ -1561,6 +1759,32 @@ mod tests {
     }
 
     #[test]
+    fn sharing_preserves_installed_repository_even_without_the_host_catalog() {
+        let mut profile = sample_profile();
+        for (id, repo) in [
+            ("Canonical/Mod", "Alias/Repository"),
+            (
+                "rewalo/TownOfUsMiraRolesExtension",
+                "rewalo/TownOfUsMiraUnleashed",
+            ),
+            ("raspberrygitq/AleLuduMod", "raspberrygitq/Populoused"),
+        ] {
+            let installed = &mut profile.mods[0];
+            installed.source = ModSource::Catalog;
+            installed.package_id = id.into();
+            installed.repo = Some(repo.into());
+            installed.asset = Some("Release.dll".into());
+            let code = crate::codec::encode(&to_manifest(&profile)).unwrap();
+            let decoded = crate::codec::decode(&code).unwrap();
+            assert_eq!(decoded.mods[0].id, repo);
+            assert_eq!(decoded.mods[0].v, "1.6.3");
+            assert_eq!(decoded.mods[0].asset.as_deref(), Some("Release.dll"));
+        }
+        profile.mods[0].repo = None;
+        assert_eq!(to_manifest(&profile).mods[0].id, profile.mods[0].package_id);
+    }
+
+    #[test]
     fn to_manifest_keeps_custom_github_release_and_asset() {
         // A mod not in the catalog still retains the exact installed GitHub release.
         let p = ProfileRecord {
@@ -1579,7 +1803,10 @@ mod tests {
                 source: ModSource::Github,
                 tags: vec![],
                 managed: false,
+                personal: false,
                 update: None,
+                update_asset: None,
+                plugin_sha256: None,
                 file: Some("CoolMod.dll".into()),
                 asset: Some("CoolMod.dll".into()),
             }],
@@ -1621,6 +1848,88 @@ mod tests {
         set_plugin_enabled(tmp.path(), "p1", "Mod.dll", true).unwrap();
         assert!(plugins.join("Mod.dll").exists());
         assert!(!plugins.join("Mod.dll.disabled").exists());
+    }
+
+    #[test]
+    fn removal_refuses_ambiguous_enabled_and_disabled_copies() {
+        let tmp = tempfile::tempdir().unwrap();
+        let active = install_plugin_bytes(tmp.path(), "p1", "Mod.dll", b"old").unwrap();
+        let disabled = active.with_file_name("Mod.dll.disabled");
+        fs::write(&disabled, b"personal").unwrap();
+        assert!(remove_plugin(tmp.path(), "p1", "Mod.dll").is_err());
+        assert_eq!(fs::read(active).unwrap(), b"old");
+        assert_eq!(fs::read(disabled).unwrap(), b"personal");
+    }
+
+    #[test]
+    fn changed_approved_dll_is_not_published_even_when_length_matches() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("profiles");
+        let game = tmp.path().join("game");
+        let store = ProfileStore::new(&root);
+        let mut profile = sample_profile();
+        let id = &profile.id;
+        let active = install_plugin_bytes(&root, id, TOU_ROOT_DLL, b"first").unwrap();
+        profile.mods[0].plugin_sha256 = Some(plugin_sha256(&root, id, TOU_ROOT_DLL).unwrap());
+        store.save(&profile).unwrap();
+        loader::sync_profile_plugins(&root, id, &game).unwrap();
+        fs::write(active, b"other").unwrap();
+        assert_eq!(
+            loader::sync_profile_plugins(&root, id, &game)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::InvalidData
+        );
+        assert!(loader::profile_plugins_are_current(&root, id, &game, &[]).is_err());
+        assert_eq!(
+            fs::read(game.join("BepInEx/plugins").join(TOU_ROOT_DLL)).unwrap(),
+            b"first"
+        );
+    }
+
+    #[test]
+    fn only_enabled_profile_dlls_reach_the_workspace_and_cache() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("profiles");
+        let game = tmp.path().join("game");
+        let store = ProfileStore::new(&root);
+        let mut profile = sample_profile();
+        profile.mods[0].package_id = "owner/Mod".into();
+        profile.mods[0].repo = None;
+        profile.mods[0].file = Some("Mod.dll".into());
+        let id = &profile.id;
+        store.save(&profile).unwrap();
+        let personal = install_plugin_bytes(&root, id, "Extra.dll", b"personal").unwrap();
+        let active = install_plugin_bytes(&root, id, "Mod.dll", b"first").unwrap();
+        let plugins = game.join("BepInEx/plugins");
+        let installed = plugins.join("Mod.dll");
+        loader::sync_profile_plugins(&root, id, &game).unwrap();
+        assert_eq!(fs::read(&installed).unwrap(), b"first");
+        assert!(!plugins.join("Extra.dll").exists());
+        assert!(loader::profile_plugins_are_current(&root, id, &game, &[]).unwrap());
+
+        fs::create_dir(plugins.join("nested")).unwrap();
+        let extra = plugins.join("nested/Extra.dll");
+        fs::write(&extra, b"unknown").unwrap();
+        assert!(!loader::profile_plugins_are_current(&root, id, &game, &[]).unwrap());
+        fs::remove_file(extra).unwrap();
+
+        fs::remove_file(&active).unwrap();
+        assert!(loader::sync_profile_plugins(&root, id, &game).is_err());
+        assert_eq!(fs::read(&installed).unwrap(), b"first");
+        install_plugin_bytes(&root, id, "Mod.dll", b"other").unwrap();
+        assert!(!loader::profile_plugins_are_current(&root, id, &game, &[]).unwrap());
+        loader::sync_profile_plugins(&root, id, &game).unwrap();
+        loader::sync_profile_plugins(&root, id, &game).unwrap();
+        assert_eq!(fs::read(&installed).unwrap(), b"other");
+
+        profile.mods[0].enabled = false;
+        store.save(&profile).unwrap();
+        assert!(!loader::profile_plugins_are_current(&root, id, &game, &[]).unwrap());
+        loader::sync_profile_plugins(&root, id, &game).unwrap();
+        assert!(!installed.exists());
+        assert_eq!(fs::read(&active).unwrap(), b"other");
+        assert_eq!(fs::read(personal).unwrap(), b"personal");
     }
 
     #[test]

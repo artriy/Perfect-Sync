@@ -8,10 +8,11 @@
 //! `<game>/BepInEx`. Profiles are kept outside the game dir and their plugins
 //! are copied in on launch (instant switch, vanilla stays clean when removed).
 
+use crate::types::Runtime;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -63,6 +64,11 @@ const SPLASH_SCREEN_ORIGINAL: &str =
 const SPLASH_SCREEN_RUNTIME_NAME: &str =
     "BepInEx/patchers/BepInEx.SplashScreen/Among Us.SplashScreen.GUI.exe";
 const SPLASH_SCREEN_CONFIG: &str = "BepInEx.SplashScreen.cfg";
+const THETA_SPLASH_PATCHER: &str =
+    "BepInEx/patchers/ThetaHalo.SplashScreen/SplashScreen.PatcherPlugin.dll";
+const THETA_SPLASH_LOG: &str = "BepInEx/patchers/ThetaHalo.SplashScreen/splash.log";
+const TOU_GC_FIX: &str = "BepInEx/patchers/Il2CppInteropGcFix.dll";
+const TOU_RELEASE_ROOT: &str = "TouMira-x64-Release /";
 const MAX_MANAGED_LEVELIMPOSTER_MAPS: usize = 4_096;
 const MAX_MANAGED_LEVELIMPOSTER_MAP_BYTES: u64 = 256 * 1024 * 1024;
 const MAX_MANAGED_LEVELIMPOSTER_MAP_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
@@ -75,7 +81,7 @@ static SYNC_LOCK: Mutex<()> = Mutex::new(());
 /// IL2CPP preloader, and our marker). A foreign/old install lacking the marker
 /// reads false, so the app reinstalls the current build (auto-heals stale loaders).
 pub fn has_loader(game_dir: &Path) -> bool {
-    is_installed(game_dir) && game_dir.join("BepInEx").join(LOADER_MARKER).is_file()
+    validate_pack_root(game_dir).is_ok() && installed_version(game_dir).is_some()
 }
 
 fn doorstop_patch_record(version: &str, arch: &str) -> io::Result<String> {
@@ -98,9 +104,7 @@ pub fn has_doorstop_patch(game_dir: &Path, version: &str, arch: &str) -> bool {
     let Ok(expected) = doorstop_patch_record(version, arch) else {
         return false;
     };
-    fs::read_to_string(game_dir.join("BepInEx").join(DOORSTOP_PATCH_MARKER))
-        .ok()
-        .is_some_and(|record| record.trim() == expected)
+    loader_record(game_dir, DOORSTOP_PATCH_MARKER).is_some_and(|record| record == expected)
 }
 
 pub fn has_doorstop_patch_marker(game_dir: &Path) -> bool {
@@ -117,7 +121,7 @@ pub fn clear_doorstop_patch_marker(game_dir: &Path) -> io::Result<()> {
     crate::profile::reject_reparse(game_dir)?;
     crate::profile::reject_reparse(&bepinex)?;
     match fs::symlink_metadata(&marker) {
-        Ok(metadata) if metadata.is_file() && !metadata.file_type().is_symlink() => {
+        Ok(metadata) if metadata.is_file() && !crate::profile::is_reparse(&metadata) => {
             fs::remove_file(marker)
         }
         Ok(_) => Err(io::Error::new(
@@ -147,7 +151,18 @@ pub fn is_outdated(installed: Option<&str>, latest: &str) -> bool {
 
 /// The loader build id this app recorded (e.g. "be.764"), if any.
 pub fn installed_version(game_dir: &Path) -> Option<String> {
-    fs::read_to_string(game_dir.join("BepInEx").join(LOADER_MARKER))
+    loader_record(game_dir, LOADER_MARKER)
+}
+
+fn loader_record(game_dir: &Path, name: &str) -> Option<String> {
+    let relative = Path::new("BepInEx").join(name);
+    reject_relative_reparse(game_dir, &relative).ok()?;
+    let path = game_dir.join(relative);
+    let metadata = fs::metadata(&path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_MANAGED_MARKER_BYTES {
+        return None;
+    }
+    fs::read_to_string(path)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
@@ -208,22 +223,6 @@ pub fn ensure_profile_layout(profiles_root: &Path, profile_id: &str) -> io::Resu
     Ok(())
 }
 
-fn windows_device_name(value: &str) -> bool {
-    let stem = value
-        .trim_end_matches(['.', ' '])
-        .split('.')
-        .next()
-        .unwrap_or("")
-        .to_ascii_uppercase();
-    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$")
-        || stem
-            .strip_prefix("COM")
-            .or_else(|| stem.strip_prefix("LPT"))
-            .is_some_and(|number| {
-                matches!(number, "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9")
-            })
-}
-
 fn cache_component(value: &str) -> io::Result<()> {
     let mut components = Path::new(value).components();
     let single =
@@ -233,7 +232,7 @@ fn cache_component(value: &str) -> io::Result<()> {
         || !value.is_ascii()
         || value.ends_with('.')
         || value.ends_with(' ')
-        || windows_device_name(value)
+        || crate::profile::is_windows_device_name(value)
         || !value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b'+'))
@@ -293,6 +292,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let from = entry.path();
+        crate::profile::reject_reparse(&from)?;
         let to = dst.join(entry.file_name());
         let file_type = entry.file_type()?;
         if file_type.is_symlink() {
@@ -320,10 +320,12 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> io::Result<()> {
 
 fn overlay_dir(src: &Path, dst: &Path) -> io::Result<()> {
     crate::profile::reject_reparse(src)?;
+    crate::profile::reject_reparse(dst)?;
     fs::create_dir_all(dst)?;
     for entry in fs::read_dir(src)? {
         let entry = entry?;
         let from = entry.path();
+        crate::profile::reject_reparse(&from)?;
         let to = dst.join(entry.file_name());
         let file_type = entry.file_type()?;
         if file_type.is_symlink() {
@@ -367,6 +369,7 @@ fn validate_pack_root(root: &Path) -> io::Result<()> {
         PathBuf::from("BepInEx").join("core").join(IL2CPP_PRELOADER),
     ];
     for relative in &mandatory {
+        reject_relative_reparse(root, relative)?;
         if !regular_nonempty(&root.join(relative)) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -382,7 +385,7 @@ fn validate_pack_root(root: &Path) -> io::Result<()> {
 
 fn remove_any(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() => Err(io::Error::new(
+        Ok(metadata) if crate::profile::is_reparse(&metadata) => Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "refusing to remove a symlink",
         )),
@@ -519,31 +522,38 @@ fn commit_staged_files_with_sentinel_impl<F>(
 where
     F: FnMut(&Path, &Path) -> io::Result<()>,
 {
+    let mut publication = Vec::with_capacity(targets.len());
+    let mut sentinel = None;
     for relative in targets {
         reject_relative_reparse(destination_root, relative)?;
         let source = stage.join(relative);
-        match fs::symlink_metadata(&source) {
-            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+        let install = match fs::symlink_metadata(&source) {
+            Ok(metadata) if crate::profile::is_reparse(&metadata) || !metadata.is_file() => {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
                     "staged target is not a regular file",
                 ));
             }
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Ok(_) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
             Err(error) => return Err(error),
-        }
+        };
         let destination = destination_root.join(relative);
-        match fs::symlink_metadata(&destination) {
-            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+        let replace = match fs::symlink_metadata(&destination) {
+            Ok(metadata) if crate::profile::is_reparse(&metadata) || !metadata.is_file() => {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
                     "transaction target collides with a non-file",
                 ));
             }
-            Ok(_) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Ok(_) => true,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => false,
             Err(error) => return Err(error),
+        };
+        if policy.sentinel.is_some_and(|marker| marker == relative) {
+            sentinel = Some((relative, install, replace));
+        } else {
+            publication.push((relative, install, replace));
         }
     }
 
@@ -591,24 +601,11 @@ where
 
     let mut moved = Vec::new();
     let mut installed = Vec::new();
-    if let Some(relative) = policy.sentinel {
+    if let Some((relative, _, true)) = sentinel {
         let destination = destination_root.join(relative);
-        if destination.exists() {
-            let saved = backup.join(relative);
-            if let Some(parent) = saved.parent() {
-                if let Err(error) = fs::create_dir_all(parent) {
-                    return Err(commit_error(
-                        error,
-                        stage,
-                        destination_root,
-                        backup,
-                        &installed,
-                        &moved,
-                        &created_dirs,
-                    ));
-                }
-            }
-            if let Err(error) = rename(&destination, &saved) {
+        let saved = backup.join(relative);
+        if let Some(parent) = saved.parent() {
+            if let Err(error) = fs::create_dir_all(parent) {
                 return Err(commit_error(
                     error,
                     stage,
@@ -619,15 +616,23 @@ where
                     &created_dirs,
                 ));
             }
-            moved.push(relative.to_path_buf());
         }
+        if let Err(error) = rename(&destination, &saved) {
+            return Err(commit_error(
+                error,
+                stage,
+                destination_root,
+                backup,
+                &installed,
+                &moved,
+                &created_dirs,
+            ));
+        }
+        moved.push(relative.to_path_buf());
     }
-    for relative in targets {
-        if policy.sentinel.is_some_and(|sentinel| relative == sentinel) {
-            continue;
-        }
+    for (relative, install, replace) in publication {
         let destination = destination_root.join(relative);
-        if destination.exists() {
+        if replace {
             let saved = backup.join(relative);
             if let Some(parent) = saved.parent() {
                 if let Err(error) = fs::create_dir_all(parent) {
@@ -657,7 +662,7 @@ where
         }
 
         let source = stage.join(relative);
-        if source.exists() {
+        if install {
             if let Some(parent) = destination.parent() {
                 if let Err(error) = fs::create_dir_all(parent) {
                     return Err(commit_error(
@@ -685,23 +690,21 @@ where
             installed.push(relative.clone());
         }
     }
-    if let Some(relative) = policy.sentinel {
+    if let Some((relative, true, _)) = sentinel {
         let source = stage.join(relative);
-        if source.exists() {
-            let destination = destination_root.join(relative);
-            if let Err(error) = rename(&source, &destination) {
-                return Err(commit_error(
-                    error,
-                    stage,
-                    destination_root,
-                    backup,
-                    &installed,
-                    &moved,
-                    &created_dirs,
-                ));
-            }
-            installed.push(relative.to_path_buf());
+        let destination = destination_root.join(relative);
+        if let Err(error) = rename(&source, &destination) {
+            return Err(commit_error(
+                error,
+                stage,
+                destination_root,
+                backup,
+                &installed,
+                &moved,
+                &created_dirs,
+            ));
         }
+        installed.push(relative.to_path_buf());
     }
     if policy.cleanup_backup {
         let _ = remove_any(backup);
@@ -709,7 +712,7 @@ where
     Ok(())
 }
 
-fn commit_staged_files_with_sentinel<F>(
+pub(crate) fn commit_staged_files_with_sentinel<F>(
     stage: &Path,
     destination_root: &Path,
     backup: &Path,
@@ -814,7 +817,8 @@ pub fn install_pack(pack_dir: &Path, game_dir: &Path, version: &str) -> io::Resu
     let result = (|| {
         for file in BOOTSTRAP_FILES {
             let source = pack_dir.join(file);
-            if source.exists() {
+            crate::profile::reject_reparse(&source)?;
+            if source.try_exists()? {
                 let mut input = File::open(&source)?;
                 let mut output = OpenOptions::new()
                     .create_new(true)
@@ -835,13 +839,14 @@ pub fn install_pack(pack_dir: &Path, game_dir: &Path, version: &str) -> io::Resu
             &pack_dir.join("BepInEx").join("core"),
             &stage.join("BepInEx").join("core"),
         )?;
-        let existing_config = game_dir.join("BepInEx").join("config");
-        if existing_config.is_dir() {
-            copy_dir_recursive(&existing_config, &stage.join("BepInEx").join("config"))?;
-        }
-        let pack_config = pack_dir.join("BepInEx").join("config");
+        let config = stage.join("BepInEx/config");
+        let pack_config = pack_dir.join("BepInEx/config");
         if pack_config.is_dir() {
-            overlay_dir(&pack_config, &stage.join("BepInEx").join("config"))?;
+            copy_dir_recursive(&pack_config, &config)?;
+        }
+        let existing_config = game_dir.join("BepInEx/config");
+        if existing_config.is_dir() {
+            overlay_dir(&existing_config, &config)?;
         }
         write_console_off(&stage)?;
         ensure_steam_appid(&stage)?;
@@ -905,10 +910,8 @@ pub fn install_pack(pack_dir: &Path, game_dir: &Path, version: &str) -> io::Resu
             |source, destination| fs::rename(source, destination),
         )
     })();
-    let backup_has_entries = fs::read_dir(&backup)
-        .ok()
-        .is_some_and(|mut entries| entries.next().is_some());
-    if result.is_err() && backup_has_entries {
+    let backup_empty = fs::read_dir(&backup).is_ok_and(|mut entries| entries.next().is_none());
+    if result.is_err() && !backup_empty && backup.try_exists().unwrap_or(true) {
         let _ = fs::remove_dir_all(&stage);
     } else {
         let _ = fs::remove_dir_all(&transaction);
@@ -1096,19 +1099,41 @@ fn validate_windows_proxy_arch(path: &Path, arch: &str) -> io::Result<()> {
 
 /// Force the BepInEx console window off (keep the on-disk log).
 pub fn write_console_off(game_dir: &Path) -> io::Result<()> {
-    let cfg_dir = game_dir.join("BepInEx").join("config");
-    crate::profile::reject_reparse(&game_dir.join("BepInEx"))?;
-    crate::profile::reject_reparse(&cfg_dir)?;
-    fs::create_dir_all(&cfg_dir)?;
-    let cfg = "[Logging.Console]\nEnabled = false\n\n[Logging.Disk]\nEnabled = true\nWriteUnityLog = false\n";
-    atomic_write(&cfg_dir.join("BepInEx.cfg"), cfg.as_bytes())
+    let relative = Path::new("BepInEx/config/BepInEx.cfg");
+    reject_relative_reparse(game_dir, relative)?;
+    let path = game_dir.join(relative);
+    let existing = match fs::metadata(&path) {
+        Ok(metadata) if metadata.is_file() && metadata.len() <= MAX_DOORSTOP_CONFIG_BYTES => {
+            fs::read(&path)?
+        }
+        Ok(_) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid BepInEx configuration",
+            ))
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error),
+    };
+    let settings = [
+        ("Logging.Console", "Enabled", "false"),
+        ("Logging.Disk", "Enabled", "true"),
+        ("Logging.Disk", "WriteUnityLog", "false"),
+    ];
+    if let Some(configured) = configured_bepinex_settings(&existing, &settings)? {
+        atomic_write(&path, &configured)?;
+    }
+    Ok(())
 }
 
-fn configured_splash_config(bytes: &[u8]) -> io::Result<Option<Vec<u8>>> {
+fn configured_bepinex_settings(
+    bytes: &[u8],
+    settings: &[(&str, &str, &str)],
+) -> io::Result<Option<Vec<u8>>> {
     let source = std::str::from_utf8(bytes).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            "BepInEx splash configuration is not UTF-8",
+            "BepInEx configuration is not UTF-8",
         )
     })?;
     let (bom, body) = source
@@ -1117,53 +1142,50 @@ fn configured_splash_config(bytes: &[u8]) -> io::Result<Option<Vec<u8>>> {
     let newline = if body.contains("\r\n") { "\r\n" } else { "\n" };
     let had_trailing_newline = body.ends_with('\n') || body.ends_with('\r');
     let mut lines: Vec<String> = body.lines().map(str::to_string).collect();
-    let mut general_header = None;
-    let mut in_general = false;
-    let mut enabled_found = false;
     let mut changed = false;
-
-    for (index, line) in lines.iter_mut().enumerate() {
-        let trimmed = line.trim();
-        if let Some(section) = trimmed
-            .strip_prefix('[')
-            .and_then(|value| value.strip_suffix(']'))
-        {
-            in_general = section.trim() == "General";
-            if in_general && general_header.is_none() {
-                general_header = Some(index);
+    for &(section, key, desired) in settings {
+        let mut header = None;
+        let mut in_section = false;
+        let mut found = false;
+        for (index, line) in lines.iter_mut().enumerate() {
+            let trimmed = line.trim();
+            if let Some(name) = trimmed
+                .strip_prefix('[')
+                .and_then(|value| value.strip_suffix(']'))
+            {
+                in_section = name.trim() == section;
+                if in_section {
+                    header = Some(index);
+                }
+                continue;
             }
-            continue;
-        }
-        if in_general
-            && !trimmed.starts_with('#')
-            && !trimmed.starts_with(';')
-            && trimmed
-                .split_once('=')
-                .is_some_and(|(key, _)| key.trim() == "Enabled")
-        {
-            enabled_found = true;
-            let disabled = trimmed
-                .split_once('=')
-                .is_some_and(|(_, value)| value.trim().eq_ignore_ascii_case("false"));
-            if !disabled {
-                *line = "Enabled = false".to_string();
-                changed = true;
+            if !in_section {
+                continue;
+            }
+            if let Some((name, value)) = trimmed.split_once('=') {
+                if name.trim() == key {
+                    found = true;
+                    if !value.trim().eq_ignore_ascii_case(desired) {
+                        *line = format!("{key} = {desired}");
+                        changed = true;
+                    }
+                }
             }
         }
-    }
-
-    if !enabled_found {
-        if let Some(header) = general_header {
-            lines.insert(header + 1, "Enabled = false".to_string());
-        } else {
-            if !lines.is_empty() && lines.last().is_some_and(|line| !line.is_empty()) {
+        if !found {
+            let setting = format!("{key} = {desired}");
+            if let Some(header) = header {
+                lines.insert(header + 1, setting);
+            } else {
+                if lines.last().is_some_and(|line| !line.is_empty()) {
+                    lines.push(String::new());
+                }
+                lines.push(format!("[{section}]"));
                 lines.push(String::new());
+                lines.push(setting);
             }
-            lines.push("[General]".to_string());
-            lines.push(String::new());
-            lines.push("Enabled = false".to_string());
+            changed = true;
         }
-        changed = true;
     }
     if !changed {
         return Ok(None);
@@ -1179,6 +1201,7 @@ fn configured_splash_config(bytes: &[u8]) -> io::Result<Option<Vec<u8>>> {
 }
 
 pub fn disable_splash_screen(game_dir: &Path) -> io::Result<()> {
+    crate::profile::reject_reparse(game_dir)?;
     let cfg_dir = game_dir.join("BepInEx").join("config");
     let path = cfg_dir.join(SPLASH_SCREEN_CONFIG);
     crate::profile::reject_reparse(&game_dir.join("BepInEx"))?;
@@ -1198,7 +1221,9 @@ pub fn disable_splash_screen(game_dir: &Path) -> io::Result<()> {
         }
         Err(error) => return Err(error),
     };
-    if let Some(configured) = configured_splash_config(&existing)? {
+    if let Some(configured) =
+        configured_bepinex_settings(&existing, &[("General", "Enabled", "false")])?
+    {
         atomic_write(&path, &configured)?;
     }
     Ok(())
@@ -1210,7 +1235,7 @@ pub fn ensure_steam_appid(game_dir: &Path) -> io::Result<()> {
     atomic_write(&game_dir.join("steam_appid.txt"), STEAM_APP_ID.as_bytes())
 }
 
-fn normalized_zip_path(name: &str) -> io::Result<(PathBuf, bool)> {
+pub(crate) fn normalized_zip_path(name: &str) -> io::Result<(PathBuf, bool)> {
     if name.len() > MAX_ZIP_PATH_BYTES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1219,14 +1244,15 @@ fn normalized_zip_path(name: &str) -> io::Result<(PathBuf, bool)> {
     }
     let normalized = name.replace('\\', "/");
     let is_dir = normalized.ends_with('/');
-    let body = normalized.trim_end_matches('/');
-    if body.is_empty()
-        || normalized.starts_with('/')
-        || normalized.starts_with("//")
-        || body
-            .split('/')
-            .any(|part| part.is_empty() || part == "." || part == ".." || part.contains(':'))
-    {
+    let body = normalized.strip_suffix('/').unwrap_or(&normalized);
+    if body.split('/').any(|part| {
+        part.is_empty()
+            || part.ends_with(['.', ' '])
+            || crate::profile::is_windows_device_name(part)
+            || part
+                .chars()
+                .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+    }) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "unsafe ZIP entry path",
@@ -1235,9 +1261,176 @@ fn normalized_zip_path(name: &str) -> io::Result<(PathBuf, bool)> {
     Ok((PathBuf::from(body), is_dir))
 }
 
+fn corsac_bundle(name: &str) -> bool {
+    name.strip_prefix("CorsacCosmetics/Bundles/")
+        .and_then(|file| {
+            file.strip_prefix("Bundles/")
+                .unwrap_or(file)
+                .strip_prefix("TownOfUs.")
+        })
+        .and_then(|stem| stem.strip_suffix(".ccb"))
+        .is_some_and(|stem| {
+            !stem.is_empty() && stem.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
+}
+
+fn tou_release_file(relative: &str) -> bool {
+    match relative.rsplit_once('/') {
+        None => BOOTSTRAP_FILES.contains(&relative) || relative == "steam_appid.txt",
+        Some(("dotnet", file)) => {
+            file == ".version" || file.ends_with(".dll") || file.ends_with(".json")
+        }
+        Some(("CorsacCosmetics/Bundles", _)) => corsac_bundle(relative),
+        Some(("BepInEx", "splash.cfg")) => true,
+        Some(("BepInEx/core", file)) => {
+            file.ends_with(".dll") || file.ends_with(".xml") || file.ends_with(".dll.config")
+        }
+        Some(("BepInEx/config", file)) => file.ends_with(".cfg"),
+        Some(("BepInEx/plugins", _)) => crate::profile::TOU_REQUIRED_FILES
+            .iter()
+            .chain(crate::tou_cosmetics::MODERN_PACKAGE_FILES)
+            .any(|name| relative.strip_prefix("BepInEx/") == Some(*name)),
+        Some(("BepInEx/assets" | "BepInEx/patchers/ThetaHalo.SplashScreen/assets", file)) => {
+            matches!(file, "SplashBanner.png" | "SplashIcon.png")
+        }
+        _ => matches!(
+            relative,
+            TOU_GC_FIX
+                | THETA_SPLASH_PATCHER
+                | "BepInEx/patchers/ThetaHalo.SplashScreen/ThetaHalo.BepInExSplash.exe"
+                | "BepInEx/patchers/ThetaHalo.SplashScreen/raylib.dll"
+                | "BepInEx/patchers/ThetaHalo.SplashScreen/splash.cfg"
+                | THETA_SPLASH_LOG
+        ),
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ZipLayout {
+    Standard,
+    TouRelease,
+}
+
+impl ZipLayout {
+    pub(crate) fn town_of_us(archive: &zip::ZipArchive<io::Cursor<&[u8]>>) -> io::Result<Self> {
+        if archive.len() > MAX_ZIP_ENTRIES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ZIP has too many entries",
+            ));
+        }
+        if !archive
+            .file_names()
+            .any(|name| name.starts_with(TOU_RELEASE_ROOT))
+        {
+            return Ok(Self::Standard);
+        }
+        let mut preloader = false;
+        let mut gc_fix = false;
+        let mut cosmetics = false;
+        for name in archive.file_names() {
+            let relative = name.strip_prefix(TOU_RELEASE_ROOT).ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "mixed Town of Us ZIP roots")
+            })?;
+            preloader |= relative == "BepInEx/core/BepInEx.Unity.IL2CPP.dll";
+            gc_fix |= relative == TOU_GC_FIX;
+            cosmetics |= corsac_bundle(relative);
+        }
+        if !preloader || !gc_fix || !cosmetics {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "Town of Us x64 ZIP is missing its preloader, GC fix, or Corsac bundles",
+            ));
+        }
+        Ok(Self::TouRelease)
+    }
+
+    pub(crate) fn entry_path(
+        self,
+        file: &zip::read::ZipFile<'_>,
+    ) -> io::Result<Option<(PathBuf, bool)>> {
+        if file
+            .unix_mode()
+            .is_some_and(|mode| mode & 0o170000 == 0o120000)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "ZIP contains a symbolic link",
+            ));
+        }
+        let name = file.name();
+        if matches!(self, Self::Standard) {
+            return normalized_zip_path(name).map(Some);
+        }
+        let relative = name.strip_prefix(TOU_RELEASE_ROOT).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidData, "mixed Town of Us ZIP roots")
+        })?;
+        if name.len() > MAX_ZIP_PATH_BYTES || relative.contains('\\') {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "unsafe Town of Us ZIP path",
+            ));
+        }
+        let kind = if file.is_dir() { 0o040000 } else { 0o100000 };
+        if file.unix_mode().is_some_and(|mode| mode & 0o170000 != kind)
+            || (file.is_dir() && file.size() != 0)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "invalid Town of Us ZIP entry type",
+            ));
+        }
+        if matches!(relative, "" | "CorsacCosmetics/Nameplates/") {
+            return Ok(None);
+        }
+        let (path, is_dir) = normalized_zip_path(relative)?;
+        if is_dir {
+            if !matches!(
+                relative,
+                "BepInEx/"
+                    | "BepInEx/core/"
+                    | "BepInEx/plugins/"
+                    | "BepInEx/config/"
+                    | "BepInEx/assets/"
+                    | "BepInEx/patchers/"
+                    | "BepInEx/patchers/ThetaHalo.SplashScreen/"
+                    | "BepInEx/patchers/ThetaHalo.SplashScreen/assets/"
+                    | "dotnet/"
+                    | "CorsacCosmetics/"
+                    | "CorsacCosmetics/Bundles/"
+                    | "CorsacCosmetics/Hats/"
+                    | "CorsacCosmetics/Visors/"
+                    | "CorsacCosmetics/NamePlates/"
+            ) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "unexpected Town of Us ZIP directory",
+                ));
+            }
+        } else if !tou_release_file(relative)
+            || (file.size() == 0 && relative != THETA_SPLASH_LOG)
+            || !valid_tou_package_relative(&path)
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected or empty Town of Us x64 package file: {relative}"),
+            ));
+        }
+        Ok(Some((path, is_dir)))
+    }
+}
+
 fn extract_zip_to_empty(bytes: &[u8], dest: &Path) -> io::Result<()> {
-    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes))
+    let archive = zip::ZipArchive::new(io::Cursor::new(bytes))
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    extract_archive_to_empty(archive, dest, ZipLayout::Standard)
+}
+
+fn extract_archive_to_empty(
+    mut archive: zip::ZipArchive<io::Cursor<&[u8]>>,
+    dest: &Path,
+    layout: ZipLayout,
+) -> io::Result<()> {
     if archive.len() > MAX_ZIP_ENTRIES {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -1246,16 +1439,44 @@ fn extract_zip_to_empty(bytes: &[u8], dest: &Path) -> io::Result<()> {
     }
     let mut expanded = 0_u64;
     let mut paths = HashSet::new();
+    let mut directories = HashMap::<String, PathBuf>::new();
     for index in 0..archive.len() {
         let file = archive
             .by_index(index)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-        let (relative, is_dir) = normalized_zip_path(file.name())?;
+        let Some((relative, is_dir)) = layout.entry_path(&file)? else {
+            continue;
+        };
+        for parent in relative.ancestors().skip(usize::from(!is_dir)) {
+            let key = plugin_path_key(&parent.to_string_lossy());
+            if let Some(prior) = directories.get(&key) {
+                if prior.as_path() != parent {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "ZIP directories collide case-insensitively",
+                    ));
+                }
+                break;
+            }
+            if paths.contains(&key) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ZIP file collides with a directory",
+                ));
+            }
+            if directories.len() >= MAX_ZIP_ENTRIES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "ZIP has too many directories",
+                ));
+            }
+            directories.insert(key, parent.to_path_buf());
+        }
         let key = relative
             .to_string_lossy()
             .replace('\\', "/")
             .to_ascii_lowercase();
-        if !paths.insert(key) {
+        if (!is_dir && directories.contains_key(&key)) || !paths.insert(key) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "ZIP contains duplicate or case-colliding paths",
@@ -1282,7 +1503,12 @@ fn extract_zip_to_empty(bytes: &[u8], dest: &Path) -> io::Result<()> {
         let mut file = archive
             .by_index(index)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-        let (relative, is_dir) = normalized_zip_path(file.name())?;
+        let Some((relative, is_dir)) = layout.entry_path(&file)? else {
+            continue;
+        };
+        if matches!(layout, ZipLayout::TouRelease) && relative == Path::new(THETA_SPLASH_LOG) {
+            continue;
+        }
         let output_path = dest.join(relative);
         if is_dir || file.is_dir() {
             fs::create_dir_all(output_path)?;
@@ -1296,10 +1522,7 @@ fn extract_zip_to_empty(bytes: &[u8], dest: &Path) -> io::Result<()> {
             .create_new(true)
             .write(true)
             .open(&output_path)?;
-        let written = io::copy(
-            &mut file.by_ref().take(MAX_ZIP_ENTRY_BYTES + 1),
-            &mut output,
-        )?;
+        let written = io::copy(&mut file.by_ref().take(expected + 1), &mut output)?;
         if written != expected {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1312,9 +1535,11 @@ fn extract_zip_to_empty(bytes: &[u8], dest: &Path) -> io::Result<()> {
 }
 
 fn collect_regular_files(root: &Path, current: &Path, output: &mut Vec<PathBuf>) -> io::Result<()> {
+    crate::profile::reject_reparse(current)?;
     for entry in fs::read_dir(current)? {
         let entry = entry?;
         let path = entry.path();
+        crate::profile::reject_reparse(&path)?;
         let file_type = entry.file_type()?;
         if file_type.is_symlink() {
             return Err(io::Error::new(
@@ -1412,6 +1637,52 @@ pub fn extract_all(bytes: &[u8], dest: &Path) -> io::Result<()> {
 struct ManagedTouPackage {
     key: String,
     files: Vec<String>,
+    #[serde(default)]
+    plugin_sha256: Option<HashMap<String, String>>,
+}
+
+fn tou_plugin_path(name: &str) -> Option<String> {
+    let key = plugin_path_key(name);
+    key.strip_prefix("bepinex/plugins/")
+        .filter(|path| path.ends_with(".dll"))
+        .map(str::to_owned)
+}
+
+fn tou_payload_digest_key(name: &str) -> Option<String> {
+    if corsac_bundle(name)
+        || matches!(
+            name,
+            THETA_SPLASH_PATCHER
+                | TOU_GC_FIX
+                | "BepInEx/patchers/ThetaHalo.SplashScreen/ThetaHalo.BepInExSplash.exe"
+                | "BepInEx/patchers/ThetaHalo.SplashScreen/raylib.dll"
+        )
+    {
+        return Some(name.to_ascii_lowercase());
+    }
+    tou_plugin_path(name)
+}
+
+fn tou_plugin_matches(
+    game_dir: &Path,
+    managed: &ManagedTouPackage,
+    name: &str,
+) -> io::Result<bool> {
+    let Some(hashes) = &managed.plugin_sha256 else {
+        return Ok(!corsac_bundle(name));
+    };
+    let Some(plugin) = tou_payload_digest_key(name) else {
+        return Ok(true);
+    };
+    let expected = hashes.get(&plugin).ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "Town of Us package is missing a plugin digest",
+        )
+    })?;
+    reject_relative_reparse(game_dir, Path::new(name))?;
+    Ok(regular_file_digest(&game_dir.join(name))?
+        .is_some_and(|digest| digest_hex(digest) == *expected))
 }
 
 fn valid_tou_package_relative(relative: &Path) -> bool {
@@ -1435,6 +1706,9 @@ fn valid_tou_package_relative(relative: &Path) -> bool {
         return false;
     }
     let first = names[0].unwrap_or_default();
+    if first == "CorsacCosmetics" {
+        return corsac_bundle(&relative.to_string_lossy().replace('\\', "/"));
+    }
     if first.eq_ignore_ascii_case("BepInEx") || first.eq_ignore_ascii_case("dotnet") {
         return components.len() >= 2;
     }
@@ -1447,10 +1721,11 @@ fn valid_tou_package_relative(relative: &Path) -> bool {
 }
 
 fn read_managed_tou_package(game_dir: &Path) -> io::Result<Option<ManagedTouPackage>> {
-    let marker = game_dir.join("BepInEx").join(MANAGED_TOU_PACKAGE_MARKER);
-    crate::profile::reject_reparse(&marker)?;
+    let relative = Path::new("BepInEx").join(MANAGED_TOU_PACKAGE_MARKER);
+    reject_relative_reparse(game_dir, &relative)?;
+    let marker = game_dir.join(relative);
     let metadata = match fs::symlink_metadata(&marker) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+        Ok(metadata) if crate::profile::is_reparse(&metadata) || !metadata.is_file() => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "managed Town of Us package marker is not a regular file",
@@ -1482,8 +1757,10 @@ fn read_managed_tou_package(game_dir: &Path) -> io::Result<Option<ManagedTouPack
     let mut seen = HashSet::with_capacity(managed.files.len());
     for name in &managed.files {
         let relative = PathBuf::from(name);
-        if !valid_tou_package_relative(&relative)
-            || !seen.insert(name.replace('\\', "/").to_ascii_lowercase())
+        if name.contains('\\')
+            || normalized_zip_path(name)?.1
+            || !valid_tou_package_relative(&relative)
+            || !seen.insert(name.to_ascii_lowercase())
         {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1508,7 +1785,10 @@ pub fn tou_package_is_current(game_dir: &Path, key: &str) -> io::Result<bool> {
     }
     for name in &managed.files {
         let original = game_dir.join(name);
-        crate::profile::reject_reparse(&original)?;
+        reject_relative_reparse(game_dir, Path::new(name))?;
+        if !tou_plugin_matches(game_dir, &managed, name)? {
+            return Ok(false);
+        }
         let metadata = match fs::metadata(&original) {
             Ok(metadata) => Some(metadata),
             Err(error)
@@ -1533,47 +1813,80 @@ pub fn tou_package_is_current(game_dir: &Path, key: &str) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Remove every game-root file owned by the previously applied Town of Us ZIP.
-/// The caller wraps this in the broader game artifact transaction.
-pub fn remove_tou_package(game_dir: &Path) -> io::Result<()> {
-    let Some(mut managed) = read_managed_tou_package(game_dir)? else {
-        return Ok(());
-    };
-    managed
-        .files
-        .sort_by_key(|name| std::cmp::Reverse(name.matches('/').count()));
-    for name in managed.files {
-        let target = game_dir.join(name);
-        crate::profile::reject_reparse(&target)?;
-        match fs::symlink_metadata(&target) {
-            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+fn publish_tou_package(game_dir: &Path, stage: &Path, installing: bool) -> io::Result<()> {
+    let marker = Path::new("BepInEx").join(MANAGED_TOU_PACKAGE_MARKER);
+    let mut targets = HashSet::new();
+    if let Some(managed) = read_managed_tou_package(game_dir)? {
+        for name in &managed.files {
+            let relative = Path::new(name);
+            reject_relative_reparse(game_dir, relative)?;
+            if game_dir.join(relative).try_exists()?
+                && !tou_plugin_matches(game_dir, &managed, name)?
+            {
                 return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "managed Town of Us package target changed type",
+                    io::ErrorKind::AlreadyExists,
+                    format!("Town of Us plugin changed outside Perfect Sync: {name}"),
                 ));
             }
-            Ok(_) => fs::remove_file(target)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+            targets.insert(relative.to_path_buf());
         }
+        targets.insert(Path::new("BepInEx").join(LOADER_MARKER));
+    } else if !installing {
+        return Ok(());
     }
-    let marker = game_dir.join("BepInEx").join(MANAGED_TOU_PACKAGE_MARKER);
-    match fs::remove_file(marker) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
+    targets.insert(Path::new("BepInEx").join(DOORSTOP_PATCH_MARKER));
+    targets.insert(marker.clone());
+    let mut directories = Vec::new();
+    if installing {
+        let mut staged = Vec::new();
+        collect_regular_files(stage, stage, &mut staged)?;
+        for relative in staged {
+            reject_relative_reparse(game_dir, &relative)?;
+            if !targets.contains(&relative)
+                && game_dir.join(&relative).try_exists()?
+                && relative != Path::new("steam_appid.txt")
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::AlreadyExists,
+                    format!(
+                        "Town of Us would overwrite an unowned file: {}",
+                        relative.display()
+                    ),
+                ));
+            }
+            targets.insert(relative);
+        }
+        directories.push(PathBuf::new());
+        collect_directories(stage, stage, &mut directories)?;
     }
-    clear_doorstop_patch_marker(game_dir)
+    let backup = crate::profile::unique_sibling(game_dir, "tou-old")?;
+    let mut targets: Vec<_> = targets.into_iter().collect();
+    targets.sort();
+    commit_staged_files_with_sentinel(
+        stage,
+        game_dir,
+        &backup,
+        &targets,
+        &directories,
+        Some(&marker),
+        |source, destination| fs::rename(source, destination),
+    )
 }
 
-/// Apply every safe game-root file from the exact Town of Us release ZIP.
-/// The bundled BepInEx pack is installed first, then the full archive is
-/// overlaid. The caller provides rollback through the game artifact transaction.
+pub fn remove_tou_package(game_dir: &Path) -> io::Result<()> {
+    let _guard = LOADER_LOCK
+        .lock()
+        .map_err(|_| io::Error::other("loader install lock is poisoned"))?;
+    let stage = crate::profile::unique_sibling(game_dir, "tou-remove")?;
+    publish_tou_package(game_dir, &stage, false)
+}
+
 pub fn install_tou_package(
     bytes: &[u8],
     game_dir: &Path,
     key: &str,
     loader_version: &str,
+    runtime: Runtime,
 ) -> io::Result<()> {
     if key.is_empty() || key.len() > 128 || !key.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(io::Error::new(
@@ -1581,10 +1894,17 @@ pub fn install_tou_package(
             "invalid Town of Us package key",
         ));
     }
+    cache_component(loader_version)?;
     crate::profile::reject_reparse(game_dir)?;
+    let _guard = LOADER_LOCK
+        .lock()
+        .map_err(|_| io::Error::other("loader install lock is poisoned"))?;
     let extraction = crate::profile::unique_sibling(game_dir, "tou-package")?;
     let result = (|| {
-        extract_zip_to_empty(bytes, &extraction)?;
+        let archive = zip::ZipArchive::new(io::Cursor::new(bytes))
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let layout = ZipLayout::town_of_us(&archive)?;
+        extract_archive_to_empty(archive, &extraction, layout)?;
         let package_root = locate_pack_root(&extraction).ok_or_else(|| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1592,12 +1912,13 @@ pub fn install_tou_package(
             )
         })?;
         validate_pack_root(&package_root)?;
-        for required in crate::profile::TOU_REQUIRED_FILES {
-            if !regular_nonempty(&package_root.join("BepInEx").join(required)) {
-                return Err(io::Error::new(
-                    io::ErrorKind::NotFound,
-                    format!("Town of Us ZIP is missing required file {required}"),
-                ));
+        crate::tou_cosmetics::validate_package_files(|name| {
+            regular_nonempty(&package_root.join("BepInEx").join(name))
+        })?;
+        if runtime == Runtime::Crossover {
+            let patcher = package_root.join(THETA_SPLASH_PATCHER);
+            if patcher.try_exists()? {
+                fs::remove_file(patcher)?;
             }
         }
 
@@ -1611,6 +1932,7 @@ pub fn install_tou_package(
         }
         let mut names = Vec::with_capacity(files.len());
         let mut seen = HashSet::with_capacity(files.len());
+        let mut plugin_sha256 = HashMap::new();
         for relative in &files {
             if !valid_tou_package_relative(relative) {
                 return Err(io::Error::new(
@@ -1628,17 +1950,21 @@ pub fn install_tou_package(
                     "Town of Us ZIP contains case-colliding game-root paths",
                 ));
             }
+            if let Some(plugin) = tou_payload_digest_key(&name) {
+                let digest =
+                    regular_file_digest(&package_root.join(relative))?.ok_or_else(|| {
+                        io::Error::new(io::ErrorKind::NotFound, "Town of Us plugin disappeared")
+                    })?;
+                plugin_sha256.insert(plugin, digest_hex(digest));
+            }
             names.push(name);
         }
 
-        remove_tou_package(game_dir)?;
-        install_pack(&package_root, game_dir, loader_version)?;
-        overlay_dir(&package_root, game_dir)?;
-        clear_doorstop_patch_marker(game_dir)?;
         names.sort_by_key(|name| name.to_ascii_lowercase());
         let marker_bytes = serde_json::to_vec(&ManagedTouPackage {
             key: key.to_string(),
             files: names,
+            plugin_sha256: Some(plugin_sha256),
         })
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         if marker_bytes.len() as u64 > MAX_MANAGED_MARKER_BYTES {
@@ -1647,10 +1973,21 @@ pub fn install_tou_package(
                 "managed Town of Us package marker would be too large",
             ));
         }
-        atomic_write(
-            &game_dir.join("BepInEx").join(MANAGED_TOU_PACKAGE_MARKER),
-            &marker_bytes,
-        )
+        let bepinex = package_root.join("BepInEx");
+        for folder in ["cache", "interop", "config"] {
+            fs::create_dir_all(bepinex.join(folder))?;
+        }
+        if !bepinex.join("config/BepInEx.cfg").try_exists()?
+            && !game_dir.join("BepInEx/config/BepInEx.cfg").try_exists()?
+        {
+            write_console_off(&package_root)?;
+        }
+        if !package_root.join("steam_appid.txt").try_exists()? {
+            ensure_steam_appid(&package_root)?;
+        }
+        write_new_synced(&bepinex.join(LOADER_MARKER), loader_version.as_bytes())?;
+        write_new_synced(&bepinex.join(MANAGED_TOU_PACKAGE_MARKER), &marker_bytes)?;
+        publish_tou_package(game_dir, &package_root, true)
     })();
     let _ = fs::remove_dir_all(&extraction);
     result
@@ -1679,8 +2016,7 @@ pub fn install_windows_doorstop_patch(
         .lock()
         .map_err(|_| io::Error::other("loader install lock is poisoned"))?;
     let transaction = game_dir.join(DOORSTOP_PATCH_TRANSACTION);
-    crate::profile::reject_reparse(&transaction)?;
-    remove_any(&transaction)?;
+    fs::create_dir(&transaction)?;
     let archive = transaction.join("archive");
     let stage = transaction.join("new");
     let backup = transaction.join("old");
@@ -1737,6 +2073,7 @@ pub fn install_windows_doorstop_patch(
         }
 
         let installed_config = game_dir.join("doorstop_config.ini");
+        crate::profile::reject_reparse(&installed_config)?;
         let config_metadata = fs::metadata(&installed_config)?;
         if !config_metadata.is_file()
             || config_metadata.len() == 0
@@ -1776,7 +2113,7 @@ pub fn install_windows_doorstop_patch(
     let backup_empty = fs::read_dir(&backup)
         .ok()
         .is_some_and(|mut entries| entries.next().is_none());
-    if result.is_ok() || !backup.exists() || backup_empty {
+    if result.is_ok() || matches!(backup.try_exists(), Ok(false)) || backup_empty {
         remove_any(&transaction).ok();
     }
     result
@@ -1795,6 +2132,7 @@ pub fn locate_pack_root(dir: &Path) -> Option<PathBuf> {
             return None;
         }
         let path = entry.path();
+        crate::profile::reject_reparse(&path).ok()?;
         if path.is_dir() && path.join("winhttp.dll").exists() {
             candidates.push(path);
         }
@@ -1833,7 +2171,7 @@ where
             .to_path_buf();
 
         let had_live = match fs::symlink_metadata(cache_dir) {
-            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => true,
+            Ok(metadata) if metadata.is_dir() && !crate::profile::is_reparse(&metadata) => true,
             Ok(_) => {
                 return Err(io::Error::new(
                     io::ErrorKind::AlreadyExists,
@@ -1895,6 +2233,8 @@ pub fn is_installed(game_dir: &Path) -> bool {
 #[derive(Debug, Serialize, Deserialize)]
 struct ManagedPlugins {
     names: Vec<String>,
+    #[serde(default)]
+    sha256: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1904,6 +2244,14 @@ pub struct UnmanagedPlugin {
     pub name: String,
     pub size: u64,
     pub importable: bool,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UnmanagedPluginSelection {
+    pub path: String,
+    pub sha256: String,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -1945,9 +2293,9 @@ fn plugin_sync_transaction(destination: &Path) -> io::Result<PathBuf> {
     Ok(parent.join(PLUGIN_SYNC_TRANSACTION))
 }
 
-fn regular_file_digest(path: &Path) -> io::Result<Option<[u8; 32]>> {
+pub(crate) fn regular_file_digest(path: &Path) -> io::Result<Option<[u8; 32]>> {
     let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+        Ok(metadata) if crate::profile::is_reparse(&metadata) || !metadata.is_file() => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -1995,7 +2343,7 @@ fn valid_sync_artifact_name(name: &str) -> bool {
 
 fn validate_sync_artifact_dir(path: &Path) -> io::Result<()> {
     match fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+        Ok(metadata) if crate::profile::is_reparse(&metadata) || !metadata.is_dir() => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "plugin sync artifact directory is not a regular directory",
@@ -2026,7 +2374,7 @@ fn validate_sync_artifact_dir(path: &Path) -> io::Result<()> {
 
 fn validate_sync_transaction_tree(transaction: &Path) -> io::Result<()> {
     let metadata = fs::symlink_metadata(transaction)?;
-    if metadata.file_type().is_symlink() || !metadata.is_dir() {
+    if crate::profile::is_reparse(&metadata) || !metadata.is_dir() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "plugin sync transaction is not a regular directory",
@@ -2034,6 +2382,7 @@ fn validate_sync_transaction_tree(transaction: &Path) -> io::Result<()> {
     }
     for entry in fs::read_dir(transaction)? {
         let entry = entry?;
+        crate::profile::reject_reparse(&entry.path())?;
         let name = entry.file_name().into_string().map_err(|_| {
             io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -2091,7 +2440,7 @@ fn write_sync_record(
 
 fn read_plugin_sync_journal(path: &Path) -> io::Result<PluginSyncJournal> {
     let metadata = fs::symlink_metadata(path)?;
-    if metadata.file_type().is_symlink()
+    if crate::profile::is_reparse(&metadata)
         || !metadata.is_file()
         || metadata.len() > MAX_PLUGIN_SYNC_JOURNAL_BYTES
     {
@@ -2176,8 +2525,9 @@ fn recover_interrupted_plugin_sync(destination: &Path) -> io::Result<()> {
     }
     validate_sync_transaction_tree(&transaction)?;
     let journal_path = transaction.join(PLUGIN_SYNC_JOURNAL);
-    if !journal_path.exists() {
-        if transaction.join(PLUGIN_SYNC_COMMITTED).exists()
+    if !journal_path.try_exists()? {
+        if transaction.join(PLUGIN_SYNC_COMMITTED).try_exists()?
+            || !sync_artifact_dir_is_empty(&transaction.join(PLUGIN_SYNC_STAGE))?
             || !sync_artifact_dir_is_empty(&transaction.join(PLUGIN_SYNC_BACKUP))?
         {
             return Err(io::Error::new(
@@ -2188,10 +2538,23 @@ fn recover_interrupted_plugin_sync(destination: &Path) -> io::Result<()> {
         return remove_any(&transaction);
     }
     let journal = read_plugin_sync_journal(&journal_path)?;
-    if transaction.join(PLUGIN_SYNC_COMMITTED).exists() {
+    crate::profile::reject_reparse(destination)?;
+    if transaction.join(PLUGIN_SYNC_COMMITTED).try_exists()? {
+        for target in &journal.targets {
+            let backup = transaction.join(PLUGIN_SYNC_BACKUP).join(&target.name);
+            let saved = regular_file_digest(&backup)?;
+            if regular_file_digest(&destination.join(&target.name))? != target.new_sha256
+                || (saved.is_some() && saved != target.old_sha256)
+                || transaction
+                    .join(PLUGIN_SYNC_STAGE)
+                    .join(&target.name)
+                    .try_exists()?
+            {
+                return Err(interrupted_sync_ambiguity(&target.name));
+            }
+        }
         return remove_any(&transaction);
     }
-    crate::profile::reject_reparse(destination)?;
     if !destination.exists() {
         if journal
             .targets
@@ -2268,7 +2631,7 @@ fn recover_interrupted_plugin_sync(destination: &Path) -> io::Result<()> {
     remove_any(&transaction)
 }
 
-fn read_managed_plugins(marker: &Path) -> io::Result<HashSet<String>> {
+fn read_managed_plugins(marker: &Path, allow_name_only: bool) -> io::Result<HashSet<String>> {
     crate::profile::reject_reparse(marker)?;
     match fs::metadata(marker) {
         Ok(metadata) if metadata.is_file() && metadata.len() <= MAX_MANAGED_MARKER_BYTES => {}
@@ -2296,9 +2659,19 @@ fn read_managed_plugins(marker: &Path) -> io::Result<HashSet<String>> {
             "managed plugin marker has too many names",
         ));
     }
+    if managed
+        .sha256
+        .as_ref()
+        .is_some_and(|hashes| hashes.len() != managed.names.len())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "incomplete managed plugin digests",
+        ));
+    }
     let mut names = HashSet::new();
-    for name in managed.names {
-        crate::profile::validate_dll_name(&name)
+    for name in &managed.names {
+        crate::profile::validate_dll_name(name)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
         if !names.insert(name.to_ascii_lowercase()) {
             return Err(io::Error::new(
@@ -2307,8 +2680,21 @@ fn read_managed_plugins(marker: &Path) -> io::Result<HashSet<String>> {
             ));
         }
     }
+    if let Some(hashes) = managed.sha256 {
+        let plugins = marker.parent().unwrap();
+        for (name, hash) in managed.names.into_iter().zip(hashes) {
+            if regular_file_digest(&plugins.join(&name))?
+                .is_none_or(|digest| digest_hex(digest) != hash)
+            {
+                names.remove(&name.to_ascii_lowercase());
+            }
+        }
+    } else if !allow_name_only {
+        names.clear();
+    }
     Ok(names)
 }
+
 fn plugin_path_key(path: &str) -> String {
     path.replace('\\', "/").to_ascii_lowercase()
 }
@@ -2318,27 +2704,117 @@ fn managed_tou_plugin_paths(game_dir: &Path) -> io::Result<HashSet<String>> {
         return Ok(HashSet::new());
     };
     let mut paths = HashSet::new();
-    for file in managed.files {
-        let normalized = plugin_path_key(&file);
-        if let Some(relative) = normalized.strip_prefix("bepinex/plugins/") {
-            paths.insert(relative.to_string());
+    for file in &managed.files {
+        if let Some(relative) = tou_plugin_path(file) {
+            if tou_plugin_matches(game_dir, &managed, file)? {
+                paths.insert(relative);
+            }
         }
     }
     Ok(paths)
 }
 
-fn selected_profile_plugins(source: &Path) -> io::Result<HashMap<String, PathBuf>> {
-    let mut selected = HashMap::new();
-    for entry in fs::read_dir(source)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
+fn shadowed_profile_plugins(
+    shadowed_names: &[String],
+    package: &HashSet<String>,
+) -> io::Result<HashSet<String>> {
+    if shadowed_names.len() > MAX_MANAGED_PLUGINS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "too many shadowed plugin names",
+        ));
+    }
+    let mut shadowed = HashSet::with_capacity(shadowed_names.len());
+    for name in shadowed_names {
+        crate::profile::validate_dll_name(name)?;
+        if !shadowed.insert(name.to_ascii_lowercase()) {
             return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "profile plugins contain a symlink",
+                io::ErrorKind::InvalidInput,
+                "shadowed plugin names collide case-insensitively",
             ));
         }
-        if !file_type.is_file() {
+    }
+    for path in crate::tou_cosmetics::MODERN_PACKAGE_FILES {
+        let name = path.strip_prefix("plugins/").unwrap().to_ascii_lowercase();
+        if package.contains(&name) {
+            shadowed.insert(name);
+        }
+    }
+    Ok(shadowed)
+}
+
+struct ProfilePlugin<'a> {
+    name: String,
+    path: PathBuf,
+    size: u64,
+    approved: Option<&'a str>,
+}
+
+impl ProfilePlugin<'_> {
+    fn verify_digest(&self, digest: &[u8; 32]) -> io::Result<()> {
+        if self
+            .approved
+            .is_some_and(|approved| !approved.eq_ignore_ascii_case(&digest_hex(*digest)))
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!(
+                    "{} changed since installation. Reinstall the mod before launching.",
+                    self.name
+                ),
+            ));
+        }
+        Ok(())
+    }
+
+    fn matches(&self, path: &Path) -> io::Result<bool> {
+        let digest = regular_file_digest(&self.path)?
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "profile plugin disappeared"))?;
+        self.verify_digest(&digest)?;
+        Ok(regular_file_digest(path)? == Some(digest))
+    }
+}
+
+fn selected_profile_plugins<'a>(
+    source: &Path,
+    profile: Option<&'a crate::profile::ProfileRecord>,
+    shadowed: &HashSet<String>,
+) -> io::Result<HashMap<String, ProfilePlugin<'a>>> {
+    crate::profile::reject_reparse(source)?;
+    let mut enabled = HashMap::new();
+    if let Some(profile) = profile {
+        for installed in profile.mods.iter().filter(|installed| installed.enabled) {
+            let name = installed
+                .file
+                .as_deref()
+                .ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "{} has no installed DLL. Reinstall the mod.",
+                            installed.name
+                        ),
+                    )
+                })?
+                .to_ascii_lowercase();
+            if !shadowed.contains(&name) {
+                enabled.insert(name, installed.plugin_sha256.as_deref());
+            }
+        }
+    }
+    let mut selected = HashMap::new();
+    let mut total = 0_u64;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let path = entry.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        if crate::profile::is_reparse(&metadata) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "profile plugins contain a link or reparse point",
+            ));
+        }
+        if !metadata.is_file() {
             continue;
         }
         let name = entry.file_name().into_string().map_err(|_| {
@@ -2347,13 +2823,40 @@ fn selected_profile_plugins(source: &Path) -> io::Result<HashMap<String, PathBuf
                 "non-Unicode profile plugin filename",
             )
         })?;
-        if !name.to_ascii_lowercase().ends_with(".dll") {
+        let key = name.to_ascii_lowercase();
+        if !key.ends_with(".dll")
+            || shadowed.contains(&key)
+            || (profile.is_some() && !enabled.contains_key(&key))
+        {
             continue;
         }
         crate::profile::validate_dll_name(&name)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error.to_string()))?;
+        let size = metadata.len();
+        if size == 0 || size > MAX_MANAGED_PLUGIN_BYTES || selected.len() >= MAX_MANAGED_PLUGINS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "profile DLL is empty or exceeds managed plugin limits",
+            ));
+        }
+        total += size;
+        if total > MAX_MANAGED_PLUGIN_TOTAL_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "profile DLLs exceed the aggregate size limit",
+            ));
+        }
+        let approved = enabled.get(&key).copied().flatten();
         if selected
-            .insert(name.to_ascii_lowercase(), entry.path())
+            .insert(
+                key,
+                ProfilePlugin {
+                    name,
+                    path,
+                    size,
+                    approved,
+                },
+            )
             .is_some()
         {
             return Err(io::Error::new(
@@ -2362,20 +2865,26 @@ fn selected_profile_plugins(source: &Path) -> io::Result<HashMap<String, PathBuf
             ));
         }
     }
+    if let Some(name) = enabled.keys().find(|key| !selected.contains_key(*key)) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!("Enabled plugin {name} is missing. Reinstall the mod."),
+        ));
+    }
     Ok(selected)
 }
 
 fn collect_plugin_dlls(
     root: &Path,
     directory: &Path,
-    output: &mut Vec<UnmanagedPlugin>,
+    output: &mut Vec<(String, u64)>,
 ) -> io::Result<()> {
     crate::profile::reject_reparse(directory)?;
     for entry in fs::read_dir(directory)? {
         let entry = entry?;
         let path = entry.path();
         let metadata = fs::symlink_metadata(&path)?;
-        if metadata.file_type().is_symlink() {
+        if crate::profile::is_reparse(&metadata) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!(
@@ -2416,10 +2925,10 @@ fn collect_plugin_dlls(
         let relative = path.strip_prefix(root).map_err(|_| {
             io::Error::new(io::ErrorKind::InvalidData, "plugin path escaped its root")
         })?;
-        if relative
-            .components()
-            .any(|component| !matches!(component, Component::Normal(_)))
-        {
+        if relative.components().any(|component| {
+            !matches!(component, Component::Normal(_))
+                || component.as_os_str().to_string_lossy().contains('\\')
+        }) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "game plugin has an unsafe relative path",
@@ -2437,26 +2946,62 @@ fn collect_plugin_dlls(
                 "game plugin path is too long",
             ));
         }
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .ok_or_else(|| {
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "non-Unicode game plugin filename",
-                )
-            })?
-            .to_string();
-        let importable =
-            relative.components().count() == 1 && crate::profile::validate_dll_name(&name).is_ok();
-        output.push(UnmanagedPlugin {
-            path: portable,
-            name,
-            size: metadata.len(),
-            importable,
-        });
+        output.push((portable, metadata.len()));
     }
     Ok(())
+}
+
+fn game_plugin_dlls(destination: &Path) -> io::Result<Vec<(String, u64)>> {
+    let mut plugins = Vec::new();
+    collect_plugin_dlls(destination, destination, &mut plugins)?;
+    let mut names = HashSet::with_capacity(plugins.len());
+    for (path, _) in &plugins {
+        if !names.insert(plugin_path_key(path)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "game plugin paths collide case-insensitively",
+            ));
+        }
+    }
+    Ok(plugins)
+}
+
+pub fn profile_plugins_are_current(
+    profiles_root: &Path,
+    profile_id: &str,
+    game_dir: &Path,
+    shadowed_names: &[String],
+) -> io::Result<bool> {
+    let _guard = SYNC_LOCK
+        .lock()
+        .map_err(|_| io::Error::other("plugin sync lock is poisoned"))?;
+    let profile = crate::profile::ProfileStore::new(profiles_root)
+        .load(profile_id)?
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "profile not found"))?;
+    let source = checked_profile_bepinex_dir(profiles_root, profile_id)?.join("plugins");
+    reject_relative_reparse(game_dir, Path::new("BepInEx/plugins"))?;
+    let destination = game_dir.join("BepInEx/plugins");
+    if !destination.is_dir() || plugin_sync_transaction(&destination)?.try_exists()? {
+        return Ok(false);
+    }
+    let mut package = managed_tou_plugin_paths(game_dir)?;
+    if package.is_empty() != shadowed_names.is_empty() {
+        return Ok(false);
+    }
+    let shadowed = shadowed_profile_plugins(shadowed_names, &package)?;
+    let mut selected = selected_profile_plugins(&source, Some(&profile), &shadowed)?;
+    for (path, size) in game_plugin_dlls(&destination)? {
+        let key = plugin_path_key(&path);
+        let bundled = package.remove(&key);
+        if let Some(expected) = selected.remove(&key) {
+            if expected.size != size || !expected.matches(&destination.join(path))? {
+                return Ok(false);
+            }
+        } else if !bundled {
+            return Ok(false);
+        }
+    }
+    Ok(selected.is_empty() && package.is_empty())
 }
 
 fn unmanaged_plugins_unlocked(
@@ -2466,12 +3011,6 @@ fn unmanaged_plugins_unlocked(
 ) -> io::Result<Vec<UnmanagedPlugin>> {
     let source = checked_profile_bepinex_dir(profiles_root, profile_id)?.join("plugins");
     crate::profile::reject_reparse(&source)?;
-    if !fs::metadata(&source).is_ok_and(|metadata| metadata.is_dir()) {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "profile plugins directory not found",
-        ));
-    }
     let destination = game_dir.join("BepInEx").join("plugins");
     crate::profile::reject_reparse(game_dir)?;
     crate::profile::reject_reparse(&game_dir.join("BepInEx"))?;
@@ -2479,31 +3018,62 @@ fn unmanaged_plugins_unlocked(
     if !destination.is_dir() {
         return Ok(Vec::new());
     }
-    recover_interrupted_plugin_sync(&destination)?;
-    let previously_owned = read_managed_plugins(&destination.join(MANAGED_PLUGINS_MARKER))?;
+    let profile = crate::profile::ProfileStore::new(profiles_root).load(profile_id)?;
+    let previously_owned =
+        read_managed_plugins(&destination.join(MANAGED_PLUGINS_MARKER), profile.is_none())?;
     let package_owned = managed_tou_plugin_paths(game_dir)?;
-    let selected = selected_profile_plugins(&source)?;
-    let mut candidates = Vec::new();
-    collect_plugin_dlls(&destination, &destination, &mut candidates)?;
-
+    let enabled: HashMap<_, _> = profile
+        .iter()
+        .flat_map(|record| &record.mods)
+        .filter(|installed| installed.enabled)
+        .filter_map(|installed| {
+            installed
+                .file
+                .as_deref()
+                .map(|name| (name.to_ascii_lowercase(), installed))
+        })
+        .collect();
     let mut unmanaged = Vec::new();
-    for plugin in candidates {
-        let key = plugin_path_key(&plugin.path);
-        let root_name = (!plugin.path.contains('/')).then(|| plugin.name.to_ascii_lowercase());
-        if root_name
-            .as_ref()
-            .is_some_and(|name| previously_owned.contains(name))
-            || package_owned.contains(&key)
-        {
+    for (path, size) in game_plugin_dlls(&destination)? {
+        let key = plugin_path_key(&path);
+        if previously_owned.contains(&key) || package_owned.contains(&key) {
             continue;
         }
-        if let Some(source) = root_name.as_ref().and_then(|name| selected.get(name)) {
-            let destination_file = destination.join(&plugin.path);
-            if regular_file_digest(&destination_file)? == regular_file_digest(source)? {
-                continue;
+        let digest = regular_file_digest(&destination.join(&path))?.ok_or_else(|| {
+            io::Error::new(io::ErrorKind::NotFound, "plugin disappeared during review")
+        })?;
+        let sha256 = digest_hex(digest);
+        let name = path.rsplit('/').next().unwrap();
+        let importable = !path.contains('/') && crate::profile::validate_dll_name(name).is_ok();
+        if importable {
+            let installed = enabled.get(&key);
+            if let Some(approved) = installed.and_then(|plugin| plugin.plugin_sha256.as_deref()) {
+                if approved.eq_ignore_ascii_case(&sha256) {
+                    continue;
+                }
+            } else if profile.is_none() || installed.is_some() {
+                let candidate = source.join(
+                    installed
+                        .and_then(|plugin| plugin.file.as_deref())
+                        .unwrap_or(name),
+                );
+                if fs::symlink_metadata(&candidate).is_ok_and(|metadata| {
+                    metadata.is_file()
+                        && !crate::profile::is_reparse(&metadata)
+                        && metadata.len() == size
+                }) && regular_file_digest(&candidate)? == Some(digest)
+                {
+                    continue;
+                }
             }
         }
-        unmanaged.push(plugin);
+        unmanaged.push(UnmanagedPlugin {
+            name: name.to_string(),
+            path,
+            size,
+            importable,
+            sha256,
+        });
     }
     unmanaged.sort_by(|left, right| {
         left.path
@@ -2528,7 +3098,7 @@ pub fn unmanaged_plugins(
 
 fn resolve_unmanaged_selection(
     plugins: Vec<UnmanagedPlugin>,
-    selected_paths: &[String],
+    selected_paths: &[UnmanagedPluginSelection],
 ) -> io::Result<Vec<UnmanagedPlugin>> {
     if selected_paths.is_empty() {
         return Err(io::Error::new(
@@ -2542,25 +3112,47 @@ fn resolve_unmanaged_selection(
             "too many unmanaged plugins selected",
         ));
     }
-    let mut requested = HashSet::with_capacity(selected_paths.len());
-    for path in selected_paths {
-        if path.is_empty() || path.len() > MAX_ZIP_PATH_BYTES {
+    let mut requested = HashMap::with_capacity(selected_paths.len());
+    for selection in selected_paths {
+        let path = &selection.path;
+        if path.is_empty()
+            || path.len() > MAX_ZIP_PATH_BYTES
+            || selection.sha256.len() != 64
+            || !selection
+                .sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "invalid unmanaged plugin selection",
             ));
         }
-        if !requested.insert(plugin_path_key(path)) {
+        if requested
+            .insert(path.as_str(), selection.sha256.as_str())
+            .is_some()
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "unmanaged plugin selection contains duplicates",
             ));
         }
     }
-    let selected = plugins
-        .into_iter()
-        .filter(|plugin| requested.remove(&plugin_path_key(&plugin.path)))
-        .collect::<Vec<_>>();
+    let mut selected = Vec::with_capacity(selected_paths.len());
+    for plugin in plugins {
+        if let Some(approved) = requested.remove(plugin.path.as_str()) {
+            if approved != plugin.sha256 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{} changed since review. Review the folder again.",
+                        plugin.path
+                    ),
+                ));
+            }
+            selected.push(plugin);
+        }
+    }
     if !requested.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -2575,7 +3167,7 @@ pub fn selected_unmanaged_plugins(
     profiles_root: &Path,
     profile_id: &str,
     game_dir: &Path,
-    selected_paths: &[String],
+    selected_paths: &[UnmanagedPluginSelection],
 ) -> io::Result<Vec<UnmanagedPlugin>> {
     let _guard = SYNC_LOCK
         .lock()
@@ -2586,7 +3178,7 @@ pub fn selected_unmanaged_plugins(
     )
 }
 
-fn digest_hex(digest: [u8; 32]) -> String {
+pub(crate) fn digest_hex(digest: [u8; 32]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut output = String::with_capacity(64);
     for byte in digest {
@@ -2596,13 +3188,100 @@ fn digest_hex(digest: [u8; 32]) -> String {
     output
 }
 
+fn verify_reviewed_bytes(path: &Path, plugin: &UnmanagedPlugin) -> io::Result<()> {
+    let metadata = fs::symlink_metadata(path)?;
+    if crate::profile::is_reparse(&metadata)
+        || !metadata.is_file()
+        || metadata.len() != plugin.size
+        || regular_file_digest(path)?.is_none_or(|digest| digest_hex(digest) != plugin.sha256)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "{} changed since review. Review the folder again.",
+                plugin.path
+            ),
+        ));
+    }
+    Ok(())
+}
+
+pub fn verify_unmanaged_plugin(game_dir: &Path, plugin: &UnmanagedPlugin) -> io::Result<()> {
+    let relative = Path::new("BepInEx/plugins");
+    reject_relative_reparse(game_dir, relative)?;
+    let root = game_dir.join(relative);
+    reject_relative_reparse(&root, Path::new(&plugin.path))?;
+    verify_reviewed_bytes(&root.join(&plugin.path), plugin)
+}
+
 /// Move unmanaged DLLs outside BepInEx's plugin scan without deleting them.
-/// The caller supplies the broader game transaction used for rollback.
 pub fn quarantine_unmanaged_plugins(
     profiles_root: &Path,
     profile_id: &str,
     game_dir: &Path,
-    selected_paths: &[String],
+    selected_paths: &[UnmanagedPluginSelection],
+) -> io::Result<Vec<UnmanagedPlugin>> {
+    move_unmanaged_plugins_with(
+        profiles_root,
+        profile_id,
+        game_dir,
+        selected_paths,
+        UnmanagedAction::Quarantine,
+        |source, destination| fs::rename(source, destination),
+    )
+}
+
+pub fn delete_unmanaged_plugins(
+    profiles_root: &Path,
+    profile_id: &str,
+    game_dir: &Path,
+    selected_paths: &[UnmanagedPluginSelection],
+) -> io::Result<Vec<UnmanagedPlugin>> {
+    move_unmanaged_plugins_with(
+        profiles_root,
+        profile_id,
+        game_dir,
+        selected_paths,
+        UnmanagedAction::Delete,
+        |source, destination| fs::rename(source, destination),
+    )
+}
+
+enum UnmanagedAction {
+    Quarantine,
+    Delete,
+}
+
+fn quarantine_manifest(plugins: &[UnmanagedPlugin], created_at: u128) -> io::Result<Vec<u8>> {
+    let manifest = PluginQuarantineManifest {
+        created_at,
+        files: plugins
+            .iter()
+            .map(|plugin| QuarantinedPlugin {
+                original_path: plugin.path.clone(),
+                size: plugin.size,
+                sha256: plugin.sha256.clone(),
+            })
+            .collect(),
+    };
+    let bytes = serde_json::to_vec_pretty(&manifest)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+    if bytes.len() as u64 > MAX_MANAGED_MARKER_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "plugin quarantine manifest is too large",
+        ));
+    }
+    Ok(bytes)
+}
+
+fn move_unmanaged_plugins_with(
+    profiles_root: &Path,
+    profile_id: &str,
+    game_dir: &Path,
+    selected_paths: &[UnmanagedPluginSelection],
+    action: UnmanagedAction,
+    mut rename: impl FnMut(&Path, &Path) -> io::Result<()>,
 ) -> io::Result<Vec<UnmanagedPlugin>> {
     let _guard = SYNC_LOCK
         .lock()
@@ -2611,7 +3290,26 @@ pub fn quarantine_unmanaged_plugins(
         unmanaged_plugins_unlocked(profiles_root, profile_id, game_dir)?,
         selected_paths,
     )?;
-
+    let check_path = |path: &Path| {
+        let relative = path.strip_prefix(game_dir).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "plugin path escaped game folder",
+            )
+        })?;
+        reject_relative_reparse(game_dir, relative)
+    };
+    let require_vacant = |path: &Path| {
+        check_path(path)?;
+        match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+            Ok(_) => Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!("refusing to replace {}", path.display()),
+            )),
+        }
+    };
     let created_at = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_err(|_| io::Error::other("system clock is before the Unix epoch"))?
@@ -2621,110 +3319,157 @@ pub fn quarantine_unmanaged_plugins(
         std::process::id(),
         QUARANTINE_COUNTER.fetch_add(1, Ordering::Relaxed)
     );
-    let destination_root = game_dir
-        .join("BepInEx")
-        .join(UNMANAGED_QUARANTINE_DIR)
-        .join(batch_name);
-    fs::create_dir_all(destination_root.join("plugins"))?;
-    crate::profile::reject_reparse(&destination_root)?;
-
-    let source_root = game_dir.join("BepInEx").join("plugins");
-    let mut manifest_files = Vec::with_capacity(plugins.len());
-    for plugin in &plugins {
-        let source = source_root.join(&plugin.path);
-        let metadata = fs::symlink_metadata(&source)?;
-        if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() != plugin.size
-        {
+    let bepinex = game_dir.join("BepInEx");
+    let source_root = bepinex.join("plugins");
+    let (batch, manifest) = match action {
+        UnmanagedAction::Quarantine => {
+            let bytes = quarantine_manifest(&plugins, created_at)?;
+            let quarantine = bepinex.join(UNMANAGED_QUARANTINE_DIR);
+            check_path(&quarantine)?;
+            fs::create_dir_all(&quarantine)?;
+            (quarantine.join(batch_name), Some(bytes))
+        }
+        UnmanagedAction::Delete => (
+            bepinex.join(format!(".perfectsync-delete-{batch_name}")),
+            None,
+        ),
+    };
+    check_path(&batch)?;
+    fs::create_dir(&batch)?;
+    let pending = batch.join(QUARANTINE_MANIFEST_PENDING);
+    let verify_manifest = |digest: [u8; 32]| {
+        check_path(&pending)?;
+        if regular_file_digest(&pending)? != Some(digest) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                format!("plugin changed before quarantine: {}", plugin.path),
+                "pending quarantine manifest changed",
             ));
         }
-        let digest = regular_file_digest(&source)?
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "plugin disappeared"))?;
-        manifest_files.push(QuarantinedPlugin {
-            original_path: plugin.path.clone(),
-            size: plugin.size,
-            sha256: digest_hex(digest),
-        });
-    }
-    let manifest = PluginQuarantineManifest {
-        created_at,
-        files: manifest_files,
+        Ok(())
     };
-    let manifest_bytes = serde_json::to_vec_pretty(&manifest)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    if manifest_bytes.len() as u64 > MAX_MANAGED_MARKER_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "plugin quarantine manifest is too large",
-        ));
-    }
-    let pending = destination_root.join(QUARANTINE_MANIFEST_PENDING);
-    let mut manifest_file = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(&pending)?;
-    manifest_file.write_all(&manifest_bytes)?;
-    manifest_file.sync_all()?;
-    drop(manifest_file);
-
+    let mut pending_digest = None;
+    let mut directories = BTreeSet::new();
     let mut moved = Vec::with_capacity(plugins.len());
     let result = (|| {
+        if let Some(bytes) = manifest {
+            check_path(&pending)?;
+            write_new_synced(&pending, &bytes)?;
+            pending_digest = Some(Sha256::digest(&bytes).into());
+        }
+        let staged_root = batch.join("plugins");
+        check_path(&staged_root)?;
+        fs::create_dir(&staged_root)?;
+        directories.insert(staged_root.clone());
         for plugin in &plugins {
             let source = source_root.join(&plugin.path);
-            let destination = destination_root.join("plugins").join(&plugin.path);
-            if let Some(parent) = destination.parent() {
-                fs::create_dir_all(parent)?;
-                crate::profile::reject_reparse(parent)?;
+            let mut destination = staged_root.clone();
+            if let Some(parent) = Path::new(&plugin.path).parent() {
+                for component in parent.components() {
+                    destination.push(component);
+                    if !directories.contains(&destination) {
+                        check_path(&destination)?;
+                        fs::create_dir(&destination)?;
+                        directories.insert(destination.clone());
+                    }
+                }
             }
-            crate::profile::reject_reparse(&destination)?;
-            fs::rename(&source, &destination)?;
-            moved.push((source, destination));
+            destination.push(&plugin.name);
+            verify_unmanaged_plugin(game_dir, plugin)?;
+            require_vacant(&destination)?;
+            rename(&source, &destination)?;
+            moved.push((plugin, source, destination));
         }
-        fs::rename(&pending, destination_root.join(QUARANTINE_MANIFEST))
+        for (plugin, _, destination) in &moved {
+            check_path(destination)?;
+            verify_reviewed_bytes(destination, plugin)?;
+        }
+        for (_, source, _) in &moved {
+            require_vacant(source)?;
+        }
+        if let Some(digest) = pending_digest {
+            let published = batch.join(QUARANTINE_MANIFEST);
+            verify_manifest(digest)?;
+            require_vacant(&published)?;
+            fs::rename(&pending, published)?;
+        }
+        Ok::<_, io::Error>(())
     })();
-    if let Err(error) = result {
-        for (source, destination) in moved.into_iter().rev() {
-            if let Some(parent) = source.parent() {
-                let _ = fs::create_dir_all(parent);
-            }
-            let _ = fs::rename(destination, source);
-        }
-        let _ = fs::remove_dir_all(&destination_root);
-        return Err(error);
-    }
-    Ok(plugins)
-}
 
-/// Permanently remove selected unmanaged DLLs. The caller must provide rollback.
-pub fn delete_unmanaged_plugins(
-    profiles_root: &Path,
-    profile_id: &str,
-    game_dir: &Path,
-    selected_paths: &[String],
-) -> io::Result<Vec<UnmanagedPlugin>> {
-    let _guard = SYNC_LOCK
-        .lock()
-        .map_err(|_| io::Error::other("plugin sync lock is poisoned"))?;
-    let plugins = resolve_unmanaged_selection(
-        unmanaged_plugins_unlocked(profiles_root, profile_id, game_dir)?,
-        selected_paths,
-    )?;
-    let source_root = game_dir.join("BepInEx").join("plugins");
-    for plugin in &plugins {
-        let source = source_root.join(&plugin.path);
-        let metadata = fs::symlink_metadata(&source)?;
-        if metadata.file_type().is_symlink() || !metadata.is_file() || metadata.len() != plugin.size
-        {
+    let remove_staged = |path: &Path, plugin: &UnmanagedPlugin| {
+        check_path(path)?;
+        verify_reviewed_bytes(path, plugin)?;
+        fs::remove_file(path)
+    };
+    let remove_empty_batch = || {
+        for directory in directories.iter().rev() {
+            check_path(directory)?;
+            fs::remove_dir(directory)?;
+        }
+        check_path(&batch)?;
+        fs::remove_dir(&batch)
+    };
+    if let Err(error) = result {
+        let mut failure = None;
+        for (plugin, source, destination) in moved.iter().rev() {
+            let restore = (|| {
+                check_path(destination)?;
+                verify_reviewed_bytes(destination, plugin)?;
+                check_path(source)?;
+                fs::hard_link(destination, source)?;
+                verify_unmanaged_plugin(game_dir, plugin)?;
+                remove_staged(destination, plugin)
+            })();
+            if let Err(restore_error) = restore {
+                failure.get_or_insert_with(|| {
+                    io::Error::new(
+                        restore_error.kind(),
+                        format!(
+                            "could not restore {} from {}: {restore_error}",
+                            plugin.path,
+                            destination.display()
+                        ),
+                    )
+                });
+            }
+        }
+        let rollback = (|| {
+            if let Some(failure) = failure {
+                return Err(failure);
+            }
+            if let Some(digest) = pending_digest {
+                verify_manifest(digest)?;
+                fs::remove_file(&pending)?;
+            }
+            remove_empty_batch()
+        })();
+        if let Err(rollback_error) = rollback {
             return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("plugin changed before deletion: {}", plugin.path),
+                error.kind(),
+                format!(
+                    "{error}; plugin rollback incomplete: {rollback_error}. Check recovery files in {}",
+                    batch.display()
+                ),
             ));
         }
+        return Err(error);
     }
-    for plugin in &plugins {
-        fs::remove_file(source_root.join(&plugin.path))?;
+
+    if matches!(action, UnmanagedAction::Delete) {
+        let cleanup = (|| {
+            for (plugin, _, destination) in &moved {
+                remove_staged(destination, plugin)?;
+            }
+            remove_empty_batch()
+        })();
+        if let Err(error) = cleanup {
+            return Err(io::Error::new(
+                error.kind(),
+                format!(
+                    "Selected plugins were removed from the game, but permanent deletion is incomplete: {error}. Check remaining files in {}",
+                    batch.display()
+                ),
+            ));
+        }
     }
     Ok(plugins)
 }
@@ -2800,93 +3545,12 @@ pub fn sync_profile_plugins_shadowing(
     crate::profile::reject_reparse(&destination)?;
     recover_interrupted_plugin_sync(&destination)?;
     let marker = destination.join(MANAGED_PLUGINS_MARKER);
-    let mut previously_owned = read_managed_plugins(&marker)?;
-    if shadowed_names.len() > MAX_MANAGED_PLUGINS {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "too many shadowed plugin names",
-        ));
-    }
-    let mut shadowed = HashSet::with_capacity(shadowed_names.len());
-    for name in shadowed_names {
-        crate::profile::validate_dll_name(name)
-            .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
-        if !shadowed.insert(name.to_ascii_lowercase()) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "shadowed plugin names collide case-insensitively",
-            ));
-        }
-    }
+    let profile = crate::profile::ProfileStore::new(profiles_root).load(profile_id)?;
+    let mut previously_owned = read_managed_plugins(&marker, profile.is_none())?;
+    let package = managed_tou_plugin_paths(game_dir)?;
+    let shadowed = shadowed_profile_plugins(shadowed_names, &package)?;
     previously_owned.retain(|name| !shadowed.contains(name));
-
-    let mut selected = HashMap::<String, (String, PathBuf, u64)>::new();
-    let mut total_source_bytes = 0_u64;
-    for entry in fs::read_dir(&source)? {
-        let entry = entry?;
-        let file_type = entry.file_type()?;
-        if file_type.is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "profile plugins contain a symlink",
-            ));
-        }
-        if !file_type.is_file() {
-            continue;
-        }
-        let name = entry.file_name().into_string().map_err(|_| {
-            io::Error::new(io::ErrorKind::InvalidData, "non-Unicode plugin filename")
-        })?;
-        if !name.to_ascii_lowercase().ends_with(".dll") {
-            continue;
-        }
-        crate::profile::validate_dll_name(&name)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-        let key = name.to_ascii_lowercase();
-        if shadowed.contains(&key) {
-            continue;
-        }
-        if selected.contains_key(&key) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "profile has case-colliding DLLs",
-            ));
-        }
-        if selected.len() >= MAX_MANAGED_PLUGINS {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "profile has too many managed plugins",
-            ));
-        }
-        let path = entry.path();
-        let metadata = fs::symlink_metadata(&path)?;
-        if !metadata.is_file() || metadata.len() == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "profile DLL is empty or not regular",
-            ));
-        }
-        let length = metadata.len();
-        if length > MAX_MANAGED_PLUGIN_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "profile DLL exceeds the managed plugin size limit",
-            ));
-        }
-        total_source_bytes = total_source_bytes.checked_add(length).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "managed plugin aggregate size overflow",
-            )
-        })?;
-        if total_source_bytes > MAX_MANAGED_PLUGIN_TOTAL_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "profile DLLs exceed the aggregate size limit",
-            ));
-        }
-        selected.insert(key, (name, path, length));
-    }
+    let selected = selected_profile_plugins(&source, profile.as_ref(), &shadowed)?;
 
     let mut owned_targets = HashMap::new();
     if destination.is_dir() {
@@ -2910,9 +3574,8 @@ pub fn sync_profile_plugins_shadowing(
             }
             let key = name.to_ascii_lowercase();
             if !previously_owned.contains(&key) {
-                if let Some((_, source, _)) = selected.get(&key) {
-                    let same_file = file_type.is_file()
-                        && regular_file_digest(&entry.path())? == regular_file_digest(source)?;
+                if let Some(source) = selected.get(&key) {
+                    let same_file = file_type.is_file() && source.matches(&entry.path())?;
                     if same_file {
                         previously_owned.insert(key.clone());
                     } else {
@@ -2962,29 +3625,39 @@ pub fn sync_profile_plugins_shadowing(
     let journal_path = transaction.join(PLUGIN_SYNC_JOURNAL);
     let result = (|| {
         fs::create_dir(&stage)?;
-        let mut managed_names = Vec::new();
-        for (key, (name, path, expected_len)) in &selected {
-            let staged_name = owned_targets.get(key).map_or(name.as_str(), String::as_str);
-            copy_bounded_profile_dll(path, &stage.join(staged_name), *expected_len)?;
-            managed_names.push(
-                owned_targets
-                    .get(key)
-                    .cloned()
-                    .unwrap_or_else(|| name.clone()),
-            );
+        let mut target_set: HashSet<PathBuf> = owned_targets.values().map(PathBuf::from).collect();
+        for (key, plugin) in &selected {
+            let name = owned_targets.get(key).unwrap_or(&plugin.name);
+            copy_bounded_profile_dll(&plugin.path, &stage.join(name), plugin.size)?;
+            target_set.insert(PathBuf::from(name));
         }
-        managed_names.sort_by_key(|name| name.to_ascii_lowercase());
-        let mut target_set: HashSet<PathBuf> = owned_targets
-            .values()
-            .map(|name| PathBuf::from(name.as_str()))
-            .collect();
-        target_set.extend(
-            managed_names
-                .iter()
-                .map(|name| PathBuf::from(name.as_str())),
-        );
+        let mut targets: Vec<_> = target_set.into_iter().collect();
+        targets.sort();
+        let mut journal = PluginSyncJournal {
+            targets: Vec::with_capacity(targets.len() + 1),
+        };
+        let mut names = Vec::with_capacity(selected.len());
+        let mut hashes = Vec::with_capacity(selected.len());
+        for relative in &targets {
+            let name = relative.to_str().unwrap().to_string();
+            let new_sha256 = regular_file_digest(&stage.join(relative))?;
+            if let Some(plugin) = selected.get(&name.to_ascii_lowercase()) {
+                let hash = new_sha256.ok_or_else(|| {
+                    io::Error::new(io::ErrorKind::NotFound, "staged plugin disappeared")
+                })?;
+                plugin.verify_digest(&hash)?;
+                names.push(name.clone());
+                hashes.push(digest_hex(hash));
+            }
+            journal.targets.push(PluginSyncTarget {
+                old_sha256: regular_file_digest(&destination.join(relative))?,
+                new_sha256,
+                name,
+            });
+        }
         let marker_json = serde_json::to_vec(&ManagedPlugins {
-            names: managed_names,
+            names,
+            sha256: Some(hashes),
         })
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         if marker_json.len() as u64 > MAX_MANAGED_MARKER_BYTES {
@@ -3001,33 +3674,12 @@ pub fn sync_profile_plugins_shadowing(
         marker_file.sync_all()?;
         drop(marker_file);
 
-        let marker_relative = PathBuf::from(MANAGED_PLUGINS_MARKER);
-        target_set.insert(marker_relative.clone());
-        let mut targets: Vec<_> = target_set.into_iter().collect();
-        targets.sort();
-        targets.retain(|relative| relative != &marker_relative);
-        targets.push(marker_relative);
-        let journal = PluginSyncJournal {
-            targets: targets
-                .iter()
-                .map(|relative| {
-                    let name = relative
-                        .to_str()
-                        .ok_or_else(|| {
-                            io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "plugin transaction target is not Unicode",
-                            )
-                        })?
-                        .to_string();
-                    Ok(PluginSyncTarget {
-                        old_sha256: regular_file_digest(&destination.join(relative))?,
-                        new_sha256: regular_file_digest(&stage.join(relative))?,
-                        name,
-                    })
-                })
-                .collect::<io::Result<Vec<_>>>()?,
-        };
+        targets.push(PathBuf::from(MANAGED_PLUGINS_MARKER));
+        journal.targets.push(PluginSyncTarget {
+            old_sha256: regular_file_digest(&marker)?,
+            new_sha256: Some(Sha256::digest(&marker_json).into()),
+            name: MANAGED_PLUGINS_MARKER.to_string(),
+        });
         let journal_json = serde_json::to_vec(&journal)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
         if journal_json.len() as u64 > MAX_PLUGIN_SYNC_JOURNAL_BYTES {
@@ -3056,7 +3708,7 @@ pub fn sync_profile_plugins_shadowing(
             b"committed",
         )
     })();
-    if (result.is_ok() || !journal_path.exists())
+    if (result.is_ok() || matches!(journal_path.try_exists(), Ok(false)))
         && validate_sync_transaction_tree(&transaction).is_ok()
     {
         let _ = remove_any(&transaction);
@@ -3083,7 +3735,7 @@ fn valid_levelimposter_map_name(name: &str) -> bool {
 
 fn read_managed_levelimposter_maps(marker: &Path) -> io::Result<HashSet<String>> {
     let metadata = match fs::symlink_metadata(marker) {
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+        Ok(metadata) if crate::profile::is_reparse(&metadata) || !metadata.is_file() => {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "managed LevelImposter map marker is not a regular file",
@@ -3120,16 +3772,18 @@ fn read_managed_levelimposter_maps(marker: &Path) -> io::Result<HashSet<String>>
 }
 
 pub fn levelimposter_maps_are_current(game_dir: &Path, map_ids: &[String]) -> io::Result<bool> {
-    let marker = game_dir
-        .join("BepInEx")
-        .join("plugins")
-        .join(LEVELIMPOSTER_MAP_DIRECTORY)
-        .join(MANAGED_LEVELIMPOSTER_MAPS_MARKER);
-    let managed = read_managed_levelimposter_maps(&marker)?;
+    let relative = Path::new("BepInEx/plugins").join(LEVELIMPOSTER_MAP_DIRECTORY);
+    reject_relative_reparse(game_dir, &relative)?;
+    let directory = game_dir.join(relative);
+    let managed =
+        read_managed_levelimposter_maps(&directory.join(MANAGED_LEVELIMPOSTER_MAPS_MARKER))?;
     let mut expected = HashSet::with_capacity(map_ids.len());
     for id in map_ids {
-        let name = format!("{id}.lim2").to_ascii_lowercase();
-        if !valid_levelimposter_map_name(&name) || !expected.insert(name) {
+        let name = format!("{id}.lim2");
+        if !valid_levelimposter_map_name(&name)
+            || !expected.insert(name.to_ascii_lowercase())
+            || !regular_nonempty(&directory.join(name))
+        {
             return Ok(false);
         }
     }
@@ -3176,9 +3830,10 @@ pub fn sync_levelimposter_maps(
     let _guard = SYNC_LOCK
         .lock()
         .map_err(|_| io::Error::other("map sync lock is poisoned"))?;
-    let source = checked_profile_bepinex_dir(profiles_root, profile_id)?
-        .join("plugins")
-        .join(LEVELIMPOSTER_MAP_DIRECTORY);
+    let source_plugins = checked_profile_bepinex_dir(profiles_root, profile_id)?.join("plugins");
+    crate::profile::reject_reparse(&source_plugins)?;
+    let source = source_plugins.join(LEVELIMPOSTER_MAP_DIRECTORY);
+    crate::profile::reject_reparse(&source)?;
     let destination = game_dir
         .join("BepInEx")
         .join("plugins")
@@ -3220,7 +3875,8 @@ pub fn sync_levelimposter_maps(
                     ));
                 }
                 let metadata = fs::symlink_metadata(entry.path())?;
-                if !metadata.is_file()
+                if crate::profile::is_reparse(&metadata)
+                    || !metadata.is_file()
                     || metadata.len() == 0
                     || metadata.len() > MAX_MANAGED_LEVELIMPOSTER_MAP_BYTES
                 {
@@ -3259,12 +3915,13 @@ pub fn sync_levelimposter_maps(
 
     let marker = destination.join(MANAGED_LEVELIMPOSTER_MAPS_MARKER);
     let previously_owned = read_managed_levelimposter_maps(&marker)?;
-    if !destination.exists() && selected.is_empty() && previously_owned.is_empty() {
+    if !destination.try_exists()? && selected.is_empty() && previously_owned.is_empty() {
         return Ok(());
     }
-    if destination.exists() {
+    let mut existing = HashMap::new();
+    if destination.try_exists()? {
         let metadata = fs::symlink_metadata(&destination)?;
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
+        if crate::profile::is_reparse(&metadata) || !metadata.is_dir() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "game LevelImposter map path is not a regular directory",
@@ -3295,10 +3952,12 @@ pub fn sync_levelimposter_maps(
                     format!("managed LevelImposter map would overwrite unmanaged file {name}"),
                 ));
             }
-            if previously_owned.contains(&key) && !file_type.is_file() {
+            if previously_owned.contains(&key)
+                && (!file_type.is_file() || existing.insert(key, name).is_some())
+            {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "managed LevelImposter map target is not a regular file",
+                    "ambiguous managed LevelImposter map target",
                 ));
             }
         }
@@ -3306,64 +3965,43 @@ pub fn sync_levelimposter_maps(
         fs::create_dir_all(&destination)?;
     }
 
-    for name in &previously_owned {
-        let target = destination.join(name);
-        match fs::symlink_metadata(&target) {
-            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "managed LevelImposter map target changed type",
-                ));
-            }
-            Ok(_) => fs::remove_file(target)?,
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
+    let stage = crate::profile::unique_sibling(&destination, "map-stage")?;
+    let backup = crate::profile::unique_sibling(&destination, "map-backup")?;
+    fs::create_dir(&stage)?;
+    let result = (|| {
+        let mut managed_names = Vec::with_capacity(selected.len());
+        for (key, (name, source, expected_len)) in &selected {
+            let name = existing.entry(key.clone()).or_insert_with(|| name.clone());
+            copy_bounded_levelimposter_map(source, &stage.join(&*name), *expected_len)?;
+            managed_names.push(name.clone());
         }
-    }
-
-    let mut managed_names = Vec::with_capacity(selected.len());
-    for (name, source, expected_len) in selected.values() {
-        let target = destination.join(name);
-        let temporary = crate::profile::unique_sibling(&target, "map-sync")?;
-        let result = copy_bounded_levelimposter_map(source, &temporary, *expected_len)
-            .and_then(|()| fs::rename(&temporary, &target));
-        if result.is_err() {
-            let _ = fs::remove_file(&temporary);
+        managed_names.sort_by_key(|name| name.to_ascii_lowercase());
+        let marker_json = serde_json::to_vec(&ManagedLevelImposterMaps {
+            names: managed_names,
+        })
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        if marker_json.len() as u64 > MAX_MANAGED_MARKER_BYTES {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "managed LevelImposter map marker would be too large",
+            ));
         }
-        result?;
-        managed_names.push(name.clone());
-    }
-    managed_names.sort_by_key(|name| name.to_ascii_lowercase());
-    let marker_json = serde_json::to_vec(&ManagedLevelImposterMaps {
-        names: managed_names,
-    })
-    .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    if marker_json.len() as u64 > MAX_MANAGED_MARKER_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "managed LevelImposter map marker would be too large",
-        ));
-    }
-    let temporary_marker = crate::profile::unique_sibling(&marker, "map-marker")?;
-    let marker_result = (|| {
-        let mut file = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(&temporary_marker)?;
-        file.write_all(&marker_json)?;
-        file.sync_all()?;
-        drop(file);
-        match fs::remove_file(&marker) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        fs::rename(&temporary_marker, &marker)
+        let marker = Path::new(MANAGED_LEVELIMPOSTER_MAPS_MARKER);
+        write_new_synced(&stage.join(marker), &marker_json)?;
+        let mut targets: Vec<_> = existing.into_values().map(PathBuf::from).collect();
+        targets.push(marker.to_path_buf());
+        commit_staged_files_with_sentinel(
+            &stage,
+            &destination,
+            &backup,
+            &targets,
+            &[],
+            Some(marker),
+            |source, destination| fs::rename(source, destination),
+        )
     })();
-    if marker_result.is_err() {
-        let _ = fs::remove_file(temporary_marker);
-    }
-    marker_result
+    let _ = fs::remove_dir_all(stage);
+    result
 }
 #[cfg(test)]
 mod tests {
@@ -3422,6 +4060,14 @@ mod tests {
     }
 
     fn make_tou_package_zip(identity: u8, include_legacy: bool) -> Vec<u8> {
+        tou_zip_with_variant(
+            identity,
+            include_legacy,
+            crate::tou_cosmetics::LEGACY_PACKAGE_FILES,
+        )
+    }
+
+    fn tou_zip_with_variant(identity: u8, include_legacy: bool, variant: &[&str]) -> Vec<u8> {
         let mut bytes = Vec::new();
         {
             let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut bytes));
@@ -3440,9 +4086,18 @@ mod tests {
                 writer.start_file(path, options).unwrap();
                 writer.write_all(&[identity]).unwrap();
             }
-            for required in crate::profile::TOU_REQUIRED_FILES {
+            for required in crate::profile::TOU_REQUIRED_FILES.iter().chain(variant) {
                 writer
                     .start_file(format!("Tou/BepInEx/{required}"), options)
+                    .unwrap();
+                writer.write_all(&[identity]).unwrap();
+            }
+            if variant == crate::tou_cosmetics::MODERN_PACKAGE_FILES {
+                writer
+                    .start_file(
+                        "Tou/CorsacCosmetics/Bundles/Bundles/TownOfUs.Tori.ccb",
+                        options,
+                    )
                     .unwrap();
                 writer.write_all(&[identity]).unwrap();
             }
@@ -3455,6 +4110,210 @@ mod tests {
             writer.finish().unwrap();
         }
         bytes
+    }
+
+    fn current_tou_zip(omit: &str, extra: &str) -> Vec<u8> {
+        let mut writer = zip::ZipWriter::new(io::Cursor::new(Vec::new()));
+        let options = zip::write::SimpleFileOptions::default();
+        for dir in [
+            "",
+            "CorsacCosmetics/NamePlates/",
+            "CorsacCosmetics/Nameplates/",
+        ] {
+            writer
+                .add_directory(format!("TouMira-x64-Release /{dir}"), options)
+                .unwrap();
+        }
+        for path in [
+            "winhttp.dll",
+            "doorstop_config.ini",
+            "dotnet/coreclr.dll",
+            "BepInEx/core/BepInEx.Unity.IL2CPP.dll",
+            "BepInEx/patchers/Il2CppInteropGcFix.dll",
+            "BepInEx/patchers/ThetaHalo.SplashScreen/SplashScreen.PatcherPlugin.dll",
+            "BepInEx/patchers/ThetaHalo.SplashScreen/ThetaHalo.BepInExSplash.exe",
+            "BepInEx/patchers/ThetaHalo.SplashScreen/raylib.dll",
+            "BepInEx/patchers/ThetaHalo.SplashScreen/splash.log",
+            "BepInEx/config/at.duikbo.regioninstall.cfg",
+            "BepInEx/config/BepInEx.cfg",
+            "BepInEx/plugins/Mini.RegionInstall.dll",
+            "BepInEx/plugins/Reactor.dll",
+            "BepInEx/plugins/MiraAPI.dll",
+            "BepInEx/plugins/TownOfUsMira.dll",
+            "BepInEx/plugins/AchievementsAPI.dll",
+            "BepInEx/plugins/CorsacCosmetics.dll",
+            "CorsacCosmetics/Bundles/TownOfUs.Tori.ccb",
+        ] {
+            if path != omit {
+                writer
+                    .start_file(format!("TouMira-x64-Release /{path}"), options)
+                    .unwrap();
+                writer.write_all(b"release").unwrap();
+            }
+        }
+        if !extra.is_empty() {
+            writer.start_file(extra, options).unwrap();
+            writer.write_all(b"unapproved").unwrap();
+        }
+        writer.finish().unwrap().into_inner()
+    }
+
+    #[test]
+    fn current_tou_package_owns_cosmetics_and_suppresses_only_the_crossover_splash_patcher() {
+        let tmp = tempfile::tempdir().unwrap();
+        let game = tmp.path().join("game");
+        fs::create_dir(&game).unwrap();
+        let zip = current_tou_zip("", "");
+        assert!(extract_all(&zip, &game).is_err());
+        crate::profile::install_tou_bundle_zip_bytes(tmp.path(), "p1", &zip).unwrap();
+        assert_eq!(
+            fs::read(tmp.path().join("p1/BepInEx/plugins/TownOfUsMira.dll")).unwrap(),
+            b"release"
+        );
+        assert!(!tmp
+            .path()
+            .join("p1/BepInEx/plugins/CorsacCosmetics.dll")
+            .exists());
+        let splash =
+            game.join("BepInEx/patchers/ThetaHalo.SplashScreen/SplashScreen.PatcherPlugin.dll");
+        let gc = game.join("BepInEx/patchers/Il2CppInteropGcFix.dll");
+        let bundle = game.join("CorsacCosmetics/Bundles/TownOfUs.Tori.ccb");
+        install_tou_package(&zip, &game, "a1", "be.999", Runtime::Native).unwrap();
+        assert!(has_loader(&game));
+        assert!(splash.is_file());
+        assert!(!game
+            .join("BepInEx/patchers/ThetaHalo.SplashScreen/splash.log")
+            .exists());
+        assert!(tou_package_is_current(&game, "a1").unwrap());
+        assert_eq!(fs::read(&bundle).unwrap(), b"release");
+        assert!(game.join("CorsacCosmetics/NamePlates").is_dir());
+        assert!(!game.join("TouMira-x64-Release").exists());
+        let log = game.join("BepInEx/patchers/ThetaHalo.SplashScreen/splash.log");
+        fs::write(&log, b"local log").unwrap();
+        install_tou_package(&zip, &game, "a2", "be.999", Runtime::Crossover).unwrap();
+        assert!(!splash.exists());
+        assert!(gc.is_file());
+        assert!(tou_package_is_current(&game, "a2").unwrap());
+        fs::write(&bundle, b"personal").unwrap();
+        assert!(!tou_package_is_current(&game, "a2").unwrap());
+        assert!(remove_tou_package(&game).is_err());
+        assert_eq!(fs::read(&bundle).unwrap(), b"personal");
+        fs::write(&bundle, b"release").unwrap();
+        remove_tou_package(&game).unwrap();
+        assert!(!bundle.exists());
+        assert!(!gc.exists());
+        assert_eq!(fs::read(log).unwrap(), b"local log");
+    }
+
+    #[test]
+    fn legacy_tou_marker_cannot_claim_untracked_corsac_bundles() {
+        let tmp = tempfile::tempdir().unwrap();
+        let game = tmp.path();
+        fs::create_dir(game.join("BepInEx")).unwrap();
+        let bundle = game.join("CorsacCosmetics/Bundles/TownOfUs.Tori.ccb");
+        fs::create_dir_all(bundle.parent().unwrap()).unwrap();
+        fs::write(&bundle, b"personal").unwrap();
+        fs::write(
+            game.join("BepInEx").join(MANAGED_TOU_PACKAGE_MARKER),
+            br#"{"key":"a1","files":["CorsacCosmetics/Bundles/TownOfUs.Tori.ccb"]}"#,
+        )
+        .unwrap();
+        assert!(!tou_package_is_current(game, "a1").unwrap());
+        assert!(remove_tou_package(game).is_err());
+        assert_eq!(fs::read(bundle).unwrap(), b"personal");
+    }
+
+    #[test]
+    fn current_tou_package_rejects_unsafe_roots_paths_and_undisclosed_plugins() {
+        let tmp = tempfile::tempdir().unwrap();
+        let game = tmp.path().join("game");
+        fs::create_dir(&game).unwrap();
+        let reject = |zip: Vec<u8>| {
+            assert!(crate::profile::install_tou_bundle_zip_bytes(tmp.path(), "p1", &zip).is_err());
+            assert!(install_tou_package(&zip, &game, "ab", "be.999", Runtime::Native).is_err());
+            assert!(!tmp.path().join("p1").exists());
+            assert!(!game.join("BepInEx").exists());
+        };
+        for path in [
+            "BepInEx/plugins/TownOfUsMira.dll",
+            "TouMira-x64-Release/BepInEx/plugins/Reactor.dll",
+            "TouMira-x64-Release /../escape.dll",
+            "TouMira-x64-Release /BepInEx/config/CON.cfg",
+            "TouMira-x64-Release /BepInEx/config /test.cfg",
+            "TouMira-x64-Release /BepInEx/plugins/Other.dll",
+            "TouMira-x64-Release /BepInEx/plugins/sub/Other.dll",
+            "TouMira-x64-Release /BepInEx/plugins/REACTOR.dll",
+            "TouMira-x64-Release /BepInEx/patchers/Other.dll",
+            "TouMira-x64-Release /CorsacCosmetics/Nameplates/Other.dll",
+            "TouMira-x64-Release /CorsacCosmetics/Bundles/TownOfUs.Evil.dll",
+            "TouMira-x64-Release /CorsacCosmetics/Bundles/TownOfUs.Tori.ccb:mod",
+        ] {
+            reject(current_tou_zip("", path));
+        }
+        let collision = current_tou_zip(
+            "",
+            "TouMira-x64-Release /CorsacCosmetics/Bundles/TownOfUs.TORI.ccb",
+        );
+        assert!(install_tou_package(&collision, &game, "ab", "be.999", Runtime::Native).is_err());
+        assert!(!game.join("CorsacCosmetics").exists());
+        for missing in [
+            "BepInEx/core/BepInEx.Unity.IL2CPP.dll",
+            "BepInEx/plugins/AchievementsAPI.dll",
+            "BepInEx/patchers/Il2CppInteropGcFix.dll",
+            "CorsacCosmetics/Bundles/TownOfUs.Tori.ccb",
+        ] {
+            reject(current_tou_zip(missing, ""));
+        }
+    }
+
+    #[test]
+    fn modern_package_supplies_both_providers_only_while_enabled() {
+        let tmp = tempfile::tempdir().unwrap();
+        let game = tmp.path().join("game");
+        fs::create_dir(&game).unwrap();
+        let profiles = tmp.path().join("profiles");
+        let plugins = profile_plugins_dir(&profiles, "p1");
+        let store = crate::profile::ProfileStore::new(&profiles);
+        let mut profile: crate::profile::ProfileRecord = serde_json::from_str(
+            r#"{"id":"p1","name":"Mira","crewColor":"blue","mods":[{"packageId":"AU-Avengers/TOU-Mira","name":"Mira","version":"1.7.9-beta1","source":"github","enabled":true,"tags":[],"file":"TownOfUsMira.dll"}]}"#,
+        ).unwrap();
+        store.save(&profile).unwrap();
+        let modern = crate::tou_cosmetics::MODERN_PACKAGE_FILES;
+        let zip = tou_zip_with_variant(b'2', true, modern);
+        crate::profile::install_tou_bundle_zip_bytes(&profiles, "p1", &zip).unwrap();
+        install_tou_package(&zip, &game, "ab", "be.999", Runtime::Native).unwrap();
+        let shadows = vec![
+            "Reactor.dll".into(),
+            "MiraAPI.dll".into(),
+            "Mini.RegionInstall.dll".into(),
+        ];
+        sync_profile_plugins_shadowing(&profiles, "p1", &game, &shadows).unwrap();
+        assert!(profile_plugins_are_current(&profiles, "p1", &game, &shadows).unwrap());
+        assert!(unmanaged_plugins(&profiles, "p1", &game)
+            .unwrap()
+            .is_empty());
+        for provider in ["CorsacCosmetics.dll", "AchievementsAPI.dll"] {
+            assert!(game.join("BepInEx/plugins").join(provider).is_file());
+            assert!(!plugins.join(provider).exists());
+        }
+        assert_eq!(
+            fs::read(game.join("CorsacCosmetics/Bundles/Bundles/TownOfUs.Tori.ccb")).unwrap(),
+            b"2"
+        );
+        let partial = tou_zip_with_variant(b'3', false, &modern[..1]);
+        assert!(install_tou_package(&partial, &game, "cd", "be.999", Runtime::Native).is_err());
+        assert!(crate::profile::install_tou_bundle_zip_bytes(&profiles, "p1", &partial).is_err());
+        assert_eq!(fs::read(plugins.join("TownOfUsMira.dll")).unwrap(), b"2");
+        assert!(tou_package_is_current(&game, "ab").unwrap());
+
+        profile.mods[0].enabled = false;
+        store.save(&profile).unwrap();
+        crate::profile::set_plugin_enabled(&profiles, "p1", "TownOfUsMira.dll", false).unwrap();
+        let next_game = tmp.path().join("next");
+        sync_profile_plugins(&profiles, "p1", &next_game).unwrap();
+        assert!(profile_plugins_are_current(&profiles, "p1", &next_game, &[]).unwrap());
+        assert!(!next_game.join("BepInEx/plugins/Legacy.dll").exists());
+        assert!(plugins.join("Legacy.dll").is_file());
     }
 
     #[test]
@@ -3473,6 +4332,7 @@ mod tests {
             &game,
             &first_key,
             "be.753+0d275a4",
+            Runtime::Native,
         )
         .unwrap();
         assert!(tou_package_is_current(&game, &first_key).unwrap());
@@ -3483,6 +4343,23 @@ mod tests {
         assert!(game.join("BepInEx/unity-libs/System.dll").is_file());
         assert!(game.join("steam_appid.txt").is_file());
         assert!(game.join("BepInEx/plugins/Legacy.dll").is_file());
+        assert!(install_tou_package(
+            &make_tou_package_zip(b'2', false),
+            &game,
+            &second_key,
+            "../bad",
+            Runtime::Native
+        )
+        .is_err());
+        assert!(tou_package_is_current(&game, &first_key).unwrap());
+        let conflict = game.join("BepInEx/plugins/CorsacCosmetics.dll");
+        fs::write(&conflict, b"personal").unwrap();
+        let modern = tou_zip_with_variant(b'2', false, crate::tou_cosmetics::MODERN_PACKAGE_FILES);
+        assert!(
+            install_tou_package(&modern, &game, &second_key, "be.753", Runtime::Native).is_err()
+        );
+        assert_eq!(fs::read(&conflict).unwrap(), b"personal");
+        assert!(tou_package_is_current(&game, &first_key).unwrap());
         let splash_original = game.join(SPLASH_SCREEN_ORIGINAL);
         let splash_runtime = game.join(SPLASH_SCREEN_RUNTIME_NAME);
         fs::rename(&splash_original, &splash_runtime).unwrap();
@@ -3498,6 +4375,7 @@ mod tests {
             &game,
             &second_key,
             "be.753+0d275a4",
+            Runtime::Native,
         )
         .unwrap();
         assert!(!tou_package_is_current(&game, &first_key).unwrap());
@@ -3634,6 +4512,21 @@ mod tests {
     }
 
     #[test]
+    fn patch_retry_preserves_unresolved_backup() {
+        let tmp = tempfile::tempdir().unwrap();
+        let game = tmp.path().join("game");
+        let pack = tmp.path().join("pack");
+        make_pack(&pack);
+        fs::create_dir(&game).unwrap();
+        install_pack(&pack, &game, "be.999").unwrap();
+        let old = game.join(DOORSTOP_PATCH_TRANSACTION).join("old");
+        fs::create_dir_all(&old).unwrap();
+        fs::write(old.join("winhttp.dll"), b"saved").unwrap();
+        assert!(install_windows_doorstop_patch(b"invalid", &game, "4.5.1", "x86").is_err());
+        assert_eq!(fs::read(old.join("winhttp.dll")).unwrap(), b"saved");
+    }
+
+    #[test]
     fn installs_pack_into_game_dir() {
         let tmp = tempfile::tempdir().unwrap();
         let pack = tmp.path().join("pack");
@@ -3666,6 +4559,46 @@ mod tests {
     }
 
     #[test]
+    fn loader_repair_restores_missing_runtime_and_keeps_user_configuration() {
+        let tmp = tempfile::tempdir().unwrap();
+        let game = tmp.path().join("game");
+        let pack = tmp.path().join("pack");
+        make_pack(&pack);
+        fs::create_dir(&game).unwrap();
+        install_pack(&pack, &game, "be.999").unwrap();
+        fs::remove_file(game.join("dotnet/coreclr.dll")).unwrap();
+        assert!(!has_loader(&game));
+        let config = game.join("BepInEx/config/BepInEx.cfg");
+        fs::write(&config, "[Personal]\nColor = green\n").unwrap();
+        install_pack(&pack, &game, "be.1000").unwrap();
+        assert!(has_loader(&game));
+        assert!(fs::read_to_string(config)
+            .unwrap()
+            .contains("Color = green"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_pack_core_and_loader_marker_are_not_trusted() {
+        let tmp = tempfile::tempdir().unwrap();
+        let pack = tmp.path().join("pack");
+        let game = tmp.path().join("game");
+        make_pack(&pack);
+        fs::create_dir(&game).unwrap();
+        install_pack(&pack, &game, "be.999").unwrap();
+        let external = tmp.path().join("external");
+        fs::rename(pack.join("BepInEx/core"), &external).unwrap();
+        std::os::unix::fs::symlink(&external, pack.join("BepInEx/core")).unwrap();
+        assert!(locate_pack_root(&pack).is_none());
+        assert!(install_pack(&pack, &game, "be.1000").is_err());
+        assert_eq!(installed_version(&game).as_deref(), Some("be.999"));
+        let marker = game.join("BepInEx").join(LOADER_MARKER);
+        fs::remove_file(&marker).unwrap();
+        std::os::unix::fs::symlink(external.join(IL2CPP_PRELOADER), marker).unwrap();
+        assert!(!has_loader(&game));
+    }
+
+    #[test]
     fn parses_latest_build_from_listing_html() {
         let html = r#"
           <a href="projects/bepinex_be/762/BepInEx-Unity.IL2CPP-win-x86-6.0.0-be.762%2Bbd467c9.zip">x</a>
@@ -3695,6 +4628,26 @@ mod tests {
         .unwrap();
         assert!(cfg.contains("[Logging.Console]"));
         assert!(cfg.contains("Enabled = false"));
+    }
+
+    #[test]
+    fn applying_console_policy_twice_preserves_unrelated_profile_settings() {
+        let tmp = tempfile::tempdir().unwrap();
+        let config = tmp.path().join("BepInEx/config/BepInEx.cfg");
+        fs::create_dir_all(config.parent().unwrap()).unwrap();
+        fs::write(
+            &config,
+            "\u{feff}[Other]\r\nEnabled = true\r\n# keep\r\n[Logging.Console]\r\nEnabled = true\r\n[Logging.Disk]\r\nEnabled = false\r\nLogLevels = Info\r\n",
+        )
+        .unwrap();
+        write_console_off(tmp.path()).unwrap();
+        let first = fs::read_to_string(&config).unwrap();
+        assert!(first.starts_with("\u{feff}[Other]\r\nEnabled = true\r\n# keep\r\n"));
+        assert!(first.contains("[Logging.Console]\r\nEnabled = false"));
+        assert!(first.contains("WriteUnityLog = false"));
+        assert!(first.contains("Enabled = true\r\nLogLevels = Info"));
+        write_console_off(tmp.path()).unwrap();
+        assert_eq!(fs::read_to_string(config).unwrap(), first);
     }
 
     #[test]
@@ -3878,6 +4831,44 @@ mod tests {
     }
 
     #[test]
+    fn missing_or_empty_managed_map_needs_repair() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profiles = tmp.path().join("profiles");
+        let game = tmp.path().join("game");
+        let ids = ["0ed1f569-eaf5-4ef6-b91c-f41ad78d4018".to_string()];
+        let file = format!("{}.lim2", ids[0]);
+        let source = profile_plugins_dir(&profiles, "p1").join(LEVELIMPOSTER_MAP_DIRECTORY);
+        fs::create_dir_all(&source).unwrap();
+        fs::write(source.join(&file), b"map").unwrap();
+        sync_levelimposter_maps(&profiles, "p1", &game).unwrap();
+        assert!(levelimposter_maps_are_current(&game, &ids).unwrap());
+        let published = game.join("BepInEx/plugins/LevelImposter").join(file);
+        fs::write(&published, b"").unwrap();
+        assert!(!levelimposter_maps_are_current(&game, &ids).unwrap());
+        fs::remove_file(published).unwrap();
+        assert!(!levelimposter_maps_are_current(&game, &ids).unwrap());
+    }
+
+    #[test]
+    fn extraction_rejects_portability_aliases_before_publishing() {
+        for bad in ["NUL.txt", "bad./file", "AUX /child", "a/../bad", "pack/two"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let dest = tmp.path().join("dest");
+            fs::create_dir_all(dest.join("Pack")).unwrap();
+            fs::write(dest.join("Pack/one"), b"old").unwrap();
+            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("Pack/one", options).unwrap();
+            writer.write_all(b"new").unwrap();
+            writer.start_file(bad, options).unwrap();
+            writer.write_all(b"other").unwrap();
+            let bytes = writer.finish().unwrap().into_inner();
+            assert!(extract_all(&bytes, &dest).is_err(), "{bad}");
+            assert_eq!(fs::read(dest.join("Pack/one")).unwrap(), b"old");
+        }
+    }
+
+    #[test]
     fn extract_all_rejects_absolute_entry() {
         let tmp = tempfile::tempdir().unwrap();
         let dest = tmp.path().join("dest");
@@ -3920,6 +4911,295 @@ mod tests {
         assert_eq!(fs::read(game_plugins.join("UserMod.dll")).unwrap(), b"user");
     }
 
+    fn reviewed(path: &str, bytes: &[u8]) -> UnmanagedPluginSelection {
+        UnmanagedPluginSelection {
+            path: path.into(),
+            sha256: digest_hex(Sha256::digest(bytes).into()),
+        }
+    }
+
+    #[test]
+    fn missing_or_changed_profile_bytes_do_not_block_unmanaged_review() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profiles = tmp.path().join("profiles");
+        let game = tmp.path().join("game");
+        let store = crate::profile::ProfileStore::new(&profiles);
+        let mut profile: crate::profile::ProfileRecord = serde_json::from_str(
+            r#"{"id":"p1","name":"crew","crewColor":"blue","mods":[{"packageId":"local/mod.dll","name":"Local","version":"local","source":"file","enabled":true,"tags":[],"file":"Mod.dll"}]}"#,
+        ).unwrap();
+        let source =
+            crate::profile::install_plugin_bytes(&profiles, "p1", "Mod.dll", b"good").unwrap();
+        profile.mods[0].plugin_sha256 =
+            Some(crate::profile::plugin_sha256(&profiles, "p1", "Mod.dll").unwrap());
+        store.save(&profile).unwrap();
+        sync_profile_plugins(&profiles, "p1", &game).unwrap();
+        let active = game.join("BepInEx/plugins");
+        fs::write(active.join("Extra.dll"), b"extra").unwrap();
+        fs::remove_file(&source).unwrap();
+        for replacement in [None, Some(b"".as_slice()), Some(b"diff".as_slice())] {
+            if let Some(bytes) = replacement {
+                fs::write(&source, bytes).unwrap();
+            }
+            let plugins = unmanaged_plugins(&profiles, "p1", &game).unwrap();
+            assert_eq!(plugins.len(), 1);
+            assert_eq!(plugins[0].path, "Extra.dll");
+            assert!(sync_profile_plugins(&profiles, "p1", &game).is_err());
+            assert_eq!(fs::read(active.join("Mod.dll")).unwrap(), b"good");
+            assert!(delete_unmanaged_plugins(
+                &profiles,
+                "p1",
+                &game,
+                &[reviewed("Mod.dll", b"good")]
+            )
+            .is_err());
+        }
+        fs::write(active.join("Mod.dll"), b"diff").unwrap();
+        let plugins = unmanaged_plugins(&profiles, "p1", &game).unwrap();
+        assert_eq!(plugins.len(), 2);
+        assert_eq!(plugins[1].path, "Mod.dll");
+    }
+
+    #[test]
+    fn reviewed_plugins_cannot_be_swapped_before_import_quarantine_or_delete() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profiles = tmp.path().join("profiles");
+        let game = tmp.path().join("game");
+        ensure_profile_layout(&profiles, "p1").unwrap();
+        let plugins = game.join("BepInEx/plugins");
+        fs::create_dir_all(&plugins).unwrap();
+        fs::write(plugins.join("A.dll"), b"keep").unwrap();
+        fs::write(plugins.join("B.dll"), b"old").unwrap();
+        let listed = unmanaged_plugins(&profiles, "p1", &game).unwrap();
+        let confirmed: Vec<_> = listed
+            .iter()
+            .map(|plugin| UnmanagedPluginSelection {
+                path: plugin.path.clone(),
+                sha256: plugin.sha256.clone(),
+            })
+            .collect();
+        assert_eq!(confirmed[1], reviewed("B.dll", b"old"));
+        let selected = selected_unmanaged_plugins(&profiles, "p1", &game, &confirmed).unwrap();
+        fs::write(plugins.join("B.dll"), b"new").unwrap();
+        fs::write(plugins.join("Added.dll"), b"added").unwrap();
+        assert!(verify_unmanaged_plugin(&game, &selected[1]).is_err());
+        assert!(selected_unmanaged_plugins(&profiles, "p1", &game, &confirmed).is_err());
+        assert!(quarantine_unmanaged_plugins(&profiles, "p1", &game, &confirmed).is_err());
+        assert!(delete_unmanaged_plugins(&profiles, "p1", &game, &confirmed).is_err());
+        assert_eq!(fs::read(plugins.join("A.dll")).unwrap(), b"keep");
+        assert_eq!(fs::read(plugins.join("B.dll")).unwrap(), b"new");
+        assert_eq!(fs::read(plugins.join("Added.dll")).unwrap(), b"added");
+        assert!(!game.join("BepInEx").join(UNMANAGED_QUARANTINE_DIR).exists());
+    }
+
+    fn unmanaged_test_paths(root: &Path) -> (PathBuf, PathBuf, PathBuf) {
+        let profiles = root.join("profiles");
+        let game = root.join("game");
+        ensure_profile_layout(&profiles, "p1").unwrap();
+        let active = game.join("BepInEx/plugins");
+        fs::create_dir_all(&active).unwrap();
+        (profiles, game, active)
+    }
+
+    #[test]
+    fn unmanaged_batches_recheck_later_selections_and_preserve_new_dlls() {
+        for action in [UnmanagedAction::Quarantine, UnmanagedAction::Delete] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (profiles, game, active) = unmanaged_test_paths(tmp.path());
+            fs::write(active.join("A.dll"), b"first").unwrap();
+            fs::write(active.join("B.dll"), b"old").unwrap();
+
+            let error = move_unmanaged_plugins_with(
+                &profiles,
+                "p1",
+                &game,
+                &[reviewed("A.dll", b"first"), reviewed("B.dll", b"old")],
+                action,
+                |source, destination| {
+                    fs::rename(source, destination)?;
+                    fs::write(active.join("B.dll"), b"new")?;
+                    fs::write(active.join("Added.dll"), b"added")
+                },
+            )
+            .unwrap_err();
+
+            assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+            assert_eq!(fs::read(active.join("A.dll")).unwrap(), b"first");
+            assert_eq!(fs::read(active.join("B.dll")).unwrap(), b"new");
+            assert_eq!(fs::read(active.join("Added.dll")).unwrap(), b"added");
+        }
+    }
+
+    #[test]
+    fn unmanaged_batches_roll_back_when_the_second_move_fails() {
+        for action in [UnmanagedAction::Quarantine, UnmanagedAction::Delete] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (profiles, game, active) = unmanaged_test_paths(tmp.path());
+            fs::create_dir(active.join("Nested")).unwrap();
+            fs::write(active.join("Nested/A.dll"), b"first").unwrap();
+            let second = active.join("Nested/B.dll");
+            fs::write(&second, b"second").unwrap();
+            let mut staged = PathBuf::new();
+
+            let error = move_unmanaged_plugins_with(
+                &profiles,
+                "p1",
+                &game,
+                &[
+                    reviewed("Nested/A.dll", b"first"),
+                    reviewed("Nested/B.dll", b"second"),
+                ],
+                action,
+                |source, destination| {
+                    if source == second.as_path() {
+                        return Err(io::ErrorKind::PermissionDenied.into());
+                    }
+                    staged = destination.to_path_buf();
+                    fs::rename(source, destination)
+                },
+            )
+            .unwrap_err();
+
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert_eq!(fs::read(active.join("Nested/A.dll")).unwrap(), b"first");
+            assert_eq!(fs::read(second).unwrap(), b"second");
+            assert!(!staged.parent().unwrap().exists());
+        }
+    }
+
+    #[test]
+    fn blocked_unmanaged_rollback_retains_recovery_and_restores_other_moves() {
+        for action in [UnmanagedAction::Quarantine, UnmanagedAction::Delete] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (profiles, game, active) = unmanaged_test_paths(tmp.path());
+            let blocked = active.join("B.dll");
+            let third = active.join("C.dll");
+            fs::write(active.join("A.dll"), b"first").unwrap();
+            fs::write(&blocked, b"original").unwrap();
+            fs::write(&third, b"third").unwrap();
+            let mut recovery = PathBuf::new();
+
+            let error = move_unmanaged_plugins_with(
+                &profiles,
+                "p1",
+                &game,
+                &[
+                    reviewed("A.dll", b"first"),
+                    reviewed("B.dll", b"original"),
+                    reviewed("C.dll", b"third"),
+                ],
+                action,
+                |source, destination| {
+                    if source == third.as_path() {
+                        fs::write(&blocked, b"replacement")?;
+                        return Err(io::ErrorKind::PermissionDenied.into());
+                    }
+                    if source == blocked.as_path() {
+                        recovery = destination.to_path_buf();
+                    }
+                    fs::rename(source, destination)
+                },
+            )
+            .unwrap_err();
+
+            assert_eq!(fs::read(active.join("A.dll")).unwrap(), b"first");
+            assert_eq!(fs::read(blocked).unwrap(), b"replacement");
+            assert_eq!(fs::read(third).unwrap(), b"third");
+            assert_eq!(fs::read(&recovery).unwrap(), b"original");
+            assert!(error.to_string().contains(recovery.to_str().unwrap()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unmanaged_rollback_refuses_redirected_plugin_parents() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (profiles, game, active) = unmanaged_test_paths(tmp.path());
+        let nested = active.join("Nested");
+        let external = tmp.path().join("external");
+        fs::create_dir(&nested).unwrap();
+        fs::create_dir(&external).unwrap();
+        fs::write(nested.join("A.dll"), b"first").unwrap();
+        let mut recovery = PathBuf::new();
+
+        let error = move_unmanaged_plugins_with(
+            &profiles,
+            "p1",
+            &game,
+            &[reviewed("Nested/A.dll", b"first")],
+            UnmanagedAction::Delete,
+            |source, destination| {
+                recovery = destination.to_path_buf();
+                fs::rename(source, destination)?;
+                fs::remove_dir(&nested)?;
+                std::os::unix::fs::symlink(&external, &nested)
+            },
+        )
+        .unwrap_err();
+
+        assert!(fs::read_dir(external).unwrap().next().is_none());
+        assert_eq!(fs::read(&recovery).unwrap(), b"first");
+        assert!(error.to_string().contains(recovery.to_str().unwrap()));
+    }
+
+    #[test]
+    fn unmanaged_batches_never_restore_or_delete_unreviewed_staged_bytes() {
+        for action in [UnmanagedAction::Quarantine, UnmanagedAction::Delete] {
+            let tmp = tempfile::tempdir().unwrap();
+            let (profiles, game, active) = unmanaged_test_paths(tmp.path());
+            fs::write(active.join("A.dll"), b"first").unwrap();
+            fs::write(active.join("B.dll"), b"old").unwrap();
+            let mut changed = PathBuf::new();
+
+            let error = move_unmanaged_plugins_with(
+                &profiles,
+                "p1",
+                &game,
+                &[reviewed("A.dll", b"first"), reviewed("B.dll", b"old")],
+                action,
+                |source, destination| {
+                    fs::rename(source, destination)?;
+                    if source.ends_with("B.dll") {
+                        changed = destination.to_path_buf();
+                        fs::write(destination, b"new")?;
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+
+            assert_eq!(fs::read(active.join("A.dll")).unwrap(), b"first");
+            assert!(!active.join("B.dll").exists());
+            assert_eq!(fs::read(&changed).unwrap(), b"new");
+            assert!(error.to_string().contains(changed.to_str().unwrap()));
+        }
+    }
+
+    #[test]
+    fn permanent_deletion_reports_unexpected_files_without_erasing_them() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (profiles, game, active) = unmanaged_test_paths(tmp.path());
+        fs::write(active.join("A.dll"), b"first").unwrap();
+        let mut added = PathBuf::new();
+
+        let error = move_unmanaged_plugins_with(
+            &profiles,
+            "p1",
+            &game,
+            &[reviewed("A.dll", b"first")],
+            UnmanagedAction::Delete,
+            |source, destination| {
+                added = destination.with_file_name("Added.dll");
+                fs::write(&added, b"other")?;
+                fs::rename(source, destination)
+            },
+        )
+        .unwrap_err();
+
+        assert_eq!(fs::read(&added).unwrap(), b"other");
+        let batch = added.parent().unwrap().parent().unwrap();
+        assert!(error.to_string().contains(batch.to_str().unwrap()));
+    }
+
     #[test]
     fn inventories_nested_unmanaged_plugins_without_flagging_owned_files() {
         let tmp = tempfile::tempdir().unwrap();
@@ -3950,13 +5230,169 @@ mod tests {
             vec![("Nested/Deep.dll", false), ("User.dll", true)]
         );
         let selected =
-            selected_unmanaged_plugins(&profiles, "p1", &game, &["User.dll".into()]).unwrap();
+            selected_unmanaged_plugins(&profiles, "p1", &game, &[reviewed("User.dll", b"user")])
+                .unwrap();
         assert_eq!(selected.len(), 1);
         assert_eq!(selected[0].path, "User.dll");
         assert!(selected[0].importable);
-        assert!(
-            selected_unmanaged_plugins(&profiles, "p1", &game, &["Missing.dll".into()],).is_err()
+        assert!(selected_unmanaged_plugins(
+            &profiles,
+            "p1",
+            &game,
+            &[reviewed("Missing.dll", b"user")]
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn legacy_markers_do_not_hide_replacements_and_import_adopts_identical_dlls() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profiles = tmp.path().join("profiles");
+        let game = tmp.path().join("game");
+        let plugins = game.join("BepInEx/plugins");
+        let store = crate::profile::ProfileStore::new(&profiles);
+        let profile: crate::profile::ProfileRecord = serde_json::from_str(
+            r#"{"id":"p1","name":"crew","crewColor":"blue","mods":[{"packageId":"local/mod.dll","name":"Local","version":"local","source":"file","enabled":true,"tags":[],"file":"Mod.dll"}]}"#,
+        ).unwrap();
+        store.save(&profile).unwrap();
+        crate::profile::install_plugin_bytes(&profiles, "p1", "Mod.dll", b"old").unwrap();
+        fs::create_dir_all(&plugins).unwrap();
+        fs::write(plugins.join("Mod.dll"), b"new").unwrap();
+        fs::write(
+            plugins.join(MANAGED_PLUGINS_MARKER),
+            br#"{"names":["Mod.dll"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            unmanaged_plugins(&profiles, "p1", &game).unwrap()[0].path,
+            "Mod.dll"
         );
+        assert!(sync_profile_plugins(&profiles, "p1", &game).is_err());
+        crate::profile::install_plugin_dll(&profiles, "p1", &plugins.join("Mod.dll")).unwrap();
+        assert!(unmanaged_plugins(&profiles, "p1", &game)
+            .unwrap()
+            .is_empty());
+        assert!(profile_plugins_are_current(&profiles, "p1", &game, &[]).unwrap());
+    }
+
+    #[test]
+    fn changed_managed_dll_is_unmanaged_and_survives_resync() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profiles = tmp.path().join("profiles");
+        let game = tmp.path().join("game");
+        crate::profile::install_plugin_bytes(&profiles, "p1", "Mod.dll", b"first").unwrap();
+        sync_profile_plugins(&profiles, "p1", &game).unwrap();
+        let target = game.join("BepInEx/plugins/Mod.dll");
+        fs::write(&target, b"other").unwrap();
+        let plugins = unmanaged_plugins(&profiles, "p1", &game).unwrap();
+        assert_eq!(plugins[0].path, "Mod.dll");
+        assert!(sync_profile_plugins(&profiles, "p1", &game).is_err());
+        assert_eq!(fs::read(target).unwrap(), b"other");
+    }
+
+    #[test]
+    fn changed_package_dll_is_not_hidden_by_package_marker() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profiles = tmp.path().join("profiles");
+        let game = tmp.path().join("game");
+        ensure_profile_layout(&profiles, "p1").unwrap();
+        fs::create_dir(&game).unwrap();
+        install_tou_package(
+            &make_tou_package_zip(b'1', false),
+            &game,
+            "ab",
+            "be.999",
+            Runtime::Native,
+        )
+        .unwrap();
+        assert!(unmanaged_plugins(&profiles, "p1", &game)
+            .unwrap()
+            .is_empty());
+        let reactor = game.join("BepInEx/plugins/Reactor.dll");
+        fs::write(&reactor, b"x").unwrap();
+        assert!(!tou_package_is_current(&game, "ab").unwrap());
+        assert_eq!(
+            unmanaged_plugins(&profiles, "p1", &game).unwrap()[0].path,
+            "Reactor.dll"
+        );
+        assert!(remove_tou_package(&game).is_err());
+        assert_eq!(fs::read(reactor).unwrap(), b"x");
+    }
+
+    #[test]
+    fn inventory_and_retry_keep_unjournaled_plugin_evidence() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profiles = tmp.path().join("profiles");
+        let game = tmp.path().join("game");
+        ensure_profile_layout(&profiles, "p1").unwrap();
+        fs::create_dir_all(game.join("BepInEx/plugins")).unwrap();
+        let stage = game
+            .join("BepInEx")
+            .join(PLUGIN_SYNC_TRANSACTION)
+            .join(PLUGIN_SYNC_STAGE);
+        fs::create_dir_all(&stage).unwrap();
+        let evidence = stage.join("Mod.dll");
+        fs::write(&evidence, b"interrupted").unwrap();
+        let _ = unmanaged_plugins(&profiles, "p1", &game);
+        assert_eq!(fs::read(&evidence).unwrap(), b"interrupted");
+        assert!(sync_profile_plugins(&profiles, "p1", &game).is_err());
+        assert_eq!(fs::read(&evidence).unwrap(), b"interrupted");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unmanaged_selection_never_reinterprets_a_unix_filename_as_a_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profiles = tmp.path().join("profiles");
+        let game = tmp.path().join("game");
+        ensure_profile_layout(&profiles, "p1").unwrap();
+        let plugins = game.join("BepInEx/plugins");
+        fs::create_dir_all(&plugins).unwrap();
+        fs::write(plugins.join("..\\Outside.dll"), b"alias").unwrap();
+        let outside = game.join("BepInEx/Outside.dll");
+        fs::write(&outside, b"saved").unwrap();
+        assert!(delete_unmanaged_plugins(
+            &profiles,
+            "p1",
+            &game,
+            &[reviewed("../Outside.dll", b"saved")]
+        )
+        .is_err());
+        assert_eq!(fs::read(outside).unwrap(), b"saved");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn quarantine_and_map_sync_refuse_redirected_roots() {
+        let tmp = tempfile::tempdir().unwrap();
+        let profiles = tmp.path().join("profiles");
+        let game = tmp.path().join("game");
+        ensure_profile_layout(&profiles, "p1").unwrap();
+        let plugins = game.join("BepInEx/plugins");
+        fs::create_dir_all(&plugins).unwrap();
+        fs::write(plugins.join("Mod.dll"), b"keep").unwrap();
+        let external = tmp.path().join("other");
+        fs::create_dir(&external).unwrap();
+        std::os::unix::fs::symlink(
+            &external,
+            game.join("BepInEx").join(UNMANAGED_QUARANTINE_DIR),
+        )
+        .unwrap();
+        assert!(quarantine_unmanaged_plugins(
+            &profiles,
+            "p1",
+            &game,
+            &[reviewed("Mod.dll", b"keep")]
+        )
+        .is_err());
+        assert_eq!(fs::read(plugins.join("Mod.dll")).unwrap(), b"keep");
+        assert!(fs::read_dir(&external).unwrap().next().is_none());
+        std::os::unix::fs::symlink(
+            &external,
+            profile_plugins_dir(&profiles, "p1").join(LEVELIMPOSTER_MAP_DIRECTORY),
+        )
+        .unwrap();
+        assert!(sync_levelimposter_maps(&profiles, "p1", &game).is_err());
     }
 
     #[test]
@@ -3970,9 +5406,13 @@ mod tests {
         fs::write(game_plugins.join("User.dll"), b"user").unwrap();
         fs::write(game_plugins.join("Nested/Deep.dll"), b"deep").unwrap();
 
-        let moved =
-            quarantine_unmanaged_plugins(&profiles, "p1", &game, &["Nested/Deep.dll".into()])
-                .unwrap();
+        let moved = quarantine_unmanaged_plugins(
+            &profiles,
+            "p1",
+            &game,
+            &[reviewed("Nested/Deep.dll", b"deep")],
+        )
+        .unwrap();
 
         assert_eq!(moved.len(), 1);
         assert_eq!(fs::read(game_plugins.join("User.dll")).unwrap(), b"user");
@@ -4016,7 +5456,8 @@ mod tests {
         fs::write(game_plugins.join("Keep.dll"), b"keep").unwrap();
 
         let deleted =
-            delete_unmanaged_plugins(&profiles, "p1", &game, &["Delete.dll".into()]).unwrap();
+            delete_unmanaged_plugins(&profiles, "p1", &game, &[reviewed("Delete.dll", b"delete")])
+                .unwrap();
 
         assert_eq!(
             deleted
@@ -4086,7 +5527,7 @@ mod tests {
 
         fs::rename(stage.join("New.dll"), destination.join("New.dll")).unwrap();
         assert_eq!(
-            read_managed_plugins(&destination.join(MANAGED_PLUGINS_MARKER)).unwrap(),
+            read_managed_plugins(&destination.join(MANAGED_PLUGINS_MARKER), true).unwrap(),
             HashSet::from(["old.dll".to_string()])
         );
 
@@ -4102,7 +5543,7 @@ mod tests {
             b"unmanaged"
         );
         assert_eq!(
-            read_managed_plugins(&destination.join(MANAGED_PLUGINS_MARKER)).unwrap(),
+            read_managed_plugins(&destination.join(MANAGED_PLUGINS_MARKER), true).unwrap(),
             HashSet::from(["new.dll".to_string()])
         );
         assert!(!transaction.exists());
@@ -4221,7 +5662,7 @@ mod tests {
             b"unmanaged"
         );
         assert_eq!(
-            read_managed_plugins(&destination.join(MANAGED_PLUGINS_MARKER)).unwrap(),
+            read_managed_plugins(&destination.join(MANAGED_PLUGINS_MARKER), true).unwrap(),
             HashSet::from(["managed.dll".to_string()])
         );
         assert!(!transaction.exists());
@@ -4383,7 +5824,7 @@ mod tests {
         sync_profile_plugins(&tmp.path().join("profiles"), "p1", &tmp.path().join("game")).unwrap();
 
         assert_eq!(
-            read_managed_plugins(&game_plugins.join(MANAGED_PLUGINS_MARKER)).unwrap(),
+            read_managed_plugins(&game_plugins.join(MANAGED_PLUGINS_MARKER), true).unwrap(),
             HashSet::from(["reactor.dll".to_string()])
         );
         assert_eq!(
@@ -4408,6 +5849,7 @@ mod tests {
             game_plugins.join(MANAGED_PLUGINS_MARKER),
             serde_json::to_vec(&ManagedPlugins {
                 names: vec!["MiraAPI.dll".into()],
+                sha256: None,
             })
             .unwrap(),
         )
@@ -4422,7 +5864,7 @@ mod tests {
         );
         assert_eq!(fs::read(game_plugins.join("Other.dll")).unwrap(), b"other");
         assert_eq!(
-            read_managed_plugins(&game_plugins.join(MANAGED_PLUGINS_MARKER)).unwrap(),
+            read_managed_plugins(&game_plugins.join(MANAGED_PLUGINS_MARKER), true).unwrap(),
             HashSet::from(["other.dll".to_string()])
         );
 
@@ -4455,12 +5897,42 @@ mod tests {
     }
 
     #[test]
+    fn disappearing_staged_replacement_is_not_a_successful_removal() {
+        let tmp = tempfile::tempdir().unwrap();
+        let game = tmp.path().join("game");
+        let stage = tmp.path().join("stage");
+        let backup = tmp.path().join("backup");
+        fs::create_dir(&game).unwrap();
+        fs::create_dir(&stage).unwrap();
+        let live = game.join("Mod.dll");
+        let staged = stage.join("Mod.dll");
+        fs::write(&live, b"good").unwrap();
+        fs::write(&staged, b"new").unwrap();
+        let result = commit_staged_files_with(
+            &stage,
+            &game,
+            &backup,
+            &[PathBuf::from("Mod.dll")],
+            &[],
+            |from, to| {
+                fs::rename(from, to)?;
+                if from == live {
+                    fs::remove_file(&staged)?;
+                }
+                Ok(())
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(fs::read(live).unwrap(), b"good");
+    }
+
+    #[test]
     fn loader_commit_hides_and_restores_the_old_completion_marker() {
         let tmp = tempfile::tempdir().unwrap();
         let destination = tmp.path().join("game");
         let stage = tmp.path().join("loader-stage");
         let backup = tmp.path().join("loader-old");
-        fs::create_dir_all(destination.join("BepInEx").join("core")).unwrap();
+        make_pack(&destination);
         fs::create_dir_all(stage.join("BepInEx")).unwrap();
         fs::write(destination.join("winhttp.dll"), b"old proxy").unwrap();
         fs::write(

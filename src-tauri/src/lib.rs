@@ -13,8 +13,18 @@ use tauri_plugin_log::{RotationStrategy, Target, TargetKind};
 pub(crate) const SUPPORT_LOG_FILE_NAME: &str = "perfect-sync.log";
 
 pub(crate) fn reset_support_log(log_dir: &Path) -> io::Result<()> {
+    storage::validate_directory_chain(log_dir).map_err(io::Error::other)?;
     fs::create_dir_all(log_dir)?;
-    fs::File::create(log_dir.join(SUPPORT_LOG_FILE_NAME)).map(|_| ())
+    let path = log_dir.join(SUPPORT_LOG_FILE_NAME);
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) if !storage::is_regular_file(&path, &metadata) => {
+            return Err(io::Error::other("The support log is not a regular file."));
+        }
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    fs::File::create(path).map(|_| ())
 }
 
 pub(crate) fn support_logging_changed(previous: bool, current: bool) -> bool {
@@ -43,6 +53,15 @@ pub fn run() {
         .filter(|metadata| {
             settings::support_logging_enabled() && is_support_log_target(metadata.target())
         })
+        .format(|out, message, record| {
+            let safe = commands::support_log_message(message.to_string());
+            out.finish(format_args!(
+                "[{}][{}] {}",
+                record.level(),
+                record.target(),
+                safe
+            ));
+        })
         .max_file_size(5 * 1024 * 1024)
         .rotation_strategy(RotationStrategy::KeepOne)
         .clear_targets()
@@ -63,43 +82,6 @@ pub fn run() {
             settings::initialize_app_data_dir(data_dir)?;
             let managed_data_dir = app.path().local_data_dir()?.join("Perfect-Sync");
             settings::initialize_managed_data_dir(managed_data_dir)?;
-            let saved = settings::load()?;
-            settings::set_support_logging_enabled(saved.support_logging);
-            if saved.support_logging {
-                log::info!(
-                    target: "perfect_sync::support",
-                    "Perfect Sync {} started; os={} arch={} debug={}",
-                    env!("CARGO_PKG_VERSION"),
-                    std::env::consts::OS,
-                    std::env::consts::ARCH,
-                    cfg!(debug_assertions),
-                );
-            }
-            if let Some(storage_path) = saved.storage_path.as_deref() {
-                let game_sources = saved
-                    .game_instances
-                    .iter()
-                    .map(|instance| instance.path.clone().into())
-                    .collect::<Vec<_>>();
-                match storage::validate_configured_root(
-                    storage_path,
-                    &settings::default_managed_data_dir(),
-                    &settings::app_data_dir(),
-                    &game_sources,
-                ) {
-                    Ok(storage_root) => {
-                        if let Err(error) = settings::set_managed_data_dir(storage_root) {
-                            log::error!(
-                                "configured managed storage is unavailable; using the local default: {error}"
-                            );
-                        }
-                    }
-                    Err(error) => log::error!(
-                        "configured managed storage is unavailable; using the local default: {error}"
-                    ),
-                }
-            }
-            settings::reset_v016_profiles_once(&saved)?;
             #[cfg(any(target_os = "windows", target_os = "linux"))]
             {
                 use tauri_plugin_deep_link::DeepLinkExt;
@@ -116,6 +98,7 @@ pub fn run() {
             commands::detect_games,
             commands::inspect_game,
             commands::get_settings,
+            commands::check_update_ready,
             commands::save_settings,
             commands::select_active_profile,
             commands::move_storage,
@@ -200,7 +183,7 @@ mod tests {
             .unwrap();
         active_log.write_all(b"stale diagnostic session").unwrap();
 
-        reset_support_log(temp.path()).unwrap();
+        reset_support_log(&fs::canonicalize(temp.path()).unwrap()).unwrap();
         active_log.write_all(b"fresh diagnostic session").unwrap();
         active_log.flush().unwrap();
 

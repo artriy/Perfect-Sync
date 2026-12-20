@@ -22,9 +22,13 @@ import {
 } from "./components/OperationProgressModal";
 import * as bridge from "./lib/bridge";
 import { CREW } from "./lib/palette";
+import { parseGithubUrl } from "./lib/github";
+import { gamePathKey } from "./lib/gamePath";
+import { isTou } from "./lib/bundles";
+import { afterDialogsClose } from "./lib/useModalFocus";
 import { findMainMods, type MainMod, type MainModCandidate } from "./lib/mainMods";
 import type {
-  Arch,
+  GameStatus,
   CatalogItem,
   GameInstall,
   GameInstance,
@@ -43,7 +47,7 @@ import type {
 const CREW_CYCLE = Object.values(CREW);
 const OPERATION_BUSY = new Error("Another operation is already in progress.");
 const UNMANAGED_REVIEW_CANCELLED = new Error("Unmanaged plugin review was canceled.");
-const MOD_UPDATE_REFRESH_MS = 30_000;
+const MOD_UPDATE_REFRESH_MS = 5 * 60_000;
 
 const INSTANCE_NAMES: Record<Store, string> = {
   steam: "Steam",
@@ -67,6 +71,7 @@ interface StartupResult {
   settings: Settings;
   catalog: CatalogItem[];
   profiles: Profile[];
+  catalogError: string | null;
   freshSourceMigration: boolean;
 }
 
@@ -107,9 +112,6 @@ interface ModToggleIntent {
 
 function messageFrom(error: unknown): string {
   const message = error instanceof Error ? error.message : String(error);
-  if (/^HTTP status 403$/i.test(message.trim())) {
-    return "HTTP 403: GitHub temporarily refused this web request. Normal catalog installs do not use REST API quota; retry shortly and verify that github.com is reachable.";
-  }
   if (/(source|original).*(unavailable|not found|does not exist|cannot be reached)|cannot access.*(source|original)/i.test(message)) {
     return `The recorded original Among Us source is unavailable. Existing valid direct instances can still launch. Reconnect its drive or choose the exact original folder again in Settings before building or repairing. ${message}`;
   }
@@ -129,20 +131,24 @@ export function App() {
   const [loaded, setLoaded] = useState(false);
   const [profiles, setProfiles] = useState<Profile[]>([]);
   const [activeId, setActiveId] = useState("");
-  const [runningStatus, setRunningStatus] = useState({ profileId: "", running: false, known: false });
+  const [session, setSession] = useState<{ profileId: string; state: GameStatus; error?: string }>({ profileId: "", state: "checking" });
+  const sessionGeneration = useRef(0);
+  const [pollRequest, setPollRequest] = useState(0);
   const [operationBusy, setOperationBusy] = useState(false);
   const [operationActivity, setOperationActivity] = useState<OperationActivity | null>(null);
   const [profileMutationCount, setProfileMutationCount] = useState(0);
   const [pendingGameInstanceProfiles, setPendingGameInstanceProfiles] = useState<Set<string>>(new Set());
   const [pendingModToggles, setPendingModToggles] = useState<Set<string>>(new Set());
-  const [workspacePreparationProfileId, setWorkspacePreparationProfileId] = useState("");
+  const [queuedCode, setQueuedCode] = useState<string | null>(null);
 
   const operationRef = useRef(false);
   const startupPromiseRef = useRef<Promise<StartupResult> | null>(null);
   const operationActivityId = useRef(0);
-  const initialWorkspacePreparationStarted = useRef(false);
-  const workspacePreparationPromise = useRef<Promise<void> | null>(null);
-  const automaticUpdateRef = useRef(false);
+  const updateRequests = useRef(new Map<string, number>());
+  const lastUpdateRefresh = useRef(-Infinity);
+  const catalogRequest = useRef(0);
+  const [catalogError, setCatalogError] = useState<string | null>(null);
+  const [updateFailure, setUpdateFailure] = useState<string | null>(null);
   const mainModWarningResolver = useRef<((confirmed: boolean) => void) | null>(null);
   const unmanagedPluginResolver = useRef<((resolved: boolean) => void) | null>(null);
   const profileSelectionRequest = useRef(0);
@@ -158,7 +164,7 @@ export function App() {
   const profileMutationQueue = useRef<Promise<void>>(Promise.resolve());
   const profileMutationCountRef = useRef(0);
   const profileUpdateRefreshRef = useRef<Promise<void> | null>(null);
-  const profileUpdateWarningShownRef = useRef(false);
+  const [refreshWarning, setRefreshWarning] = useState<string | null>(null);
   const profilesRef = useRef<Profile[]>([]);
   const activeIdRef = useRef("");
   const settingsRef = useRef<Settings>(EMPTY_SETTINGS);
@@ -200,6 +206,8 @@ export function App() {
     trust: Trust;
     currentVersion?: string;
     recommendedVersion?: string;
+    requestedTag?: string;
+    requestedAsset?: string;
     returnToAdd?: boolean;
   } | null>(null);
 
@@ -231,67 +239,52 @@ export function App() {
   };
 
 
-  const refreshModUpdates = (): Promise<void> => {
-    const pending = profileUpdateRefreshRef.current;
-    if (pending) return pending;
-
-    const instances = new Map(
-      settingsRef.current.gameInstances.map((instance) => [instance.id, instance]),
-    );
-    const targets = profilesRef.current.flatMap((profile) => {
-      const instance = instances.get(profile.gameInstanceId ?? "");
-      return instance ? [{ profile, arch: instance.arch }] : [];
-    });
-    if (targets.length === 0) {
-      profileUpdateWarningShownRef.current = false;
-      return Promise.resolve();
-    }
-
-    const refresh = Promise.allSettled(
-      targets.map(({ profile, arch }) => bridge.checkModUpdates(profile.id, arch)),
-    )
-      .then((results) => {
-        const updated = results.flatMap((result) =>
-          result.status === "fulfilled" ? [result.value] : [],
-        );
-        if (updated.length > 0) {
-          const byId = new Map(updated.map((profile) => [profile.id, profile]));
-          setProfiles((current) => {
-            const next = current.map((profile) => {
-              const refreshed = byId.get(profile.id);
-              if (!refreshed) return profile;
-              const refreshedMods = new Map(
-                refreshed.mods.map((mod) => [mod.packageId.toLowerCase(), mod]),
-              );
-              let changed = false;
-              const mods = profile.mods.map((mod) => {
-                const update = refreshedMods.get(mod.packageId.toLowerCase())?.update;
-                if (update === mod.update) return mod;
-                changed = true;
-                return { ...mod, update };
-              });
-              return changed ? { ...profile, mods } : profile;
-            });
-            profilesRef.current = next;
-            return next;
-          });
-        }
-
-        const failed = results.find(
-          (result): result is PromiseRejectedResult => result.status === "rejected",
-        );
-        if (failed) {
-          if (!profileUpdateWarningShownRef.current) {
-            profileUpdateWarningShownRef.current = true;
-            notify(`Could not refresh mod updates: ${messageFrom(failed.reason)}`, "error");
-          }
-        } else {
-          profileUpdateWarningShownRef.current = false;
-        }
-      })
-      .finally(() => {
-        profileUpdateRefreshRef.current = null;
+  const refreshProfileUpdates = async (snapshot: Profile): Promise<string[]> => {
+    const instance = settingsRef.current.gameInstances.find((row) => row.id === snapshot.gameInstanceId);
+    if (!instance || !snapshot.mods.some((mod) => mod.source !== "file" && !mod.managed)) return [];
+    const sequence = (updateRequests.current.get(snapshot.id) ?? 0) + 1;
+    updateRequests.current.set(snapshot.id, sequence);
+    const { profile: refreshed, failures } = await bridge.checkModUpdates(snapshot.id, instance.arch);
+    if (updateRequests.current.get(snapshot.id) !== sequence || refreshed.gameInstanceId !== instance.id) return [];
+    const refreshedMods = new Map(refreshed.mods.map((mod) => [mod.packageId, mod]));
+    setProfiles((current) => {
+      const index = current.findIndex((profile) => profile.id === snapshot.id && profile.gameInstanceId === instance.id);
+      if (index < 0 || updateRequests.current.get(snapshot.id) !== sequence) return current;
+      const profile = current[index];
+      let changed = false;
+      const mods = profile.mods.map((mod) => {
+        const row = refreshedMods.get(mod.packageId);
+        if (!row || row.version !== mod.version || row.asset !== mod.asset || row.repo !== mod.repo ||
+          row.enabled !== mod.enabled || (row.update === mod.update && row.updateAsset === mod.updateAsset)) return mod;
+        changed = true;
+        return { ...mod, update: row.update, updateAsset: row.updateAsset };
       });
+      if (!changed) return current;
+      const next = [...current];
+      next[index] = { ...profile, mods };
+      return next;
+    });
+    return failures;
+  };
+
+  const refreshModUpdates = (): Promise<void> => {
+    if (profileUpdateRefreshRef.current) return profileUpdateRefreshRef.current;
+    lastUpdateRefresh.current = performance.now();
+    const targets = [...profilesRef.current].sort((left, right) => Number(right.id === activeIdRef.current) - Number(left.id === activeIdRef.current));
+    const failures: string[] = [];
+    const worker = async () => {
+      while (targets.length > 0) {
+        const profile = targets.shift()!;
+        try {
+          failures.push(...await refreshProfileUpdates(profile));
+        } catch (error) {
+          failures.push(`${profile.name}: ${messageFrom(error)}`);
+        }
+      }
+    };
+    const refresh = Promise.all([worker(), worker()]).then(() => {
+      setRefreshWarning(failures.length ? `${failures.length} update check${failures.length === 1 ? "" : "s"} failed. ${failures[0]}` : null);
+    }).finally(() => { profileUpdateRefreshRef.current = null; });
     profileUpdateRefreshRef.current = refresh;
     return refresh;
   };
@@ -331,11 +324,7 @@ export function App() {
   };
 
   const enqueueProfileMutation = (action: () => Promise<void>) => {
-    const queued = async () => {
-      await workspacePreparationPromise.current?.catch(() => undefined);
-      await action();
-    };
-    profileMutationQueue.current = profileMutationQueue.current.then(queued, queued);
+    profileMutationQueue.current = profileMutationQueue.current.then(action, action);
   };
 
   const beginOperation = (): boolean => {
@@ -353,7 +342,6 @@ export function App() {
   const exclusive = async <T,>(action: () => Promise<T>): Promise<T> => {
     if (!beginOperation()) throw OPERATION_BUSY;
     try {
-      await workspacePreparationPromise.current?.catch(() => undefined);
       return await action();
     } finally {
       endOperation();
@@ -366,7 +354,6 @@ export function App() {
   ): Promise<T> => {
     if (!beginOperation()) throw OPERATION_BUSY;
     const id = ++operationActivityId.current;
-    await workspacePreparationPromise.current?.catch(() => undefined);
     setOperationActivity({
       id,
       scope: descriptor.scope,
@@ -376,7 +363,7 @@ export function App() {
       startedAt: Date.now(),
     });
     const report = (progress: OperationProgress) => {
-      setOperationActivity((current) => current?.id === id ? { ...current, ...progress } : current);
+      setOperationActivity((current) => current?.id === id ? { ...current, bytesTotal: undefined, bytesReceived: undefined, ...progress } : current);
     };
     try {
       return await action(report);
@@ -386,21 +373,15 @@ export function App() {
     }
   };
 
-  const installApplicationUpdate = async (available: bridge.UpdateInfo): Promise<void> => {
-    automaticUpdateRef.current = true;
-    try {
-      await trackedExclusive(
-        {
-          scope: "release",
-          title: `Updating Perfect Sync to ${available.version}`,
-          message: "Preparing the signed application update",
-        },
-        (report) => bridge.installUpdate(report),
-      );
-    } catch (error) {
-      automaticUpdateRef.current = false;
-      throw error;
-    }
+  const installApplicationUpdate = async (available: bridge.UpdateInfo) => {
+    await trackedExclusive(
+      {
+        scope: "release",
+        title: `Updating Perfect Sync to ${available.version}`,
+        message: "Checking for running game sessions",
+      },
+      (report) => bridge.installUpdate(available.version, report),
+    );
   };
 
   useEffect(() => {
@@ -430,27 +411,22 @@ export function App() {
     unmanagedResolve?.(false);
   }, []);
 
-  // StrictMode replays effects. The startup promise contains local persistence
-  // work only; remote discovery starts after the cached UI is visible.
   useEffect(() => {
     let current = true;
     if (!startupPromiseRef.current) {
       if (!beginOperation()) return;
       startupPromiseRef.current = (async (): Promise<StartupResult> => {
-        const [loadedSettings, loadedProfiles, loadedCatalog] = await Promise.all([
-          bridge.getSettings(),
+        const loadedSettings = await bridge.getSettings();
+        const [loadedProfiles, loadedCatalog] = await Promise.all([
           bridge.loadProfiles(),
-          bridge.loadCatalog(),
+          bridge.loadCatalog().then((entries) => ({ entries, error: null }), (error: unknown) => ({ entries: [], error: messageFrom(error) })),
         ]);
-
         let nextProfiles = loadedProfiles;
-        const defaultGameId = loadedSettings.gameInstances[0]?.id;
         if (nextProfiles.length === 0) {
           const starter = await bridge.saveProfile({
             id: "my-mods",
             name: "My mods",
             crewColor: CREW.violet,
-            gameInstanceId: defaultGameId,
             mods: [],
           });
           nextProfiles = [starter];
@@ -458,7 +434,8 @@ export function App() {
 
         return {
           settings: loadedSettings,
-          catalog: loadedCatalog,
+          catalog: loadedCatalog.entries,
+          catalogError: loadedCatalog.error,
           profiles: nextProfiles,
           freshSourceMigration:
             loadedSettings.setupComplete && !loadedSettings.freshSourceSetupComplete,
@@ -469,8 +446,7 @@ export function App() {
     void startupPromiseRef.current
       .then((result) => {
         if (!current) return;
-        initialWorkspacePreparationStarted.current =
-          !result.settings.setupComplete || result.freshSourceMigration;
+        setCatalogError(result.catalogError);
         const persisted = result.settings.activeProfile;
         const selectedProfileId =
           persisted && result.profiles.some((profile) => profile.id === persisted)
@@ -486,21 +462,23 @@ export function App() {
         if (result.settings.recoveryWarning) notify(messageFrom(result.settings.recoveryWarning), "error");
         if (result.settings.storageWarning) notify(messageFrom(result.settings.storageWarning), "error");
 
-        void bridge.detectGames()
-          .then((detected) => {
-            if (current) setGames(detected);
-          })
-          .catch((error) => {
-            if (current) notify(`Game detection failed: ${messageFrom(error)}`, "error");
-          });
-
-        void bridge.refreshCatalog()
-          .then(() => bridge.loadCatalog())
+        if (!result.settings.setupComplete || result.freshSourceMigration) {
+          void bridge.detectGames()
+            .then((detected) => { if (current) setGames(detected); })
+            .catch((error) => { if (current) notify(`Game detection failed: ${messageFrom(error)}`, "error"); });
+        } else {
+          setGames(result.settings.gameInstances);
+        }
+        const request = ++catalogRequest.current;
+        void bridge.refreshCatalog().then(() => bridge.loadCatalog())
           .then((refreshed) => {
-            if (current) setCatalog(refreshed);
+            if (current && catalogRequest.current === request) {
+              setCatalog(refreshed);
+              setCatalogError(null);
+            }
           })
           .catch((error) => {
-            if (current) notify(`Catalog refresh failed: ${messageFrom(error)}`, "error");
+            if (current && catalogRequest.current === request) setCatalogError(messageFrom(error));
           });
 
       })
@@ -516,10 +494,12 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    if (!loaded) return;
+    if (!loaded || startupError) return;
     const refreshWhenVisible = () => {
       if (
         document.visibilityState === "visible" &&
+        !operationRef.current && !profileMutationCountRef.current &&
+        performance.now() - lastUpdateRefresh.current >= MOD_UPDATE_REFRESH_MS &&
         !document.querySelector('[aria-modal="true"]')
       ) {
         void refreshModUpdates();
@@ -534,98 +514,49 @@ export function App() {
       window.removeEventListener("focus", refreshWhenVisible);
       document.removeEventListener("visibilitychange", refreshWhenVisible);
     };
-  }, [loaded]);
+  }, [loaded, startupError]);
+
+  useEffect(() => {
+    if (!loaded || startupError) return;
+    let current = true;
+    void bridge.checkUpdate().then((available) => {
+      if (current) setUpdate(available);
+    }).catch((error) => {
+      if (current) setUpdateFailure(messageFrom(error));
+    });
+    return () => { current = false; };
+  }, [loaded, startupError]);
 
   useEffect(() => {
     let current = true;
-    void (async () => {
-      try {
-        const available = await bridge.checkUpdate();
-        if (!current || !available || automaticUpdateRef.current) return;
-        try {
-          await installApplicationUpdate(available);
-        } catch (error) {
-          if (!current) return;
-          setUpdate(available);
-          setUpdateDismissed(false);
-          notify(`Automatic update failed: ${messageFrom(error)}`, "error");
-        }
-      } catch (error) {
-        // Automatic update discovery is best-effort. An unpublished or temporarily
-        // unavailable feed must not interrupt an otherwise healthy app startup.
-        if (import.meta.env.DEV) console.warn("Update check failed", error);
-      }
-    })();
+    let unlisten: (() => void) | undefined;
+    void bridge.onLobbyLink((code) => {
+      if (current) setQueuedCode(code);
+    }).then((stop) => {
+      if (!current) stop?.();
+      else if (stop) unlisten = stop;
+    }).catch((error) => {
+      if (current) notify(`Lobby link failed: ${messageFrom(error)}`, "error");
+    });
     return () => {
       current = false;
+      unlisten?.();
     };
   }, []);
 
-  useEffect(() => {
-    if (!loaded) return;
-    let current = true;
-    let unlisten: (() => void) | undefined;
-    let pendingCode: string | null = null;
-    let dialogObserver: MutationObserver | null = null;
-
-    const openPendingLink = () => {
-      if (!current || !pendingCode || document.querySelector('[aria-modal="true"]')) return;
-      const code = pendingCode;
-      pendingCode = null;
-      dialogObserver?.disconnect();
-      dialogObserver = null;
-      setLobbyCode(code);
-      setLobbyOpen(true);
-    };
-    const receiveLink = (code: string) => {
-      if (!document.querySelector('[aria-modal="true"]')) {
-        setLobbyCode(code);
-        setLobbyOpen(true);
-        return;
-      }
-      pendingCode = code;
-      if (!dialogObserver) {
-        dialogObserver = new MutationObserver(openPendingLink);
-        dialogObserver.observe(document.body, {
-          childList: true,
-          subtree: true,
-          attributes: true,
-          attributeFilter: ["aria-modal"],
-        });
-      }
-    };
-
-    bridge
-      .onLobbyLink((code) => {
-        if (current) receiveLink(code);
-      })
-      .then((stop) => {
-        if (!current) stop?.();
-        else if (typeof stop === "function") unlisten = stop;
-      })
-      .catch((error) => {
-        if (current) notify(`Lobby link failed: ${messageFrom(error)}`, "error");
-      });
-    return () => {
-      current = false;
-      dialogObserver?.disconnect();
-      unlisten?.();
-    };
-  }, [loaded]);
-
   const active = profiles.find((profile) => profile.id === activeId) ?? profiles[0];
-  const runningKnown = runningStatus.profileId === active?.id && runningStatus.known;
-  const running = runningStatus.profileId === active?.id && runningStatus.running;
-  const installedSnapshot = useMemo(
-    () => active?.mods.map((mod) => [mod.packageId, mod.version] as [string, string]) ?? [],
-    [active?.mods],
-  );
+  const gameStatus = active?.id === session.profileId ? session.state : "checking";
+  const installedSnapshot = useMemo(() => active?.mods.flatMap((mod): [string, string][] => {
+    const installed: [string, string][] = [[mod.packageId, mod.version]];
+    if (mod.repo && mod.repo.toLowerCase() !== mod.packageId.toLowerCase()) installed.push([mod.repo, mod.version]);
+    return installed;
+  }) ?? [], [active?.mods]);
   const gameInstances = settings.gameInstances;
   const gameForProfile = (profile: Profile | undefined): GameInstance | null =>
     gameInstances.find((instance) => instance.id === profile?.gameInstanceId) ?? null;
   const activeGame = gameForProfile(active);
-  const arch: Arch = activeGame?.arch ?? "x86";
-  const gameStatus = { store: activeGame?.store ?? "manual", arch, running };
+  const profileUsesTou = active?.mods.some((mod) => mod.enabled && isTou(mod.packageId)) ?? false;
+  const gameDescription = activeGame ? `${activeGame.name} · ${activeGame.arch} · ${activeGame.runtime}` : "";
   const busy = operationBusy || profileMutationCount > 0;
   const activePendingModIds = useMemo(() => {
     if (!active) return new Set<string>();
@@ -639,87 +570,61 @@ export function App() {
   const firstRun = loaded && !settings.setupComplete;
 
   useEffect(() => {
-    if (!loaded || !active) {
-      setRunningStatus({ profileId: "", running: false, known: false });
-      return;
-    }
-    let current = true;
-    let timer: number | undefined;
-    let warned = false;
+    if (!active || !queuedCode || firstRun || freshSourceMigration || busy) return;
+    return afterDialogsClose(() => {
+      setLobbyCode(queuedCode);
+      setQueuedCode(null);
+      setLobbyOpen(true);
+    });
+  }, [active, queuedCode, firstRun, freshSourceMigration, busy]);
+
+  useEffect(() => {
+    if (!active || !activeGame || firstRun || freshSourceMigration) return;
     const profileId = active.id;
-    const updateRunningStatus = (isRunning: boolean, known: boolean) => {
-      setRunningStatus((previous) =>
-        previous.profileId === profileId &&
-        previous.running === isRunning &&
-        previous.known === known
-          ? previous
-          : { profileId, running: isRunning, known },
-      );
-    };
+    let current = true;
+    let timer: number;
+    let querying = false;
     const poll = async () => {
-      try {
-        const isRunning = await bridge.gameRunning(profileId);
+      if (!current || querying) return;
+      window.clearTimeout(timer);
+      const generation = sessionGeneration.current;
+      let state: GameStatus = "unknown";
+      let error: string | undefined;
+      if (!operationRef.current && document.visibilityState === "visible") {
+        querying = true;
+        try {
+          state = await bridge.gameRunning(profileId);
+        } catch (reason) {
+          error = messageFrom(reason);
+        } finally {
+          querying = false;
+        }
         if (!current) return;
-        warned = false;
-        updateRunningStatus(isRunning, true);
-      } catch (error) {
-        if (!current) return;
-        updateRunningStatus(false, false);
-        if (!warned) {
-          warned = true;
-          notify(`Could not read ${active.name}'s game status: ${messageFrom(error)}`, "error");
+        if (generation === sessionGeneration.current) {
+          setSession((previous) => previous.profileId === profileId && previous.state === state && previous.error === error
+            ? previous : { profileId, state, error });
         }
       }
-      if (current) timer = window.setTimeout(poll, 2000);
+      timer = window.setTimeout(poll, state === "stopped" ? 5000 : 2000);
     };
     void poll();
+    document.addEventListener("visibilitychange", poll);
     return () => {
       current = false;
-      if (timer !== undefined) window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", poll);
+      window.clearTimeout(timer);
     };
-  }, [loaded, active?.id]);
+  }, [active?.id, activeGame?.id, firstRun, freshSourceMigration, pollRequest]);
 
   useEffect(() => {
-    if (
-      !loaded ||
-      firstRun ||
-      !active ||
-      !activeGame ||
-      busy ||
-      !runningKnown ||
-      running ||
-      initialWorkspacePreparationStarted.current
-    ) {
-      return;
-    }
-    initialWorkspacePreparationStarted.current = true;
-    const profileId = active.id;
-    setWorkspacePreparationProfileId(profileId);
-    const preparation = bridge
-      .syncProfile(activeGame.path, profileId)
-      .then((warning) => {
-        if (activeIdRef.current === profileId && warning) notify(warning, "error");
-      })
-      .catch((error) => {
-        if (activeIdRef.current === profileId) {
-          notify(`Could not prepare ${active.name}: ${messageFrom(error)}`, "error");
-        }
-      })
-      .finally(() => {
-        workspacePreparationPromise.current = null;
-        setWorkspacePreparationProfileId((preparingId) => preparingId === profileId ? "" : preparingId);
-      });
-    workspacePreparationPromise.current = preparation;
-  }, [loaded, firstRun, active?.id, activeGame?.path, busy, runningKnown, running]);
-
-  useEffect(() => {
-    if (!loaded || !active || !activeGame) {
+    if (!loaded || !active || !activeGame || firstRun || freshSourceMigration || pendingGameInstanceProfiles.has(active.id)) {
       setUnmanagedPlugins([]);
       setUnmanagedScanError(null);
       setUnmanagedLoading(false);
       return;
     }
     let current = true;
+    setUnmanagedPlugins([]);
     setUnmanagedLoading(true);
     setUnmanagedScanError(null);
     void bridge
@@ -742,32 +647,24 @@ export function App() {
     return () => {
       current = false;
     };
-  }, [loaded, active?.id, active?.gameInstanceId, activeGame?.path]);
+  }, [loaded, active?.id, active?.gameInstanceId, activeGame?.path, firstRun, freshSourceMigration, pendingGameInstanceProfiles]);
 
-  if (!loaded) {
+  if (!loaded || !active) {
     return (
-      <div className="grid h-[100dvh] place-items-center">
-        <p className="subtitle text-ink-dim">Loading Perfect Sync…</p>
-      </div>
-    );
-  }
-
-  if (!active) {
-    return (
-      <div className="grid h-[100dvh] place-items-center px-8 text-center">
-        <div>
-          <p className="text-[15px] font-semibold text-ink">Perfect Sync couldn't start</p>
-          <p className="mt-1 max-w-[420px] text-[13px] text-ink-dim">
-            {startupError ?? "Failed to load your profiles."}
-          </p>
-          <button
-            type="button"
-            onClick={() => location.reload()}
-            className="ring-focus accent-grad mt-4 rounded-xl px-5 py-2.5 text-[14px] font-bold text-[#0d0820]"
-          >
-            Retry
-          </button>
-        </div>
+      <div className="flex h-[100dvh] flex-col">
+        <TopBar />
+        <main className="grid flex-1 place-items-center p-6">
+          {!loaded ? <p role="status">Opening your profiles…</p> : (
+            <section className="glass-strong max-w-lg rounded-2xl p-6">
+              <h1 className="text-xl font-semibold">Could not open Perfect Sync</h1>
+              <p role="alert" className="mt-2 break-words text-sm text-ink-dim [overflow-wrap:anywhere]">
+                {startupError ?? "Could not load your profiles."}
+              </p>
+              <p className="mt-3 text-sm text-ink-muted">Check that your storage drive is connected and writable. Keep the original data in place.</p>
+              <button type="button" onClick={() => location.reload()} className="ring-focus accent-grad mt-5 rounded-lg px-5 py-2 text-sm font-semibold text-[#101222]">Retry</button>
+            </section>
+          )}
+        </main>
       </div>
     );
   }
@@ -823,7 +720,11 @@ export function App() {
   ): Promise<boolean> => {
     const prompt = unmanagedPrompt;
     if (!prompt) return true;
-    const selectedPaths = [...paths];
+    const selectedPaths = paths.map((path) => {
+      const file = prompt.plugins.find((plugin) => plugin.path === path);
+      if (!file) throw new Error("The plugin selection changed. Reopen the review.");
+      return { path, sha256: file.sha256 };
+    });
     let updated: Profile | null = null;
     if (action === "quarantine") {
       await bridge.quarantineUnmanagedPlugins(prompt.gamePath, prompt.profileId, selectedPaths);
@@ -857,7 +758,7 @@ export function App() {
   };
 
   const reviewUnmanagedPlugins = async (): Promise<void> => {
-    if (!activeGame || unmanagedPluginResolver.current) return;
+    if (!activeGame || unmanagedPluginResolver.current || !beginOperation()) return;
     setUnmanagedLoading(true);
     try {
       const plugins = await bridge.listUnmanagedPlugins(activeGame.path, active.id);
@@ -881,6 +782,7 @@ export function App() {
       notify(`Could not inspect the game’s plugin folder: ${message}`, "error");
     } finally {
       setUnmanagedLoading(false);
+      endOperation();
     }
   };
 
@@ -899,22 +801,31 @@ export function App() {
 
   const trustOf = (id: string): Trust => {
     const identity = id.toLowerCase();
-    if (identity === "bepinex/bepinex") return "trusted";
     return catalog.find(
       (item) => item.id.toLowerCase() === identity || item.repo.toLowerCase() === identity,
     )?.trust ?? "flagged";
   };
 
-  const refreshProfileUpdates = async (profile: Profile): Promise<Profile> => {
-    const instance = gameForProfile(profile);
-    if (!instance) throw new Error("Assign an Among Us source before checking mod updates.");
-    return bridge.checkModUpdates(profile.id, instance.arch);
-  };
-
   const refreshProfileUpdatesInBackground = (profile: Profile, context: string): void => {
     void refreshProfileUpdates(profile)
-      .then(patchProfile)
-      .catch((error) => notify(`${context}: ${messageFrom(error)}`, "error"));
+      .then((failures) => { if (failures.length) setRefreshWarning(`${context}: ${failures.join("; ")}`); })
+      .catch((error) => setRefreshWarning(`${context}: ${messageFrom(error)}`));
+  };
+
+  const selectSavedProfile = async (profile: Profile) => {
+    setProfiles((current) => {
+      const others = current.filter((row) => row.id !== profile.id);
+      return [...others, profile];
+    });
+    try {
+      await bridge.selectActiveProfile(profile.id);
+    } catch (error) {
+      throw new Error(`${profile.name} was saved but could not be selected. Select it in Profiles to retry. ${messageFrom(error)}`);
+    }
+    persistedActiveProfile.current = profile.id;
+    activeIdRef.current = profile.id;
+    setActiveId(profile.id);
+    setSettings((current) => ({ ...current, activeProfile: profile.id }));
   };
 
   const ensureLoaderInternal = async (
@@ -927,7 +838,7 @@ export function App() {
   };
 
   const selectProfile = (id: string): void => {
-    if (id === activeIdRef.current) return;
+    if (id === activeIdRef.current || operationRef.current) return;
     if (!profilesRef.current.some((profile) => profile.id === id)) {
       notify("Profile not found.", "error");
       return;
@@ -940,6 +851,7 @@ export function App() {
     if (profileSelectionWorker.current) return;
 
     profileSelectionWorker.current = true;
+    beginProfileMutation();
     void (async () => {
       try {
         while (profileSelectionIntent.current) {
@@ -962,12 +874,13 @@ export function App() {
         }
       } finally {
         profileSelectionWorker.current = false;
+        endProfileMutation();
       }
     })();
   };
 
-  const toggleMod = (modId: string) => {
-    if (operationRef.current) return;
+  const toggleMod = async (modId: string) => {
+    if (operationRef.current || gameInstanceSelectionIntents.current.has(activeIdRef.current)) return;
     const profile = profilesRef.current.find((candidate) => candidate.id === activeIdRef.current);
     const mod = profile?.mods.find((candidate) => candidate.packageId === modId);
     const instance = settingsRef.current.gameInstances.find(
@@ -980,6 +893,9 @@ export function App() {
 
     const key = `${profile.id}\0${modId}`;
     const previous = modToggleIntents.current.get(key);
+    if (!(previous?.desired ?? mod.enabled) && findMainMods([mod]).length &&
+        !await requestMainModConfirmation(profile.mods.filter((row) => row.enabled), [mod], "Enable anyway")) return;
+    if (activeIdRef.current !== profile.id || operationRef.current) return;
     const intent: ModToggleIntent = {
       request: ++modToggleRequest.current,
       profileId: profile.id,
@@ -1025,11 +941,11 @@ export function App() {
             if (!await requestUnmanagedPluginResolution(currentProfile, true, currentInstance)) {
               throw UNMANAGED_REVIEW_CANCELLED;
             }
-            const pendingInstance = gameInstanceSelectionIntents.current.get(current.profileId);
+            if (modToggleIntents.current.get(key)?.request !== current.request) continue;
             saved = await bridge.setModEnabled(
               {
                 ...currentProfile,
-                gameInstanceId: pendingInstance?.persistedId ?? currentProfile.gameInstanceId,
+                gameInstanceId: currentInstance.id,
                 mods: currentProfile.mods.map((candidate) => {
                   const pending = modToggleIntents.current.get(
                     `${current.profileId}\0${candidate.packageId}`,
@@ -1073,29 +989,16 @@ export function App() {
             modToggleIntents.current.set(key, { ...latest, persisted: current.desired });
           }
           patchProfile(saved);
-
-          let workspaceError: string | null = null;
-          let warning: string | null = null;
+          if (latest?.request !== current.request) continue;
           try {
-            warning = await bridge.syncProfile(currentInstance.path, saved.id);
+            const warning = await bridge.syncProfile(currentInstance.path, saved.id);
+            if (modToggleIntents.current.get(key)?.request !== current.request) continue;
+            notify(warning ?? `${currentMod.name} ${current.desired ? "enabled" : "disabled"} for ${saved.name}`, warning ? "error" : "success");
           } catch (error) {
-            workspaceError = messageFrom(error);
+            if (modToggleIntents.current.get(key)?.request !== current.request) continue;
+            notify(`${currentMod.name} was saved in ${saved.name}, but the managed copy needs preparation. ${messageFrom(error)}`, "error");
           }
-
-          const completed = modToggleIntents.current.get(key);
-          if (completed?.request !== current.request) continue;
           modToggleIntents.current.delete(key);
-          if (workspaceError) {
-            notify(
-              `${currentMod.name} was changed in the profile, but its direct instance could not be rebuilt: ${workspaceError}`,
-              "error",
-            );
-          } else {
-            notify(
-              warning ?? `${currentMod.name} is ${current.desired ? "enabled" : "disabled"} in the direct profile instance`,
-              warning ? "error" : "success",
-            );
-          }
         }
       } finally {
         modToggleWorkers.current.delete(key);
@@ -1165,12 +1068,7 @@ export function App() {
           mods: [],
         };
         const saved = await bridge.saveProfile(proposed);
-        const normalized = await bridge.saveSettings({ ...settings, activeProfile: saved.id });
-        setSettings(normalized);
-        setProfiles((current) => [...current, saved]);
-        persistedActiveProfile.current = saved.id;
-        activeIdRef.current = saved.id;
-        setActiveId(saved.id);
+        await selectSavedProfile(saved);
       });
     } catch (error) {
       if (error !== OPERATION_BUSY) notify(messageFrom(error), "error");
@@ -1200,14 +1098,13 @@ export function App() {
 
   const addUrl = async (url: string): Promise<void> => {
     if (operationRef.current) return;
-    const match = url.match(/github\.com\/([^/]+)\/([^/#?]+)/i);
-    const repo = match ? `${match[1]}/${match[2]}` : url;
-    const name = match ? match[2] : "Mod";
-    if (active.mods.some((mod) => mod.packageId === repo || mod.repo === repo)) {
-      notify(`${name} is already in this profile`, "error");
-      return;
-    }
-    setPickerTarget({ repo, name, trust: trustOf(repo), returnToAdd: true });
+    const parsed = parseGithubUrl(url);
+    if (!parsed) throw new Error("Enter a GitHub repository, release or asset URL.");
+    const { repo } = parsed;
+    const name = repo.split("/")[1];
+    const existing = active.mods.find((mod) => (mod.repo ?? mod.packageId).toLowerCase() === repo.toLowerCase());
+    if (existing && !parsed.requestedTag) throw new Error(`${name} is already in this profile. Choose its version in the mod list.`);
+    setPickerTarget({ ...parsed, name, currentVersion: existing?.version, trust: trustOf(repo), returnToAdd: true });
   };
 
   const addLocalMod = async (): Promise<void> => {
@@ -1257,7 +1154,7 @@ export function App() {
   const installSelectedMods = async (selections: ModInstallSelection[]): Promise<void> => {
     const currentProfile = profiles.find((candidate) => candidate.id === active.id);
     const confirmed = await requestMainModConfirmation(
-      currentProfile?.mods ?? [],
+      currentProfile?.mods.filter((mod) => mod.enabled) ?? [],
       selections,
       "Install anyway",
     );
@@ -1281,6 +1178,7 @@ export function App() {
           if (loaderWarning) warnings.push(loaderWarning);
           report({ phase: "finalizing", message: "Refreshing the trusted catalog" });
           try {
+            catalogRequest.current += 1;
             setCatalog(await bridge.loadCatalog());
           } catch (error) {
             warnings.push(`Catalog reload failed: ${messageFrom(error)}`);
@@ -1414,7 +1312,7 @@ export function App() {
   };
 
   const selectGameInstance = (id: string) => {
-    if (operationRef.current) return;
+    if (operationRef.current || modToggleWorkers.current.size > 0) return;
     const profile = profilesRef.current.find((candidate) => candidate.id === activeIdRef.current);
     const instance = settingsRef.current.gameInstances.find((candidate) => candidate.id === id);
     if (!profile || !instance) {
@@ -1458,9 +1356,11 @@ export function App() {
 
           let saved: Profile;
           try {
-            if (!await requestUnmanagedPluginResolution(currentProfile, true, currentInstance)) {
+            const previousInstance = settingsRef.current.gameInstances.find((row) => row.id === current.persistedId);
+            if (previousInstance && !await requestUnmanagedPluginResolution(currentProfile, true, previousInstance)) {
               throw UNMANAGED_REVIEW_CANCELLED;
             }
+            if (gameInstanceSelectionIntents.current.get(profileId)?.request !== current.request) continue;
             saved = await bridge.saveProfile({
               ...currentProfile,
               gameInstanceId: current.desiredId,
@@ -1498,7 +1398,7 @@ export function App() {
             });
           }
           patchProfile(saved);
-
+          if (latest?.request !== current.request) continue;
           let workspaceError: string | null = null;
           let warning: string | null = null;
           try {
@@ -1510,6 +1410,7 @@ export function App() {
           const completed = gameInstanceSelectionIntents.current.get(profileId);
           if (completed?.request !== current.request) continue;
           gameInstanceSelectionIntents.current.delete(profileId);
+          refreshProfileUpdatesInBackground(saved, "Source-specific update check failed");
           if (workspaceError) {
             notify(
               `Source changed, but its direct instance could not be rebuilt: ${workspaceError}`,
@@ -1555,11 +1456,17 @@ export function App() {
         await bridge.deleteProfile(profile.id);
         const nextProfiles = replacement ? [replacement] : left;
         setProfiles(nextProfiles);
-        persistedActiveProfile.current = nextProfiles[0].id;
-        activeIdRef.current = nextProfiles[0].id;
-        setActiveId(nextProfiles[0].id);
-        setSettings((current) => ({ ...current, activeProfile: undefined }));
-        notify(`Deleted ${profile.name}`);
+        const next = nextProfiles[0];
+        persistedActiveProfile.current = next.id;
+        activeIdRef.current = next.id;
+        setActiveId(next.id);
+        setSettings((current) => ({ ...current, activeProfile: next.id }));
+        try {
+          await bridge.selectActiveProfile(next.id);
+          notify(`Deleted ${profile.name}`);
+        } catch (error) {
+          notify(`Deleted ${profile.name}. Could not save the next selection: ${messageFrom(error)}`, "error");
+        }
       });
     } catch (error) {
       if (error !== OPERATION_BUSY) notify(messageFrom(error), "error");
@@ -1591,7 +1498,7 @@ export function App() {
     );
     if (
       !replacing &&
-      !await requestMainModConfirmation(active.mods, [{ repo: target.repo }], "Install anyway")
+      !await requestMainModConfirmation(active.mods.filter((mod) => mod.enabled), [{ repo: target.repo }], "Install anyway")
     ) return;
     try {
       await trackedExclusive(
@@ -1620,6 +1527,7 @@ export function App() {
           if (loaderWarning) warnings.push(loaderWarning);
           report({ phase: "finalizing", message: "Refreshing the trusted catalog" });
           try {
+            catalogRequest.current += 1;
             setCatalog(await bridge.loadCatalog());
           } catch (error) {
             warnings.push(`Catalog reload failed: ${messageFrom(error)}`);
@@ -1641,6 +1549,7 @@ export function App() {
 
   const removeCatalogItem = async (id: string) => {
     try {
+      catalogRequest.current += 1;
       await exclusive(async () => setCatalog(await bridge.removeCatalogMod(catalog, id)));
     } catch (error) {
       if (error !== OPERATION_BUSY) notify(messageFrom(error), "error");
@@ -1655,6 +1564,7 @@ export function App() {
     if (index < 0 || destination < 0 || destination >= ids.length) return;
     [ids[index], ids[destination]] = [ids[destination], ids[index]];
     try {
+      catalogRequest.current += 1;
       await exclusive(async () => setCatalog(await bridge.reorderCatalog(catalog, ids)));
     } catch (error) {
       if (error !== OPERATION_BUSY) notify(messageFrom(error), "error");
@@ -1666,123 +1576,95 @@ export function App() {
   const launchInternal = async (
     profile: Profile,
     vanilla: boolean,
-    onProgress?: (progress: OperationProgress) => void,
+    onProgress: (progress: OperationProgress) => void,
   ) => {
     const instance = gameForProfile(profile);
     if (!instance) throw new Error("No Among Us source is assigned to this profile.");
-    setRunningStatus({ profileId: profile.id, running: true, known: true });
+    const profileId = profile.id;
+    sessionGeneration.current += 1;
+    setSession({ profileId, state: "starting" });
     try {
-      const warning = vanilla
-        ? (await bridge.launchVanilla(instance.path, profile.id, onProgress), null)
-        : await bridge.launchProfile(instance.path, profile.id, onProgress);
-      if (warning) {
-        setRunningStatus({ profileId: profile.id, running: false, known: true });
-        return warning;
+      if (vanilla) {
+        await bridge.launchVanilla(instance.path, profileId, onProgress);
+      } else {
+        const warning = await bridge.launchProfile(instance.path, profileId, onProgress);
+        if (warning) return warning;
       }
-      notify(
-        instance.store === "epic"
-          ? `Launching ${vanilla ? "vanilla Among Us" : profile.name}. Epic may ask you to sign in the first time, that's normal.`
-          : `Launching ${vanilla ? "vanilla Among Us" : profile.name}`,
-      );
+      const state = await bridge.gameRunning(profileId);
+      if (state !== "running") throw new Error(`${profile.name} did not stay open. Check the game log and store sign-in before retrying.`);
+      setSession({ profileId, state });
+      notify(`${vanilla ? "Vanilla Among Us" : profile.name} is running on ${instance.name}.`);
       return null;
-    } catch (error) {
-      try {
-        const running = await bridge.gameRunning(profile.id);
-        setRunningStatus({ profileId: profile.id, running, known: true });
-      } catch {
-        setRunningStatus({ profileId: profile.id, running: false, known: false });
-      }
-      throw error;
+    } finally {
+      setPollRequest((value) => value + 1);
     }
   };
 
-  const doLaunchProfile = async (profile: Profile) => {
+  const launchVanilla = async (profile: Profile) => {
+    if (!await exclusive(() => requestUnmanagedPluginResolution(profile, true))) return;
+    await trackedExclusive({
+      scope: "launch",
+      title: "Launching vanilla Among Us",
+      message: `Preparing ${profile.name} without mods. Your profile is kept.`,
+    }, (report) => launchInternal(profile, true, report));
+    setLaunchWarn(null);
+  };
+
+  const doLaunchProfile = async (profile: Profile, vanilla = false) => {
     try {
-      const preflightProfile = profiles.find((candidate) => candidate.id === profile.id);
-      const preflightInstance = gameForProfile(preflightProfile);
-      if (!preflightProfile || !preflightInstance) {
-        throw new Error("No Among Us source is assigned. Add one in Settings.");
+      if (vanilla) {
+        await launchVanilla(profile);
+        return;
       }
-      if (!await requestUnmanagedPluginResolution(preflightProfile, true, preflightInstance)) return;
-      await trackedExclusive(
-        {
-          scope: "launch",
-          title: `Launching ${preflightProfile.name}`,
-          message: "Checking the direct profile instance and BepInEx loader",
-        },
-        async (report) => {
-          const current = profiles.find((candidate) => candidate.id === profile.id);
-          const instance = gameForProfile(current);
-          if (!current || !instance) {
-            throw new Error("No Among Us source is assigned. Add one in Settings.");
-          }
-          const warning = await launchInternal(current, false, report);
-          if (warning) setLaunchWarn(current);
-        },
-      );
+      if (!await exclusive(() => requestUnmanagedPluginResolution(profile, true))) return;
+      const warning = await trackedExclusive({
+        scope: "launch",
+        title: `Launching ${profile.name}`,
+        message: "Checking the managed copy and BepInEx loader",
+      }, (report) => launchInternal(profile, false, report));
+      if (warning) setLaunchWarn(profile);
     } catch (error) {
-      if (error !== OPERATION_BUSY && error !== UNMANAGED_REVIEW_CANCELLED) notify(messageFrom(error), "error");
+      if (error !== OPERATION_BUSY) notify(`Could not launch ${profile.name}: ${messageFrom(error)}`, "error");
     }
   };
 
   const doStopProfile = async (profile: Profile) => {
     try {
-      const stopped = await exclusive(() => bridge.stopGame(profile.id));
-      setRunningStatus({ profileId: profile.id, running: false, known: true });
-      notify(stopped ? "Among Us stopped" : "Among Us is no longer running");
+      await exclusive(async () => {
+        sessionGeneration.current += 1;
+        setSession({ profileId: profile.id, state: "stopping" });
+        const stopped = await bridge.stopGame(profile.id);
+        const state = await bridge.gameRunning(profile.id);
+        if (state !== "stopped") throw new Error(`${profile.name} is still open. Close its game window and retry.`);
+        setSession({ profileId: profile.id, state });
+        notify(stopped ? `Stopped ${profile.name}` : `${profile.name} is no longer running`);
+      });
     } catch (error) {
-      if (error !== OPERATION_BUSY) notify(`Could not stop Among Us: ${messageFrom(error)}`, "error");
+      if (error !== OPERATION_BUSY) notify(`Could not stop ${profile.name}: ${messageFrom(error)}`, "error");
+    } finally {
+      setPollRequest((value) => value + 1);
     }
   };
 
   const launchWarnInstall = async () => {
     const profile = launchWarn;
     if (!profile) return;
-    try {
-      const instance = gameForProfile(profile);
-      if (!instance) throw new Error("No Among Us source is assigned. Add one in Settings.");
-      if (!await requestUnmanagedPluginResolution(profile, true, instance)) return;
-      await trackedExclusive(
-        {
-          scope: "launch",
-          title: `Preparing ${profile.name}`,
-          message: "Installing the BepInEx loader",
-        },
-        async (report) => {
-          const warning = await ensureLoaderInternal(profile, report);
-          if (warning) throw new Error(warning);
-          setLaunchWarn(null);
-          const launchWarning = await launchInternal(profile, false, report);
-          if (launchWarning) throw new Error(launchWarning);
-        },
-      );
-    } catch (error) {
-      if (error !== OPERATION_BUSY && error !== UNMANAGED_REVIEW_CANCELLED) notify(messageFrom(error), "error");
-    }
+    if (!await exclusive(() => requestUnmanagedPluginResolution(profile, true))) return;
+    await trackedExclusive({
+      scope: "launch",
+      title: `Preparing ${profile.name}`,
+      message: "Installing the BepInEx loader",
+    }, async (report) => {
+      const warning = await ensureLoaderInternal(profile, report);
+      if (warning) throw new Error(warning);
+      const launchWarning = await launchInternal(profile, false, report);
+      if (launchWarning) throw new Error(launchWarning);
+      setLaunchWarn(null);
+    });
   };
 
-  const launchWarnAnyway = async (dontWarnAgain: boolean) => {
-    const profile = launchWarn;
-    if (!profile) return;
-    try {
-      await trackedExclusive(
-        {
-          scope: "launch",
-          title: "Launching vanilla Among Us",
-          message: "Preparing the direct vanilla instance",
-        },
-        async (report) => {
-          if (dontWarnAgain) {
-            const normalized = await bridge.saveSettings({ ...settings, skipLaunchWarning: true });
-            setSettings(normalized);
-          }
-          setLaunchWarn(null);
-          await launchInternal(profile, true, report);
-        },
-      );
-    } catch (error) {
-      if (error !== OPERATION_BUSY) notify(messageFrom(error), "error");
-    }
+  const launchWarnAnyway = async () => {
+    if (launchWarn) await launchVanilla(launchWarn);
   };
 
   const openLobby = () => {
@@ -1794,6 +1676,7 @@ export function App() {
     doLaunch: boolean,
     code: string,
     mods: readonly MainModCandidate[],
+    approvedNativeCode: boolean,
   ) => {
     const confirmed = await requestMainModConfirmation(
       [],
@@ -1803,7 +1686,6 @@ export function App() {
     if (!confirmed) return;
     try {
       if (!activeGame) throw new Error("Choose an Among Us source before applying a lobby.");
-      if (!await requestUnmanagedPluginResolution(active, true, activeGame)) return;
       await trackedExclusive(
         {
           scope: "lobby",
@@ -1813,30 +1695,23 @@ export function App() {
         async (report) => {
           const instance = activeGame;
           if (!instance) throw new Error("Choose an Among Us source before applying a lobby.");
-          const warnings: string[] = [];
-          const built = await bridge.applyLobbyCode(code, instance.arch, instance.id, report);
+          const built = await bridge.applyLobbyCode(code, instance.arch, instance.id, approvedNativeCode, report);
           report({ phase: "finalizing", message: "Selecting the new lobby profile" });
-          const normalized = await bridge.saveSettings({ ...settings, activeProfile: built.id });
-          setSettings(normalized);
-          setProfiles((current) => [...current.filter((profile) => profile.id !== built.id), built]);
-          persistedActiveProfile.current = built.id;
-          activeIdRef.current = built.id;
-          setActiveId(built.id);
+          await selectSavedProfile(built);
+          setLobbyOpen(false);
           report({ phase: "finalizing", message: "Checking the BepInEx loader" });
-          const loaderWarning = await ensureLoaderInternal(built);
-          if (doLaunch) {
+          try {
+            const loaderWarning = await ensureLoaderInternal(built, report);
             if (loaderWarning) throw new Error(loaderWarning);
-            report({ phase: "finalizing", message: `Starting ${built.name}` });
-            const launchWarning = await launchInternal(built, false, report);
-            if (launchWarning) throw new Error(launchWarning);
-            setLobbyOpen(false);
-            if (warnings.length > 0) notify(`Lobby launched. ${warnings.join(" ")}`, "error");
-          } else {
-            report({ phase: "finalizing", message: "Building the lobby profile's direct instance" });
-            const warning = (await syncAuthoritativeProfile(built, instance)) ?? loaderWarning;
-            setLobbyOpen(false);
-            const details = [warning, ...warnings].filter(Boolean).join(" ");
-            notify(details ? `Lobby profile ready: ${built.name}. ${details}` : `Lobby profile ready: ${built.name}`, details ? "error" : "success");
+            if (doLaunch) {
+              report({ phase: "finalizing", message: `Starting ${built.name}` });
+              const launchWarning = await launchInternal(built, false, report);
+              if (launchWarning) throw new Error(launchWarning);
+            } else {
+              notify(`Lobby saved as ${built.name}. Launch when you’re ready.`);
+            }
+          } catch (error) {
+            throw new Error(`${built.name} was saved. ${messageFrom(error)} Use Prepare mods to retry.`);
           }
           refreshProfileUpdatesInBackground(built, "Background lobby update refresh failed");
         },
@@ -1871,6 +1746,7 @@ export function App() {
       );
     } catch (error) {
       if (error !== OPERATION_BUSY) notify(messageFrom(error), "error");
+      throw error;
     }
   };
 
@@ -1893,14 +1769,14 @@ export function App() {
     }
   };
 
-  const moveStorage = async (storagePath?: string): Promise<void> => {
+  const moveStorage = async (storagePath?: string, pendingGamePath?: string): Promise<void> => {
     const normalized = await trackedExclusive(
       {
         scope: "storage",
         title: "Moving Perfect Sync storage",
         message: "Validating the selected storage folder",
       },
-      (report) => bridge.moveStorage(storagePath, report),
+      (report) => bridge.moveStorage(storagePath, report, pendingGamePath),
     );
     settingsRef.current = normalized;
     setSettings(normalized);
@@ -1932,7 +1808,7 @@ export function App() {
     if (
       selection?.kind === "tou" &&
       !await requestMainModConfirmation(
-        active.mods,
+        active.mods.filter((mod) => mod.enabled),
         [{ repo: "AU-Avengers/TOU-Mira" }],
         "Install anyway",
       )
@@ -1953,17 +1829,13 @@ export function App() {
           let selectedInstance: GameInstance | undefined;
           if (gamePath) {
             const inspected = await bridge.inspectGame(gamePath);
-            const normalizedPath = inspected.path
-              .replaceAll("\\", "/")
-              .replace(/\/+$/u, "")
-              .toLocaleLowerCase();
-            let instance = instances.find(
-              (candidate) =>
-                candidate.path
-                  .replaceAll("\\", "/")
-                  .replace(/\/+$/u, "")
-                  .toLocaleLowerCase() === normalizedPath,
-            );
+            if (inspected.sourceClean === false || inspected.arch !== selectedArch ||
+              (inspected.runtime ?? "native") !== (runtime ?? "native") ||
+              (inspected.store !== "manual" && inspected.store !== store)) {
+              throw new Error("The game or runtime changed during setup. Select the original folder again and review the target.");
+            }
+            const normalizedPath = gamePathKey(inspected.path);
+            let instance = instances.find((candidate) => gamePathKey(candidate.path) === normalizedPath);
             const instanceStore = (store as Store | undefined) ?? inspected.store;
             if (instance) {
               instance = {
@@ -1972,8 +1844,9 @@ export function App() {
                 id: instance.id,
                 name: instance.name,
                 store: instanceStore,
-                arch: (selectedArch as Arch | undefined) ?? inspected.arch,
-                runtime: runtime ?? inspected.runtime ?? "native",
+                arch: inspected.arch,
+                runtime: inspected.runtime ?? "native",
+                sourceFingerprint: undefined,
               };
               instances[instances.findIndex((candidate) => candidate.id === instance!.id)] = instance;
             } else {
@@ -1984,8 +1857,9 @@ export function App() {
                 id: `game-${Date.now().toString(36)}`,
                 name: storeCount === 0 ? name : `${name} ${storeCount + 1}`,
                 store: instanceStore,
-                arch: (selectedArch as Arch | undefined) ?? inspected.arch,
-                runtime: runtime ?? inspected.runtime ?? "native",
+                arch: inspected.arch,
+                runtime: inspected.runtime ?? "native",
+                sourceFingerprint: undefined,
               };
               instances.push(instance);
             }
@@ -2003,7 +1877,6 @@ export function App() {
           });
           settingsRef.current = provisional;
           setSettings(provisional);
-          setGames(provisional.gameInstances);
           let savedProfile = await bridge.saveProfile({ ...currentProfile, gameInstanceId });
           patchProfile(savedProfile);
           if (selection?.kind === "tou" && selectedInstance) {
@@ -2018,18 +1891,20 @@ export function App() {
               report,
             );
             patchProfile(savedProfile);
-            report({ phase: "finalizing", message: "Building a direct Town of Us profile instance" });
-            await syncAuthoritativeProfile(savedProfile, selectedInstance);
+            report({ phase: "finalizing", message: "Preparing Town of Us in the managed copy" });
+            const warning = await syncAuthoritativeProfile(savedProfile, selectedInstance, report);
+            if (warning) throw new Error(warning);
           }
           if (selection?.kind === "bepinex" && selectedInstance) {
             report({ phase: "finalizing", message: "Installing BepInEx into the direct profile instance" });
-            await bridge.ensureLoader(
+            const warning = await bridge.ensureLoader(
               selectedInstance.path,
               savedProfile.id,
               selectedInstance.arch,
               selection.applyDoorstopFix,
               report,
             );
+            if (warning) throw new Error(warning);
           }
           report({ phase: "finalizing", message: "Marking first-time setup complete" });
           const normalized = await bridge.saveSettings({
@@ -2039,6 +1914,7 @@ export function App() {
           });
           settingsRef.current = normalized;
           setSettings(normalized);
+          setGames(normalized.gameInstances);
           setSetupOpen(false);
           setFreshSourceMigration(false);
           patchProfile(savedProfile);
@@ -2063,7 +1939,7 @@ export function App() {
     }
     try {
       await exclusive(async () => {
-        const normalized = await bridge.saveSettings({ ...settings, setupComplete: true });
+        const normalized = await bridge.saveSettings({ ...settings, setupComplete: true, freshSourceSetupComplete: true });
         setSettings(normalized);
       });
     } catch (error) {
@@ -2074,72 +1950,53 @@ export function App() {
 
   const setupMods = async (profile: Profile) => {
     try {
-      await exclusive(async () => {
-        const current = profiles.find((candidate) => candidate.id === profile.id);
-        const instance = gameForProfile(current);
-        if (!current || !instance) throw new Error("No Among Us source is assigned. Add one in Settings.");
-        notify("Preparing the direct profile instance…");
-        const warning = await syncAuthoritativeProfile(current, instance);
-        notify(
-          warning
-            ? `The direct profile instance is ready. ${warning}`
-            : "Mods are ready in the direct profile instance. The original game source was not modified.",
-        );
-      });
+      if (!await exclusive(() => requestUnmanagedPluginResolution(profile, true))) return;
+      const warning = await trackedExclusive({
+        scope: "profile",
+        title: `Preparing ${profile.name}`,
+        message: "Verifying the managed game, loader and selected mods",
+      }, (report) => bridge.syncProfile(activeGame!.path, profile.id, report));
+      notify(warning ?? `Prepared ${profile.name} in its managed copy.`, warning ? "error" : "success");
     } catch (error) {
       if (error !== OPERATION_BUSY && error !== UNMANAGED_REVIEW_CANCELLED) notify(messageFrom(error), "error");
     }
   };
 
   const openUpdate = async () => {
-    if (!update || busy) return;
+    if (busy) return;
     try {
-      await installApplicationUpdate(update);
+      if (update) {
+        await installApplicationUpdate(update);
+      } else {
+        const available = await exclusive(() => bridge.checkUpdate());
+        setUpdate(available);
+        if (!available) notify("Perfect Sync is up to date.");
+      }
+      setUpdateFailure(null);
     } catch (error) {
-      if (error !== OPERATION_BUSY) notify(`Application update failed: ${messageFrom(error)}`, "error");
+      if (error === OPERATION_BUSY) return;
+      setUpdate(null);
+      setUpdateFailure(messageFrom(error));
     }
   };
 
-  const topLevelOverlayOpen =
-    addOpen ||
-    batchTargets.length > 0 ||
-    mapsOpen ||
-    lobbyOpen ||
-    settingsOpen ||
-    pickerTarget !== null ||
-    shareOpen ||
-    firstRun ||
-    setupOpen ||
-    updateReviewOpen ||
-    launchWarn !== null ||
-    mainModWarning !== null ||
-    unmanagedPrompt !== null;
 
   return (
     <div className="flex h-[100dvh] flex-col max-[720px]:h-auto max-[720px]:min-h-[100dvh]">
-      <div
-        className="flex min-h-0 flex-1 flex-col max-[720px]:overflow-visible"
-        inert={topLevelOverlayOpen}
-        aria-hidden={topLevelOverlayOpen}
-      >
-      <TopBar
-        onAddMod={openAddPanel}
-        onJoinLobby={openLobby}
-        onOpenSettings={() => {
-          if (!busy) setSettingsOpen(true);
-        }}
-      />
-
-      {update && !updateDismissed && (
-        <div className="mx-3 mt-2 flex items-center gap-3 rounded-xl border border-[rgba(123,150,255,0.35)] bg-[rgba(123,150,255,0.12)] px-4 py-2 text-[13px] text-[#cbd8ff]">
-          <span className="flex-1">Automatic update to Perfect Sync {update.version} needs another attempt.</span>
+      <div className="flex min-h-0 flex-1 flex-col max-[720px]:overflow-visible">
+      <TopBar busy={busy} onJoinLobby={openLobby} onOpenSettings={() => setSettingsOpen(true)} />
+      {(update || updateFailure) && !updateDismissed && (
+        <div className="flex items-center gap-3 border-b border-white/10 bg-[#212942] px-5 py-2 text-[13px] text-ink-dim">
+          <span role="status" className="scroll-region max-h-14 flex-1 overflow-auto [overflow-wrap:anywhere]">
+            {updateFailure ? `Update unavailable: ${updateFailure}` : `Perfect Sync ${update?.version} is available. Close active games before restarting.`}
+          </span>
           <button
             type="button"
             onClick={() => void openUpdate()}
-            disabled={busy}
+            disabled={busy || (!!update && !!activeGame && gameStatus !== "stopped")}
             className="ring-focus accent-grad rounded-lg px-3 py-1.5 text-[12.5px] font-semibold text-[#0d0820] disabled:cursor-not-allowed disabled:opacity-45"
           >
-            Retry & restart
+            {update ? `Install ${update.version} & restart` : "Check again"}
           </button>
           <button
             type="button"
@@ -2152,24 +2009,27 @@ export function App() {
         </div>
       )}
 
-      <div className="flex min-h-0 min-w-0 flex-1 p-3 pt-2.5 max-[720px]:p-2">
-        <div className="glass flex min-h-0 min-w-0 flex-1 overflow-hidden rounded-3xl max-[720px]:w-full max-[720px]:flex-col max-[720px]:overflow-visible max-[720px]:rounded-2xl">
+      <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden max-[720px]:flex-col max-[720px]:overflow-visible">
           <Sidebar
             profiles={profiles}
             activeId={active.id}
             busy={busy}
-            onSelect={(id) => void selectProfile(id)}
+            selectionBlocked={operationBusy}
+            onSelect={selectProfile}
             onNewProfile={() => void newProfile()}
           />
           <MainPanel
             profile={active}
             game={gameStatus}
+            sessionError={session.profileId === active.id ? session.error : undefined}
+            onCheckSession={() => setPollRequest((value) => value + 1)}
             gameInstances={gameInstances}
             busy={busy}
-            quickActionsBlocked={operationBusy}
+            quickActionsBlocked={operationBusy || (gameStatus !== "stopped" && !!activeGame && !pendingGameInstanceProfiles.has(active.id))}
             gameInstancePending={pendingGameInstanceProfiles.has(active.id)}
             pendingModIds={activePendingModIds}
-            launchBusy={workspacePreparationProfileId !== ""}
+            refreshWarning={refreshWarning}
+            onCheckUpdates={() => void refreshModUpdates()}
             unmanagedPlugins={unmanagedPlugins}
             unmanagedLoading={unmanagedLoading}
             unmanagedError={unmanagedScanError}
@@ -2183,7 +2043,8 @@ export function App() {
             onRename={(name) => void renameProfile(name)}
             onDelete={deleteActiveProfile}
             onLaunch={() => void doLaunchProfile(active)}
-          onStop={() => void doStopProfile(active)}
+            onVanilla={() => void doLaunchProfile(active, true)}
+            onStop={() => void doStopProfile(active)}
             onAddMod={openAddPanel}
             onReviewUpdates={() => {
               if (!busy) setUpdateReviewOpen(true);
@@ -2195,16 +2056,18 @@ export function App() {
             onSetup={() => void setupMods(active)}
             onSelectGameInstance={selectGameInstance}
             onManageGameInstances={() => {
-              if (!busy) setSettingsOpen(true);
+              if (!busy) setSetupOpen(true);
             }}
             onReviewUnmanaged={() => void reviewUnmanagedPlugins()}
           />
-        </div>
       </div>
       </div>
 
       <AddModPanel
         open={addOpen}
+        profileId={active.id}
+        busy={operationBusy}
+        catalogError={catalogError}
         profileName={active.name}
         catalog={catalog}
         installedIds={active.mods.flatMap((mod) => [mod.packageId, mod.repo ?? mod.packageId])}
@@ -2233,11 +2096,7 @@ export function App() {
         open={mapsOpen}
         profileId={active.id}
         profileName={active.name}
-        levelImposterInstalled={active.mods.some(
-          (mod) =>
-            mod.packageId.toLowerCase() === "digiworm0/levelimposter" ||
-            mod.repo?.toLowerCase() === "digiworm0/levelimposter",
-        )}
+        levelImposterInstalled={active.mods.some((mod) => mod.packageId.toLowerCase() === "digiworm0/levelimposter")}
         busy={operationBusy}
         onClose={() => {
           if (!operationRef.current) {
@@ -2250,6 +2109,7 @@ export function App() {
         onRemove={removeInstalledMaps}
       />
       <BatchInstallReview
+        key={`${active.id}:${active.gameInstanceId}`}
         open={batchTargets.length > 0}
         profileId={active.id}
         profileName={active.name}
@@ -2272,12 +2132,16 @@ export function App() {
         onInstall={installSelectedMods}
       />
       <LobbyCodeModal
+        key={`lobby:${active.id}:${active.gameInstanceId}`}
         open={lobbyOpen}
+        profile={active}
+        personalLocalMods={settings.personalLocalMods}
+        target={gameDescription}
         initialCode={lobbyCode}
         installed={installedSnapshot}
         trustOf={trustOf}
         personalMods={settings.personalMods}
-        busyReason={operationBusy ? "Wait for the current operation to finish." : undefined}
+        busyReason={busy ? "Wait for the current operation to finish." : undefined}
         onClose={() => {
           if (!operationRef.current) setLobbyOpen(false);
         }}
@@ -2288,12 +2152,8 @@ export function App() {
         settings={settings}
         profileId={active.id}
         profileGameInstanceId={active.gameInstanceId}
-        profileUsesTou={active.mods.some(
-          (mod) =>
-            mod.enabled &&
-            (mod.packageId.toLowerCase() === "au-avengers/tou-mira" ||
-              mod.repo?.toLowerCase() === "au-avengers/tou-mira"),
-        )}
+        profileName={active.name}
+        profileUsesTou={profileUsesTou}
         onClose={() => {
           if (!operationRef.current) setSettingsOpen(false);
         }}
@@ -2310,9 +2170,11 @@ export function App() {
       <BatchUpdateReview
         open={updateReviewOpen}
         profile={active}
+        catalog={catalog}
         busy={operationBusy}
-        onClose={() => setUpdateReviewOpen(false)}
-        onApply={(packageIds) => void applyReviewedUpdates(packageIds)}
+        onClose={() => { if (!operationRef.current) setUpdateReviewOpen(false); }}
+        onApply={applyReviewedUpdates}
+        onPickRelease={(mod) => { setUpdateReviewOpen(false); openPicker(mod.packageId); }}
       />
       <ReleasePicker
         open={pickerTarget !== null}
@@ -2321,6 +2183,11 @@ export function App() {
         trust={pickerTarget?.trust ?? "flagged"}
         busy={operationBusy}
         profileId={active.id}
+        profileName={active.name}
+        catalog={catalog}
+        instance={activeGame}
+        requestedTag={pickerTarget?.requestedTag}
+        requestedAsset={pickerTarget?.requestedAsset}
         currentVersion={pickerTarget?.currentVersion}
         recommendedVersion={pickerTarget?.recommendedVersion}
         onClose={() => {
@@ -2338,6 +2205,10 @@ export function App() {
       <SetupModal
         open={firstRun || setupOpen || freshSourceMigration}
         migrationRequired={freshSourceMigration}
+        reconfigure={setupOpen}
+        profileName={active.name}
+        profileUsesTou={profileUsesTou}
+        storageWarning={settings.storageWarning}
         detected={games}
         activeStoragePath={settings.activeStoragePath}
         defaultStoragePath={settings.defaultStoragePath}
@@ -2347,6 +2218,8 @@ export function App() {
       />
       <LaunchWarning
         open={launchWarn !== null}
+        profileName={launchWarn?.name}
+        instanceName={gameDescription}
         onInstall={launchWarnInstall}
         onLaunchAnyway={launchWarnAnyway}
         onCancel={() => {
@@ -2367,13 +2240,14 @@ export function App() {
       {mainModWarning && (
         <MainModWarning
           key={mainModWarning.mods.map((mod) => mod.id).join("|")}
+          profileName={lobbyOpen ? "Shared lobby" : active.name}
           mods={mainModWarning.mods}
           actionLabel={mainModWarning.actionLabel}
           onCancel={() => resolveMainModWarning(false)}
           onConfirm={() => resolveMainModWarning(true)}
         />
       )}
-      <OperationProgressModal activity={operationActivity} />
+      <OperationProgressModal activity={unmanagedPrompt ? null : operationActivity} />
       <Toast toast={toast} onDismiss={() => setToast(null)} />
     </div>
   );

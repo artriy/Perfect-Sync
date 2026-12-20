@@ -36,8 +36,8 @@
       "provides": ["All-Of-Us-Mods/MiraAPI", "NuclearPowered/Reactor", "miniduikboot/Mini.RegionInstall"],
       "assetRules": {
         "perArch": {
-          "x86": { "match": "(?i)TouMira.*x86-steam-itch\\.zip$", "prefer": "zip" },
-          "x64": { "match": "(?i)TouMira.*x64-epic-msstore\\.zip$", "prefer": "zip" }
+          "x86": { "match": "(?i)TouMira.*-x86-(steam-itch|itchio)\\.zip$", "prefer": "zip" },
+          "x64": { "match": "(?i)^TouMira(-x64-release|.*-x64-(steam-)?epic-msstore)\\.zip$", "prefer": "zip" }
         },
         "dllName": "TownOfUsMira.dll",
         "bundlesLoader": true
@@ -134,7 +134,7 @@
       "tags": ["role", "all-client"],
       "dependencies": [],
       "recommendedDependencies": ["AU-Avengers/TOU-Mira"],
-      "assetRules": {},
+      "assetRules": { "perArch": {}, "dllName": "DivaniMods-Windows.dll" },
       "trust": "community"
     },
     {
@@ -162,7 +162,7 @@
       "id": "rewalo/TownOfUsMiraRolesExtension",
       "name": "TOU-Mira Roles Extension",
       "summary": "Community add-on roles and modifiers for Town of Us - Mira.",
-      "repo": "rewalo/TownOfUsMiraRolesExtension",
+      "repo": "rewalo/TownOfUsMiraUnleashed",
       "tags": ["role", "all-client"],
       "dependencies": [],
       "recommendedDependencies": ["AU-Avengers/TOU-Mira"],
@@ -368,10 +368,10 @@
       "id": "raspberrygitq/AleLuduMod",
       "name": "AleLuduMod",
       "summary": "Expands meeting, vitals, and shapeshifter interfaces for lobbies with more than 15 players.",
-      "repo": "raspberrygitq/AleLuduMod",
+      "repo": "raspberrygitq/Populoused",
       "tags": ["all-client"],
       "dependencies": ["NuclearPowered/Reactor"],
-      "assetRules": { "perArch": {}, "dllName": "AleLuduMod.dll" },
+      "assetRules": { "perArch": {}, "dllName": "Populoused.dll" },
       "trust": "community"
     },
     {

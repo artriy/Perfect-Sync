@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import { Check, DownloadSimple, MagnifyingGlass, MapTrifold, TrashSimple, X } from "@phosphor-icons/react";
-import { fetchLevelImposterBanner, listLevelImposterMaps, searchLevelImposterMaps } from "../lib/bridge";
+import { useEffect, useRef, useState } from "react";
+import { motion, useReducedMotion } from "motion/react";
+import { Check, DownloadSimple, MagnifyingGlass, MapTrifold, TrashSimple, Warning, X } from "@phosphor-icons/react";
+import { fetchLevelImposterBanner, inTauri, listLevelImposterMaps, searchLevelImposterMaps } from "../lib/bridge";
 import type { LevelImposterMap } from "../lib/types";
 import { useModalFocus } from "../lib/useModalFocus";
 
@@ -17,9 +17,42 @@ interface MapBrowserPanelProps {
 }
 
 const MAX_SELECTION = 32;
+const MAX_BANNERS = 3;
+const visibleBanners = new Map<HTMLImageElement, IntersectionObserver>();
+let loadingBanners = 0;
 
-export function MapBrowserPanel({
-  open,
+async function loadBanner(image: HTMLImageElement) {
+  const url = image.dataset.banner;
+  if (!url || !/^https:\/\/firebasestorage\.googleapis\.com\/v0\/b\/levelimposter-347807\.appspot\.com\/o\/maps%2F/i.test(url)) return;
+  loadingBanners++;
+  try {
+    const src = inTauri ? await fetchLevelImposterBanner(url) : url;
+    if (!image.isConnected) return;
+    image.src = src;
+    await image.decode();
+    image.style.opacity = "1";
+  } catch {
+    image.hidden = true;
+  } finally {
+    loadingBanners--;
+    loadVisibleBanners();
+  }
+}
+
+function loadVisibleBanners() {
+  for (const [image, observer] of visibleBanners) {
+    if (loadingBanners >= MAX_BANNERS) break;
+    visibleBanners.delete(image);
+    observer.unobserve(image);
+    if (image.isConnected) void loadBanner(image);
+  }
+}
+
+export function MapBrowserPanel(props: MapBrowserPanelProps) {
+  return props.open ? <ProfileMaps key={props.profileId} {...props} /> : null;
+}
+
+function ProfileMaps({
   profileId,
   profileName,
   levelImposterInstalled,
@@ -30,285 +63,321 @@ export function MapBrowserPanel({
 }: MapBrowserPanelProps) {
   const reduce = useReducedMotion();
   const modalRef = useRef<HTMLDivElement>(null);
-  const sessionRef = useRef(0);
+  const searchRef = useRef<HTMLInputElement>(null);
+  const resultsRef = useRef<HTMLDivElement>(null);
   const pendingRef = useRef(false);
+  const [view, setView] = useState<"Browse" | "Installed" | "Selected">("Browse");
   const [query, setQuery] = useState("");
-  const [results, setResults] = useState<LevelImposterMap[]>([]);
-  const [installedIds, setInstalledIds] = useState<string[]>([]);
+  const [results, setResults] = useState<LevelImposterMap[] | null>(null);
+  const [installedIds, setInstalledIds] = useState<Set<string> | null>(null);
   const [selectedMaps, setSelectedMaps] = useState<LevelImposterMap[]>([]);
-  const [loading, setLoading] = useState(false);
+  const [removingId, setRemovingId] = useState<string | null>(null);
   const [pending, setPending] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-
+  const [searchAttempt, setSearchAttempt] = useState(0);
+  const [listAttempt, setListAttempt] = useState(0);
+  const [searchError, setSearchError] = useState<string | null>(null);
+  const [listError, setListError] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
   const controlsBusy = busy || pending;
-  const installed = new Set(installedIds);
-  const selected = new Set(selectedMaps.map((map) => map.id));
-  const close = useCallback(() => {
-    if (!pendingRef.current && !busy) onClose();
-  }, [busy, onClose]);
-  useModalFocus(open, modalRef, close);
+  const canChange = !controlsBusy && installedIds !== null;
+  const term = query.trim();
+  const close = () => {
+    if (busy || pendingRef.current) return;
+    if (removingId) setRemovingId(null);
+    else if (view === "Selected") setView("Browse");
+    else onClose();
+  };
+  useModalFocus(true, modalRef, close);
 
   useEffect(() => {
-    const session = ++sessionRef.current;
-    setQuery("");
-    setResults([]);
-    setSelectedMaps([]);
-    setInstalledIds([]);
-    setError(null);
-    setPending(false);
-    pendingRef.current = false;
-    if (!open) return;
+    let active = true;
+    setListError(null);
     void listLevelImposterMaps(profileId)
       .then((ids) => {
-        if (sessionRef.current === session) setInstalledIds(ids);
+        if (!active) return;
+        const installed = new Set(ids.map((id) => id.toLowerCase()));
+        setInstalledIds(installed);
+        setSelectedMaps((current) => current.filter((map) => !installed.has(map.id)));
       })
       .catch((reason: unknown) => {
-        if (sessionRef.current === session) setError(`Could not read installed maps: ${String(reason)}`);
+        if (active) setListError(reason instanceof Error ? reason.message : String(reason));
       });
-  }, [open, profileId]);
+    return () => { active = false; };
+  }, [profileId, listAttempt]);
 
   useEffect(() => {
-    if (!open) return;
-    const session = sessionRef.current;
-    setLoading(true);
-    setError(null);
+    let active = true;
+    setResults(null);
+    setSearchError(null);
     const timeout = window.setTimeout(() => {
-      void searchLevelImposterMaps(query)
+      void searchLevelImposterMaps(term)
         .then((maps) => {
-          if (sessionRef.current === session) setResults(maps);
+          if (!active) return;
+          const unique = new Map<string, LevelImposterMap>();
+          for (const map of maps) {
+            const id = map.id.toLowerCase();
+            if (!unique.has(id)) unique.set(id, id === map.id ? map : { ...map, id });
+          }
+          setResults([...unique.values()]);
+          if (resultsRef.current) resultsRef.current.scrollTop = 0;
         })
         .catch((reason: unknown) => {
-          if (sessionRef.current === session) {
-            setResults([]);
-            setError(`Could not search maps: ${String(reason)}`);
-          }
-        })
-        .finally(() => {
-          if (sessionRef.current === session) setLoading(false);
+          if (active) setSearchError(reason instanceof Error ? reason.message : String(reason));
         });
-    }, query.trim() ? 300 : 0);
-    return () => window.clearTimeout(timeout);
-  }, [open, query]);
+    }, term ? 300 : 0);
+    return () => {
+      active = false;
+      window.clearTimeout(timeout);
+    };
+  }, [term, searchAttempt]);
 
-  const toggle = (map: LevelImposterMap) => {
-    if (installed.has(map.id)) return;
-    setSelectedMaps((current) => {
-      if (current.some((selectedMap) => selectedMap.id === map.id)) {
-        return current.filter((selectedMap) => selectedMap.id !== map.id);
+  useEffect(() => {
+    const root = resultsRef.current;
+    if (!root || !results?.length) return;
+    const images = root.querySelectorAll<HTMLImageElement>("img[data-banner]");
+    let active = true;
+    const observer = new IntersectionObserver((entries) => {
+      if (!active) return;
+      for (const entry of entries) {
+        const image = entry.target as HTMLImageElement;
+        if (entry.isIntersecting) visibleBanners.set(image, observer);
+        else visibleBanners.delete(image);
       }
-      if (current.length >= MAX_SELECTION) return current;
+      loadVisibleBanners();
+    }, { root });
+    for (const image of images) observer.observe(image);
+    return () => {
+      active = false;
+      observer.disconnect();
+      for (const image of images) visibleBanners.delete(image);
+    };
+  }, [results]);
+
+  const changeMaps = async (removeId?: string) => {
+    if (!canChange || pendingRef.current || (!removeId && !selectedMaps.length)) return;
+    pendingRef.current = true;
+    setPending(true);
+    setActionError(null);
+    try {
+      if (removeId) {
+        await onRemove([removeId]);
+        setRemovingId(null);
+        setInstalledIds(null);
+        setListAttempt((value) => value + 1);
+      } else {
+        await onInstall(selectedMaps);
+      }
+    } catch (reason) {
+      const detail = reason instanceof Error ? reason.message : String(reason);
+      setActionError(`${removeId ? "Map removal" : "Map download"} failed: ${detail}`);
+    } finally {
+      pendingRef.current = false;
+      setPending(false);
+    }
+  };
+
+  const selected = new Set(selectedMaps.map((map) => map.id));
+  const available = results?.filter((map) => !installedIds?.has(map.id)) ?? [];
+  const remaining = MAX_SELECTION - selected.size;
+  const additions = available.filter((map) => !selected.has(map.id)).slice(0, remaining);
+  const clearResults = additions.length === 0 && available.some((map) => selected.has(map.id));
+  const toggle = (map: LevelImposterMap) => {
+    setActionError(null);
+    setSelectedMaps((current) => {
+      if (current.some((entry) => entry.id === map.id)) return current.filter((entry) => entry.id !== map.id);
+      if (current.length >= MAX_SELECTION || installedIds?.has(map.id)) return current;
       return [...current, map];
     });
   };
-  const toggleVisible = () => {
-    const selectable = results.filter((map) => !installed.has(map.id));
-    const selectedVisible = selectable.filter((map) => selected.has(map.id));
-    const clearVisible =
-      selectedVisible.length > 0 &&
-      (selectedVisible.length === selectable.length || selectedMaps.length >= MAX_SELECTION);
-    if (clearVisible) {
-      const visible = new Set(selectable.map((map) => map.id));
-      setSelectedMaps((current) => current.filter((map) => !visible.has(map.id)));
-      return;
-    }
-    setSelectedMaps((current) => {
-      const next = [...current];
-      for (const map of selectable) {
-        if (!next.some((selectedMap) => selectedMap.id === map.id) && next.length < MAX_SELECTION) {
-          next.push(map);
-        }
-      }
-      return next;
-    });
+  const clearSearch = () => {
+    setQuery("");
+    searchRef.current?.focus();
   };
-
-  const install = async () => {
-    if (selectedMaps.length === 0 || controlsBusy || pendingRef.current) return;
-    pendingRef.current = true;
-    setPending(true);
-    setError(null);
-    try {
-      await onInstall(selectedMaps);
-    } catch (reason: unknown) {
-      setError(`Map install failed: ${String(reason)}`);
-    } finally {
-      pendingRef.current = false;
-      setPending(false);
-    }
-  };
-
-  const removeInstalled = async (id: string) => {
-    if (controlsBusy || pendingRef.current) return;
-    pendingRef.current = true;
-    setPending(true);
-    setError(null);
-    try {
-      await onRemove([id]);
-      setInstalledIds((current) => current.filter((installedId) => installedId !== id));
-      setSelectedMaps((current) => current.filter((map) => map.id !== id));
-    } catch (reason: unknown) {
-      setError(`Map removal failed: ${String(reason)}`);
-    } finally {
-      pendingRef.current = false;
-      setPending(false);
-    }
-  };
-
-  const selectableResults = results.filter((map) => !installed.has(map.id));
-  const selectedVisibleCount = selectableResults.filter((map) => selected.has(map.id)).length;
-  const allVisibleSelected =
-    selectedVisibleCount > 0 &&
-    (selectedVisibleCount === selectableResults.length || selectedMaps.length >= MAX_SELECTION);
-  const visibleMaps = new Map(results.map((map) => [map.id, map]));
+  const knownMaps = new Map(results?.map((map) => [map.id, map]));
+  const primary = "ring-focus accent-grad flex items-center gap-2 rounded-lg px-4 py-2.5 text-sm font-semibold text-[#0d0820] disabled:opacity-45";
+  const secondary = "ring-focus glass rounded-lg px-3 py-2 text-[13px] font-semibold text-ink hover:bg-white/10 disabled:opacity-45";
+  const iconButton = "ring-focus grid size-8 shrink-0 place-items-center rounded-lg text-ink-muted hover:bg-white/10 hover:text-ink disabled:opacity-40";
 
   return (
-    <AnimatePresence>
-      {open && (
-        <motion.div className="fixed inset-0 z-50 grid place-items-center p-4 sm:p-6" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }}>
-          <div className="absolute inset-0 bg-[rgba(6,4,18,0.55)]" style={{ backdropFilter: "blur(2px)" }} onClick={!controlsBusy ? close : undefined} />
-          <motion.div
-            ref={modalRef}
-            role="dialog"
-            aria-modal="true"
-            aria-label={`Browse LevelImposter maps for ${profileName}`}
-            tabIndex={-1}
-            initial={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.97, y: 12 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.98, y: 8 }}
-            transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-            className="glass-strong relative flex max-h-[90vh] w-[760px] max-w-full flex-col rounded-3xl p-5 sm:p-6"
-          >
-            <button type="button" onClick={close} disabled={controlsBusy} aria-label="Close map browser" className="ring-focus absolute top-4 right-4 grid h-8 w-8 place-items-center rounded-lg text-ink-faint hover:bg-white/10 hover:text-ink disabled:opacity-40">
-              <X size={16} weight="bold" />
-            </button>
-            <div className="flex items-center gap-2.5 pr-10">
-              <MapTrifold size={22} className="shrink-0 text-[#9b7bff]" />
-              <h2 className="text-[20px] font-semibold text-ink">Community maps</h2>
-            </div>
-            <p className="mt-1 text-[13px] text-ink-dim">Search the complete LevelImposter map index, select up to {MAX_SELECTION}, then download them together.</p>
-            {!levelImposterInstalled && (
-              <p className="mt-3 rounded-xl bg-[rgba(123,150,255,0.12)] px-3.5 py-2.5 text-[12.5px] text-[#cbd8ff]">LevelImposter v0.21.2-beta or the latest compatible release will be installed automatically with your maps.</p>
-            )}
-
-            <div className="mt-4 flex flex-wrap gap-2.5">
-              <label className="glass flex min-w-[220px] flex-1 items-center gap-2 rounded-xl px-3 py-2.5 text-ink-dim focus-within:text-ink">
-                <MagnifyingGlass size={16} className="shrink-0 opacity-70" />
-                <input
-                  data-autofocus
-                  value={query}
-                  onChange={(event) => setQuery(event.target.value)}
-                  placeholder="Search any map or creator"
-                  aria-label="Search LevelImposter maps"
-                  className="ring-focus min-w-0 w-full bg-transparent text-[13px] text-ink placeholder:text-ink-faint focus:outline-none"
-                />
-              </label>
-              <button type="button" onClick={toggleVisible} disabled={controlsBusy || selectableResults.length === 0} className="ring-focus glass rounded-xl px-3.5 py-2.5 text-[12.5px] font-semibold text-ink disabled:opacity-40">
-                {allVisibleSelected ? "Clear results" : "Select results"}
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4" onClick={(event) => {
+      if (event.target === event.currentTarget) close();
+    }}>
+      <motion.div
+        ref={modalRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Browse LevelImposter maps for ${profileName}`}
+        tabIndex={-1}
+        initial={reduce ? false : { opacity: 0, y: 6 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.14 }}
+        className="glass-strong flex h-[670px] max-h-full w-[820px] min-w-0 max-w-full flex-col overflow-hidden rounded-2xl text-sm text-ink"
+      >
+        <header className="shrink-0 border-b border-white/10 px-5 pt-4">
+          <div className="flex min-w-0 items-center gap-3">
+            <MapTrifold size={22} className="shrink-0 text-accent" />
+            <h2 className="shrink-0 text-[21px] font-semibold">Community maps</h2>
+            <p className="min-w-0 flex-1 truncate text-ink-muted" title={profileName}>for <bdi className="font-semibold text-accent">{profileName}</bdi></p>
+            <button type="button" onClick={onClose} disabled={controlsBusy} aria-label="Close map browser" className={iconButton}><X size={17} weight="bold" /></button>
+          </div>
+          <div role="group" aria-label="Map lists" className="mt-2 flex flex-wrap items-center gap-x-5">
+            {(["Browse", "Installed", "Selected"] as const).map((name) => (
+              <button
+                key={name}
+                type="button"
+                aria-pressed={view === name}
+                disabled={controlsBusy}
+                onClick={() => { setView(name); setRemovingId(null); }}
+                className={`ring-focus border-b-2 px-1 py-2.5 font-medium disabled:opacity-50 ${name === view ? "border-accent text-accent" : "border-transparent text-ink-muted hover:text-ink"}`}
+              >
+                {name}{name === "Installed" && installedIds ? ` (${installedIds.size})` : name === "Selected" ? ` (${selected.size})` : ""}
               </button>
+            ))}
+            <span className="ml-auto text-[13px] text-ink-muted">LevelImposter</span>
+          </div>
+        </header>
+        {listError ? (
+          <div className="flex shrink-0 items-center gap-3 bg-red-300/10 px-5 py-2">
+            <p role="alert" className="scroll-region max-h-24 flex-1 overflow-y-auto text-[13px] wrap-anywhere text-red-200">Could not read installed maps: {listError}</p>
+            <button type="button" className={secondary} disabled={controlsBusy} onClick={() => setListAttempt((value) => value + 1)}>Retry installed maps</button>
+          </div>
+        ) : !installedIds && <p role="status" className="px-5 py-2 text-[13px] text-ink-muted">Checking installed maps…</p>}
+        <div className={view === "Browse" ? "flex min-h-0 flex-1 flex-col" : "hidden"}>
+          <div className="flex shrink-0 items-center gap-3 px-5 pt-3">
+            <div className="glass flex min-w-0 flex-1 items-center gap-2 rounded-lg px-3 focus-within:border-accent">
+              <MagnifyingGlass size={16} className="shrink-0 text-ink-muted" />
+              <input
+                ref={searchRef}
+                data-autofocus
+                value={query}
+                onChange={(event) => setQuery(event.target.value)}
+                onKeyDown={(event) => {
+                  if (event.key === "Enter" && !event.nativeEvent.isComposing && searchError) setSearchAttempt((value) => value + 1);
+                }}
+                maxLength={128}
+                placeholder="Search by map or creator"
+                aria-label="Search LevelImposter maps"
+                className="min-w-0 flex-1 bg-transparent py-2 text-ink outline-none placeholder:text-ink-faint"
+              />
+              {query && <button type="button" onClick={clearSearch} className={iconButton} aria-label="Clear map search"><X size={14} /></button>}
             </div>
-
-            {installedIds.length > 0 && (
-              <section className="mt-4 rounded-2xl border border-white/10 bg-white/[0.035] p-3.5" aria-label="Installed LevelImposter maps">
-                <div className="flex items-center justify-between gap-3">
-                  <h3 className="text-[12.5px] font-semibold text-ink">Installed maps</h3>
-                  <span className="font-mono text-[11px] text-ink-faint">{installedIds.length}</span>
-                </div>
-                <div className="scroll-region mt-2.5 flex max-h-28 flex-col gap-1.5 overflow-y-auto pr-1">
-                  {installedIds.map((id) => {
-                    const map = visibleMaps.get(id);
-                    const label = map?.name || id;
-                    return (
-                      <div key={id} className="glass flex min-w-0 items-center gap-2 rounded-xl px-3 py-2">
-                        <span className="min-w-0 flex-1 truncate text-[12px] text-ink" title={map ? `${map.name} by ${map.authorName}` : id}>
-                          {label}
-                          {map?.authorName && <span className="text-ink-faint"> · {map.authorName}</span>}
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() => void removeInstalled(id)}
-                          disabled={controlsBusy}
-                          aria-label={`Remove ${label}`}
-                          className="ring-focus flex shrink-0 items-center gap-1 rounded-lg px-2 py-1 text-[11px] font-semibold text-[#ff9b9b] hover:bg-[rgba(226,59,59,0.12)] disabled:opacity-40"
-                        >
-                          <TrashSimple size={12} /> Remove
-                        </button>
-                      </div>
-                    );
-                  })}
-                </div>
-              </section>
+            <button type="button" className={secondary} disabled={!canChange || (!additions.length && !clearResults)} onClick={() => {
+              if (clearResults) {
+                setSelectedMaps(selectedMaps.filter((map) => !knownMaps.has(map.id)));
+              } else {
+                setSelectedMaps([...selectedMaps, ...additions]);
+              }
+            }}>{clearResults ? "Clear results" : additions.length ? `Select ${additions.length} results` : "Select results"}</button>
+          </div>
+          <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-b border-white/10 px-5 py-2 text-[13px] text-ink-muted">
+            <span role="status">{results ? `${results.length} ${term ? "results" : "top maps"}` : searchError ? "Search unavailable" : "Searching community maps…"}</span>
+            <span>Searches go to LevelImposter’s search service.</span>
+          </div>
+          <div ref={resultsRef} className="scroll-region flex-1 divide-y divide-white/10 overflow-y-auto" aria-busy={!results && !searchError}>
+            {searchError && (
+              <div className="px-5 py-6">
+                <p role="alert" className="wrap-anywhere text-red-200">Could not load maps: {searchError}</p>
+                <p className="mt-1 text-ink-muted">Check your connection or try a shorter search. You can still manage installed maps.</p>
+                <button type="button" className={`${secondary} mt-3`} onClick={() => setSearchAttempt((value) => value + 1)}>Retry search</button>
+              </div>
             )}
-
-            {error && <p className="mt-3 rounded-xl bg-[rgba(226,59,59,0.12)] px-3.5 py-2.5 text-[13px] break-words text-[#ff8a8a]" role="alert">{error}</p>}
-
-            <div className="scroll-region mt-4 grid flex-1 auto-rows-min gap-2.5 overflow-y-auto pr-1 sm:grid-cols-2" aria-busy={loading}>
-              {loading && <p className="col-span-full py-10 text-center text-[13px] text-ink-faint" role="status">Searching community maps…</p>}
-              {!loading && results.map((map) => {
-                const isInstalled = installed.has(map.id);
-                const isSelected = selected.has(map.id);
-                return (
-                  <button
-                    key={map.id}
-                    type="button"
-                    onClick={() => toggle(map)}
-                    disabled={controlsBusy || isInstalled}
-                    aria-pressed={isSelected}
-                    aria-label={`${isInstalled ? "Installed" : isSelected ? "Selected" : "Select"} ${map.name} by ${map.authorName}`}
-                    className={`ring-focus glass relative min-h-40 min-w-0 overflow-hidden rounded-2xl p-3.5 text-left disabled:opacity-55 ${isSelected ? "outline outline-1 outline-[rgba(155,123,255,0.75)]" : ""}`}
-                  >
-                    {map.thumbnailUrl && (
-                      <img
-                        src={map.thumbnailUrl}
-                        alt=""
-                        loading="lazy"
-                        referrerPolicy="no-referrer"
-                        onError={(event) => {
-                          const image = event.currentTarget;
-                          if (image.dataset.proxyAttempted) {
-                            image.hidden = true;
-                            return;
-                          }
-                          image.dataset.proxyAttempted = "true";
-                          void fetchLevelImposterBanner(map.thumbnailUrl!)
-                            .then((dataUrl) => {
-                              if (image.isConnected) image.src = dataUrl;
-                            })
-                            .catch(() => {
-                              if (image.isConnected) image.hidden = true;
-                            });
-                        }}
-                        className="pointer-events-none absolute inset-0 h-full w-full object-cover opacity-55"
-                      />
-                    )}
-                    <span className="pointer-events-none absolute inset-0 bg-gradient-to-t from-[#100b20] via-[rgba(16,11,32,0.72)] to-[rgba(16,11,32,0.28)]" />
-                    <span className="relative flex h-full flex-col">
-                      <span className="flex min-w-0 items-start gap-2.5">
-                        <span className={`mt-0.5 grid h-5 w-5 shrink-0 place-items-center rounded-md border ${isSelected || isInstalled ? "border-[#9b7bff] bg-[rgba(36,24,66,0.82)] text-[#ded5ff]" : "border-white/50 bg-[rgba(16,11,32,0.45)] text-transparent"}`}>
-                          <Check size={13} weight="bold" />
-                        </span>
-                        <span className="min-w-0 flex-1">
-                          <span className="block truncate text-[14px] font-semibold text-white drop-shadow" title={map.name}>{map.name}</span>
-                          <span className="mt-0.5 block truncate text-[11.5px] text-white/75 drop-shadow" title={map.authorName}>by {map.authorName || "Unknown creator"}</span>
-                        </span>
-                        {isInstalled && <span className="shrink-0 rounded-lg bg-[rgba(16,11,32,0.72)] px-2 py-0.5 text-[10.5px] font-semibold text-white/85">Installed</span>}
-                      </span>
-                      <span className="mt-auto line-clamp-3 pt-4 text-[12px] leading-snug text-white/80 drop-shadow">{map.description || "No description provided."}</span>
-                    </span>
-                  </button>
-                );
-              })}
-              {!loading && results.length === 0 && !error && <p className="col-span-full py-10 text-center text-[13px] text-ink-faint">No maps matched that search.</p>}
-            </div>
-
-            <div className="mt-5 flex flex-wrap items-center justify-between gap-3 border-t border-white/10 pt-4">
-              <p className="text-[12.5px] text-ink-dim">{selectedMaps.length} selected{selectedMaps.length >= MAX_SELECTION ? ` · ${MAX_SELECTION} map limit reached` : ""}</p>
-              <button type="button" onClick={() => void install()} disabled={selectedMaps.length === 0 || controlsBusy} className="ring-focus accent-grad flex items-center gap-2 rounded-xl px-5 py-2.5 text-[13.5px] font-bold text-[#0d0820] disabled:opacity-40">
-                <DownloadSimple size={16} weight="bold" /> {pending ? "Downloading…" : `Download ${selectedMaps.length} map${selectedMaps.length === 1 ? "" : "s"}`}
+            {results?.map((map) => {
+              const installed = installedIds?.has(map.id);
+              const checked = selected.has(map.id);
+              return (
+                <button
+                  key={map.id}
+                  type="button"
+                  onClick={() => toggle(map)}
+                  disabled={!canChange || installed || (!checked && !remaining)}
+                  aria-pressed={checked}
+                  aria-label={`${installed ? "Installed" : checked ? "Selected" : "Select"} ${map.name} by ${map.authorName || "Unknown creator"}`}
+                  className={`ring-focus flex w-full min-w-0 items-center gap-4 px-5 py-3 text-left focus-visible:-outline-offset-3 disabled:opacity-65 ${checked ? "bg-accent/10" : "enabled:hover:bg-white/[0.045]"}`}
+                >
+                  <span className="relative grid h-16 w-28 shrink-0 place-items-center overflow-hidden rounded-lg bg-white/[0.06] text-ink-faint max-[540px]:hidden">
+                    <MapTrifold size={23} />
+                    {map.thumbnailUrl && <img key={map.thumbnailUrl} data-banner={map.thumbnailUrl} alt="" referrerPolicy="no-referrer" className="absolute inset-0 h-full w-full object-cover opacity-0" />}
+                  </span>
+                  <span className="min-w-0 flex-1">
+                    <bdi className="block truncate text-[15px] font-semibold" title={map.name}>{map.name}</bdi>
+                    <span className="block truncate text-[13px] text-ink-muted" title={map.authorName}>by <bdi>{map.authorName || "Unknown creator"}</bdi></span>
+                    {map.description && <span className="mt-0.5 line-clamp-2 text-[13px] leading-snug wrap-anywhere text-ink-muted" title={map.description}>{map.description}</span>}
+                  </span>
+                  {installed ? <span className="text-[13px] font-medium text-ink-muted">Installed</span> : <span className={`grid size-5 shrink-0 place-items-center rounded border ${checked ? "border-accent bg-accent text-[#0d0820]" : "border-white/40"}`}>{checked && <Check size={14} weight="bold" />}</span>}
+                </button>
+              );
+            })}
+            {results?.length === 0 && (
+              <div className="px-5 py-10 text-center text-ink-muted">
+                <p className="wrap-anywhere">{term ? `No maps matched “${term}”. Try part of a name or the creator.` : "No top maps to show. Try searching by name."}</p>
+                {term && <button type="button" className={`${secondary} mt-3`} onClick={clearSearch}>Show top maps</button>}
+              </div>
+            )}
+          </div>
+        </div>
+        {view === "Installed" && (
+          <section className="scroll-region flex-1 divide-y divide-white/10 overflow-y-auto" aria-label="Installed LevelImposter maps">
+            {installedIds?.size === 0 && <p className="px-5 py-10 text-center text-ink-muted">No maps installed in this profile. Browse maps to add one.</p>}
+            {installedIds && [...installedIds].map((id) => {
+              const map = knownMaps.get(id);
+              const confirmRemoval = removingId === id;
+              return (
+                <div key={id} className="flex min-w-0 items-center gap-3 px-5 py-3">
+                  <div className="min-w-0 flex-1 wrap-anywhere">
+                    {map && <p className="font-semibold"><bdi>{map.name}</bdi> <span className="font-normal text-ink-muted">by {map.authorName || "Unknown creator"}</span></p>}
+                    <p className="font-mono text-xs text-ink-muted">{id}</p>
+                    {confirmRemoval && <p className="mt-1 text-amber-200">Remove this map from <bdi>{profileName}</bdi>?{levelImposterInstalled && " LevelImposter will stay installed."}</p>}
+                  </div>
+                  {confirmRemoval && <button type="button" className={secondary} disabled={controlsBusy} onClick={() => setRemovingId(null)}>Cancel</button>}
+                  <button type="button" className="ring-focus flex shrink-0 items-center gap-1.5 rounded-lg px-3 py-2 text-[13px] font-semibold text-red-200 hover:bg-red-300/10 disabled:opacity-45" disabled={!canChange} aria-label={`${confirmRemoval ? "Confirm removal of" : "Remove"} ${map?.name || id}`} onClick={() => {
+                    if (confirmRemoval) void changeMaps(id);
+                    else { setActionError(null); setRemovingId(id); }
+                  }}><TrashSimple size={16} />{confirmRemoval ? pending ? "Removing…" : "Confirm removal" : "Remove"}</button>
+                </div>
+              );
+            })}
+          </section>
+        )}
+        {view === "Selected" && (
+          <section className="scroll-region flex-1 divide-y divide-white/10 overflow-y-auto" aria-label="Selected maps">
+            {selected.size ? (
+              <div className="space-y-2 px-5 py-3">
+                <p className="wrap-anywhere text-ink-muted">These map IDs will be added to <bdi className="font-semibold text-ink">{profileName}</bdi> and included in its lobby codes.</p>
+                {!levelImposterInstalled && <p className="flex items-start gap-2 text-amber-200"><Warning size={18} weight="fill" className="mt-0.5 shrink-0" />This also installs DigiWorm0/LevelImposter and required dependencies such as Reactor. Versions are chosen at download time, not pinned here. Mods run code on your computer. Continue only if you trust these sources.</p>}
+              </div>
+            ) : <p className="px-5 py-10 text-center text-ink-muted">No maps selected. Browse maps and choose up to {MAX_SELECTION}.</p>}
+            {selectedMaps.map((map) => (
+              <div key={map.id} className="flex min-w-0 items-center gap-3 px-5 py-3">
+                <div className="min-w-0 flex-1 wrap-anywhere">
+                  <p className="font-semibold"><bdi>{map.name}</bdi> <span className="font-normal text-ink-muted">by <bdi>{map.authorName || "Unknown creator"}</bdi></span></p>
+                  <p className="mt-0.5 font-mono text-xs text-ink-muted">{map.id}</p>
+                </div>
+                <button type="button" className={iconButton} disabled={controlsBusy} aria-label={`Deselect ${map.name}`} onClick={() => toggle(map)}><X size={16} /></button>
+              </div>
+            ))}
+          </section>
+        )}
+        {actionError && <p role="alert" className="scroll-region max-h-24 shrink-0 overflow-y-auto bg-red-300/10 px-5 py-2 text-[13px] wrap-anywhere text-red-200">{actionError}</p>}
+        <footer className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-white/10 px-5 py-3">
+          <div className="mr-auto text-[13px] text-ink-muted" role="status">
+            <span className="font-semibold text-ink">{selected.size} of {MAX_SELECTION} selected</span>{!remaining && " · Limit reached"}
+            {!levelImposterInstalled && view !== "Selected" && <p className="text-amber-200">Downloading also installs LevelImposter and its dependencies.</p>}
+          </div>
+          {view === "Selected" ? (
+            <>
+              <button type="button" className={secondary} disabled={controlsBusy} onClick={() => setView("Browse")}>Back</button>
+              <button type="button" className={primary} disabled={!canChange || !selected.size} onClick={() => void changeMaps()}>
+                <DownloadSimple size={16} weight="bold" />{pending ? "Downloading…" : `Download ${selected.size} map${selected.size === 1 ? "" : "s"}`}
               </button>
-            </div>
-          </motion.div>
-        </motion.div>
-      )}
-    </AnimatePresence>
+            </>
+          ) : (
+            <>
+              <button type="button" className={secondary} disabled={controlsBusy} onClick={onClose}>Close</button>
+              <button type="button" className={primary} disabled={!canChange || !selected.size} onClick={() => { setView("Selected"); setRemovingId(null); }}>Review maps</button>
+            </>
+          )}
+        </footer>
+      </motion.div>
+    </div>
   );
 }

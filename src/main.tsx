@@ -11,7 +11,7 @@ import { formatSupportError, recordSupportEvent } from "./lib/supportLog";
 window.addEventListener("error", (event) => {
   recordSupportEvent(
     "error",
-    `uncaught webview error; message=${event.message}; source=${event.filename}:${event.lineno}:${event.colno}; error=${formatSupportError(event.error)}`,
+    `uncaught webview error; line=${event.lineno}; error=${formatSupportError(event.error)}`,
   );
 });
 window.addEventListener("unhandledrejection", (event) => {

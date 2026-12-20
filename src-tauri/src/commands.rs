@@ -12,7 +12,7 @@ use atomicwrites::{AllowOverwrite, AtomicFile};
 use base64::{engine::general_purpose::STANDARD as BASE64_STANDARD, Engine as _};
 use perfect_sync_core::catalog::{parse, AssetArchRule, AssetRules, Catalog};
 use perfect_sync_core::deps;
-use perfect_sync_core::preview::{preview, Preview};
+use perfect_sync_core::preview::{declared_asset, preview, Preview};
 use perfect_sync_core::profile::{InstalledMod, ProfileRecord, ProfileStore};
 use perfect_sync_core::resolver::{
     download_resolved as download_resolved_uncached, download_resolved_to_writer, Http, Release,
@@ -28,7 +28,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Cursor, Read, Seek, SeekFrom, Write};
+use std::io::{self, BufRead, BufReader, Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -97,13 +97,16 @@ const MAX_SUPPORT_EVENT_BYTES: usize = 64 * 1024;
 static MUTATION_LOCK: Mutex<()> = Mutex::new(());
 static LAUNCH_PENDING: LazyLock<Mutex<HashSet<String>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
+static PRIVATE_LOG_LINE: LazyLock<regex::Regex> = LazyLock::new(|| {
+    regex::Regex::new(r#"(?im)^.*(?:authorization\b|\bbearer\s|\bcookie:|\b(?:(?:(?:access|refresh|auth|id|session|oauth|github)[_-]?)?token|api[_-]?key|private[_-]?key|secret|credential)[\s\"']*[:=]|password|client[_-]?secret|(?:^|\s)-{1,2}[a-z_]|(?:argv|arguments|command.line)[:= ]|[a-z]:[\\/]|(?:^|[\s=:\x22\x27])/(?:[^\s/]+/)+|[/\\](?:users|home|private|volumes|mnt|media)[/\\]|perfect-|perfectsync://|https?://\S+\?).*$"#)
+        .expect("static support privacy pattern")
+});
 static SUPPORT_TOKEN_PATTERN: LazyLock<regex::Regex> = LazyLock::new(|| {
     regex::Regex::new(r"(?i)\b(?:github_pat_[A-Za-z0-9_]{20,}|gh[pousr]_[A-Za-z0-9_]{20,})\b")
         .expect("static token regex")
 });
 static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-static INSPECTED_GAMES: LazyLock<Mutex<HashSet<PathBuf>>> =
-    LazyLock::new(|| Mutex::new(HashSet::new()));
+static STORAGE_READY: Mutex<bool> = Mutex::new(false);
 static HTTP_CLIENT: LazyLock<Mutex<Option<(String, UreqHttp)>>> =
     LazyLock::new(|| Mutex::new(None));
 const ASSET_CACHE_LOCK_SHARDS: usize = 32;
@@ -120,9 +123,22 @@ where
     T: Send + 'static,
     F: FnOnce() -> Result<T, String> + Send + 'static,
 {
-    tauri::async_runtime::spawn_blocking(f)
-        .await
-        .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        {
+            let mut ready = STORAGE_READY
+                .lock()
+                .map_err(|_| "Storage initialization failed.")?;
+            if !*ready {
+                let saved = settings::load_startup()?;
+                managed_instance::migrate_direct_source_storage()?;
+                settings::set_support_logging_enabled(saved.support_logging);
+                *ready = true;
+            }
+        }
+        f()
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn log_perf(label: &str, started: Instant, files: usize, bytes: u64) {
@@ -139,13 +155,22 @@ fn lock_mutations() -> Result<std::sync::MutexGuard<'static, ()>, String> {
         .map_err(|_| "backend mutation lock is poisoned".to_string())
 }
 
-fn lock_profile_mutation(profile_id: &str) -> Result<std::sync::MutexGuard<'static, ()>, String> {
+fn profile_mutex(profile_id: &str) -> &'static Mutex<()> {
     let mut hash = 0xcbf29ce484222325_u64;
     for byte in profile_id.bytes() {
-        hash ^= byte as u64;
+        hash ^= byte.to_ascii_lowercase() as u64;
         hash = hash.wrapping_mul(0x100000001b3);
     }
-    PROFILE_LOCKS[hash as usize % PROFILE_LOCK_SHARDS]
+    &PROFILE_LOCKS[hash as usize % PROFILE_LOCK_SHARDS]
+}
+
+fn try_lock_session(profile_id: &str) -> Result<std::sync::MutexGuard<'static, ()>, String> {
+    validate_profile_id(profile_id)?;
+    profile_mutex(profile_id).try_lock().map_err(|_| "This profile is busy. Wait for its current operation to finish before starting or stopping it.".into())
+}
+
+fn lock_profile_mutation(profile_id: &str) -> Result<std::sync::MutexGuard<'static, ()>, String> {
+    profile_mutex(profile_id)
         .lock()
         .map_err(|_| "profile mutation lock is poisoned".to_string())
 }
@@ -197,8 +222,47 @@ fn smoke_allows_running() -> bool {
 fn launch_pending(workspace_id: &str) -> Result<bool, String> {
     LAUNCH_PENDING
         .lock()
-        .map(|pending| pending.contains(workspace_id))
+        .map(|pending| pending.contains(&workspace_id.to_ascii_lowercase()))
         .map_err(|_| "launch-session lock is poisoned".to_string())
+}
+
+#[cfg(unix)]
+static FAILED_WRAPPERS: LazyLock<Mutex<HashMap<PathBuf, process::LauncherHandoff>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+#[cfg(unix)]
+fn retain_failed_wrapper(game_dir: &Path, handoff: process::LauncherHandoff) -> Result<(), String> {
+    FAILED_WRAPPERS
+        .lock()
+        .map_err(|_| "The launcher state lock is poisoned.")?
+        .insert(game_dir.to_owned(), handoff);
+    launcher_has_stopped(game_dir)
+}
+
+fn launcher_has_stopped(game_dir: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let mut wrappers = FAILED_WRAPPERS
+            .lock()
+            .map_err(|_| "The launcher state lock is poisoned.")?;
+        if let Some(handoff) = wrappers.get(game_dir) {
+            if handoff
+                .is_active()
+                .map_err(|error| format!("Could not verify launcher cleanup: {error}"))?
+            {
+                return Err("The previous launcher still has active processes. Close them in this runtime before retrying.".into());
+            }
+            wrappers.remove(game_dir);
+        }
+    }
+    let helper = game_dir.join("EpicGamesStarter.exe");
+    if helper.try_exists().map_err(|error| error.to_string())?
+        && process::try_is_executable_running(&helper)
+            .map_err(|error| format!("Could not check EpicGamesStarter: {error}"))?
+    {
+        return Err("EpicGamesStarter is still active for this workspace. Finish or close its sign-in prompt, then check again.".into());
+    }
+    Ok(())
 }
 
 fn workspace_is_stopped(workspace_id: &str) -> Result<(), String> {
@@ -213,6 +277,7 @@ fn workspace_is_stopped(workspace_id: &str) -> Result<(), String> {
         );
     }
     let game_dir = managed_instance::workspace_game_dir(workspace_id)?;
+    launcher_has_stopped(&game_dir)?;
     match process::try_is_game_dir_running(&game_dir) {
         Ok(false) => Ok(()),
         Ok(true) => Err(
@@ -225,30 +290,11 @@ fn workspace_is_stopped(workspace_id: &str) -> Result<(), String> {
     }
 }
 
-fn game_path_is_stopped(game_dir: &Path) -> Result<(), String> {
-    if smoke_allows_running() {
-        return Ok(());
-    }
-    match process::try_is_game_dir_running(game_dir) {
-        Ok(false) => Ok(()),
-        Ok(true) => Err("This Among Us instance is running. Close it first.".into()),
-        Err(error) => Err(format!(
-            "Could not verify whether this Among Us instance is running; refusing to modify it: {error}"
-        )),
-    }
-}
-
 fn all_games_are_stopped() -> Result<(), String> {
     if smoke_allows_running() {
         return Ok(());
     }
-    if !LAUNCH_PENDING
-        .lock()
-        .map_err(|_| "launch-session lock is poisoned".to_string())?
-        .is_empty()
-    {
-        return Err("Among Us is still launching. Wait for startup to finish.".into());
-    }
+    managed_workspaces_are_stopped()?;
     match process::try_is_running() {
         Ok(false) => Ok(()),
         Ok(true) => Err("Among Us is running. Close every instance first.".into()),
@@ -269,21 +315,11 @@ fn managed_workspaces_are_stopped() -> Result<(), String> {
     {
         return Err("A managed profile is still launching. Wait for startup to finish.".into());
     }
+    managed_instance::check_deferred_workspace_idle()?;
     for workspace_id in managed_instance::workspace_ids()? {
-        let game_dir = managed_instance::workspace_game_dir(&workspace_id)?;
-        match process::try_is_game_dir_running(&game_dir) {
-            Ok(false) => {}
-            Ok(true) => {
-                return Err(format!(
-                    "{workspace_id} is running. Close it before moving Perfect Sync storage."
-                ));
-            }
-            Err(error) => {
-                return Err(format!(
-                    "Could not verify whether managed profile {workspace_id} is running; refusing to move storage: {error}"
-                ));
-            }
-        }
+        workspace_is_stopped(&workspace_id).map_err(|error| {
+            format!("Could not clear profile {workspace_id} for this operation. {error}")
+        })?;
     }
     Ok(())
 }
@@ -294,60 +330,26 @@ fn spawn_launch(
 ) -> Result<(), String> {
     validate_profile_id(workspace_id)?;
     let game_dir = managed_instance::workspace_game_dir(workspace_id)?;
+    let key = workspace_id.to_ascii_lowercase();
+    if !LAUNCH_PENDING
+        .lock()
+        .map_err(|_| "launch-session lock is poisoned")?
+        .insert(key.clone())
     {
-        let mut pending = LAUNCH_PENDING
-            .lock()
-            .map_err(|_| "launch-session lock is poisoned".to_string())?;
-        if !pending.insert(workspace_id.to_string()) {
-            return Err("This profile is already launching.".into());
-        }
+        return Err("This profile is already launching.".into());
     }
-    log::info!(
-        target: "perfect_sync::support",
-        "launch attempt started; profile={workspace_id}"
-    );
-    if let Err(error) = operation() {
-        if let Ok(mut pending) = LAUNCH_PENDING.lock() {
-            pending.remove(workspace_id);
-        }
-        log::error!(
-            target: "perfect_sync::support",
-            "launch attempt failed; profile={workspace_id}; error={}",
-            redact_crossover_text(support_log_message(error.clone()))
-        );
-        return Err(error);
-    }
-    log::info!(
-        target: "perfect_sync::support",
-        "launch dispatch completed; profile={workspace_id}"
-    );
-    let workspace_id = workspace_id.to_string();
-    std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(30);
-        loop {
-            let ready = matches!(process::try_is_game_dir_running(&game_dir), Ok(true));
-            let timed_out = Instant::now() >= deadline;
-            if ready || timed_out {
-                if let Ok(mut pending) = LAUNCH_PENDING.lock() {
-                    pending.remove(&workspace_id);
-                }
-                if ready {
-                    log::info!(
-                        target: "perfect_sync::support",
-                        "launch process confirmed; profile={workspace_id}"
-                    );
-                } else {
-                    log::warn!(
-                        target: "perfect_sync::support",
-                        "launch process was not confirmed within the post-dispatch window; profile={workspace_id}"
-                    );
-                }
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(250));
+    let outcome = operation().and_then(|()| {
+        match process::try_is_game_dir_running(&game_dir) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err("Among Us closed before startup could be confirmed. Check this profile's loader log and retry.".to_string()),
+            Err(error) => Err(format!("Startup state is unknown. Check the managed game window before retrying: {error}")),
         }
     });
-    Ok(())
+    LAUNCH_PENDING
+        .lock()
+        .map_err(|_| "launch-session lock is poisoned")?
+        .remove(&key);
+    outcome
 }
 
 fn wait_for_crossover_process(
@@ -358,35 +360,52 @@ fn wait_for_crossover_process(
     mut readiness: impl FnMut(&Path) -> std::io::Result<bool>,
     mut poll_launcher: impl FnMut() -> Result<(), String>,
 ) -> Result<bool, String> {
-    let deadline = Instant::now() + timeout;
+    let started = Instant::now();
+    wait_for_readiness(
+        process_name,
+        timeout,
+        stability,
+        || {
+            poll_launcher()?;
+            readiness(executable).map_err(|error| {
+                format!("Could not verify whether CrossOver started {process_name}: {error}")
+            })
+        },
+        || started.elapsed(),
+        std::thread::sleep,
+    )
+}
+
+fn wait_for_readiness(
+    process_name: &str,
+    timeout: Duration,
+    stability: Duration,
+    mut probe: impl FnMut() -> Result<bool, String>,
+    elapsed: impl Fn() -> Duration,
+    mut sleep: impl FnMut(Duration),
+) -> Result<bool, String> {
     let mut ready_since = None;
-    let mut poll_interval = Duration::from_millis(100);
-    loop {
-        poll_launcher()?;
-        let ready_now = readiness(executable).map_err(|error| {
-            format!("Could not verify whether CrossOver started {process_name}: {error}")
-        })?;
-        let now = Instant::now();
-        if ready_now {
-            let stable_since = ready_since.get_or_insert(now);
-            if now.duration_since(*stable_since) >= stability {
+    let mut interval = Duration::from_millis(100);
+    while elapsed() < timeout {
+        let ready = probe()?;
+        let now = elapsed();
+        if now >= timeout {
+            break;
+        }
+        if ready {
+            if now - *ready_since.get_or_insert(now) >= stability {
                 return Ok(true);
             }
-            poll_interval = Duration::from_millis(100);
-        } else if ready_since.take().is_some() {
-            return Err(format!(
-                "{process_name} stopped meeting launch readiness before remaining ready for {} during CrossOver startup.",
-                crossover_timeout_label(stability)
-            ));
+            interval = Duration::from_millis(100);
+        } else if ready_since.is_some() {
+            return Err(format!("{process_name} stopped meeting launch readiness before remaining ready for {} during startup.", crossover_timeout_label(stability)));
         }
-        if now >= deadline {
-            return Ok(false);
-        }
-        std::thread::sleep(poll_interval.min(deadline - now));
-        if !ready_now {
-            poll_interval = (poll_interval + poll_interval).min(Duration::from_secs(1));
+        sleep(interval.min(timeout - now));
+        if !ready {
+            interval = (interval + interval).min(Duration::from_secs(1));
         }
     }
+    Ok(false)
 }
 
 #[derive(Default)]
@@ -490,6 +509,7 @@ fn redact_user_paths_and_tokens(mut text: String) -> String {
             text = text.replace(&path.to_string_lossy().to_string(), "<redacted-user-path>");
         }
     }
+    let text = PRIVATE_LOG_LINE.replace_all(&text, "<private details omitted>");
     SUPPORT_TOKEN_PATTERN
         .replace_all(&text, "<redacted-token>")
         .into_owned()
@@ -503,7 +523,7 @@ fn redact_crossover_text(text: String) -> String {
     }
     redact_user_paths_and_tokens(text)
 }
-fn support_log_message(mut message: String) -> String {
+pub(crate) fn support_log_message(mut message: String) -> String {
     message = message.replace('\0', "\u{fffd}");
     if message.len() > MAX_SUPPORT_EVENT_BYTES {
         let mut boundary = MAX_SUPPORT_EVENT_BYTES;
@@ -528,11 +548,7 @@ pub fn record_support_event(level: String, message: String) -> Result<(), String
         "error" => log::Level::Error,
         _ => return Err("Unsupported support log level.".into()),
     };
-    let message = if matches!(level, log::Level::Warn | log::Level::Error) {
-        redact_crossover_text(support_log_message(message))
-    } else {
-        support_log_message(message)
-    };
+    let message = redact_crossover_text(support_log_message(message));
     if !message.trim().is_empty() {
         log::log!(target: "perfect_sync::support", level, "{message}");
     }
@@ -555,6 +571,12 @@ fn append_crossover_output(
         .filter(|character| !character.is_control() || matches!(character, '\n' | '\r' | '\t'))
         .collect();
     let text = redact_crossover_text(text);
+    let text = if stream.truncated {
+        text.split_once('\n')
+            .map_or("<partial line omitted>", |(_, complete)| complete)
+    } else {
+        &text
+    };
     let text = text.trim();
     if text.is_empty() && stream.read_error.is_none() {
         return;
@@ -612,10 +634,10 @@ fn crossover_timeout_label(timeout: Duration) -> String {
     }
 }
 
-fn launch_crossover(
+fn crossover_command(
     specification: &process::LaunchSpec,
     interactive: bool,
-) -> io::Result<std::process::Child> {
+) -> io::Result<std::process::Command> {
     if let Some(message) = &specification.error {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, message.clone()));
     }
@@ -624,6 +646,8 @@ fn launch_crossover(
     } else {
         process::command(&specification.program)
     };
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
     command
         .current_dir(&specification.cwd)
         .stdin(if interactive {
@@ -637,7 +661,7 @@ fn launch_crossover(
     for (key, value) in &specification.env {
         command.env(key, value);
     }
-    command.spawn()
+    Ok(command)
 }
 
 fn crossover_steam_client(
@@ -648,23 +672,28 @@ fn crossover_steam_client(
         .prefix
         .as_deref()
         .ok_or("The selected CrossOver Steam source has no bottle prefix.")?;
-    let mut candidates = Vec::with_capacity(3);
-    if let Some(steamapps) = source_game_dir.ancestors().find(|path| {
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| name.eq_ignore_ascii_case("steamapps"))
-    }) {
-        if let Some(steam_root) = steamapps.parent() {
-            candidates.push(steam_root.join("steam.exe"));
-        }
-    }
-    candidates.extend([
-        prefix.join("drive_c/Program Files (x86)/Steam/steam.exe"),
-        prefix.join("drive_c/Program Files/Steam/steam.exe"),
-    ]);
-    candidates
-        .into_iter()
-        .find(|candidate| candidate.is_file())
+    let drive = prefix.join("drive_c");
+    storage::validate_directory_chain(&drive)?;
+    let canonical_drive =
+        fs::canonicalize(&drive).map_err(|_| "The selected bottle's drive_c is unavailable.")?;
+    let adjacent = source_game_dir
+        .ancestors()
+        .find(|path| {
+            path.file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("steamapps"))
+        })
+        .and_then(Path::parent)
+        .map(|path| path.join("steam.exe"));
+    adjacent.into_iter().chain([
+        drive.join("Program Files (x86)/Steam/steam.exe"),
+        drive.join("Program Files/Steam/steam.exe"),
+    ]).find(|candidate| {
+        candidate.starts_with(&drive)
+            && candidate.parent().is_some_and(|dir| storage::validate_directory_chain(dir).is_ok())
+            && fs::symlink_metadata(candidate).is_ok_and(|meta| meta.is_file() && !is_reparse(&meta))
+            && fs::canonicalize(candidate).is_ok_and(|path| path.starts_with(&canonical_drive))
+    })
         .ok_or_else(|| {
             "Could not find steam.exe in the selected CrossOver bottle. Repair the bottle's Steam installation, then retry."
                 .to_string()
@@ -695,15 +724,7 @@ fn crossover_steam_launch_spec(
         steam_client.as_os_str().to_owned(),
         OsString::from("-silent"),
     ]);
-    let mut env = Vec::new();
-    if let Some(bottle) = context
-        .prefix
-        .as_deref()
-        .and_then(Path::file_name)
-        .map(OsString::from)
-    {
-        env.push((OsString::from("CX_BOTTLE"), bottle));
-    }
+    let env = compat::crossover_bottle_environment(context).map_err(|error| error.to_string())?;
     Ok(process::LaunchSpec {
         program,
         args,
@@ -756,9 +777,11 @@ fn ensure_crossover_steam_ready(
     }
 
     let specification = crossover_steam_launch_spec(&steam_client, context)?;
-    let mut launcher = launch_crossover(&specification, false).map_err(|error| {
-        format!("Could not start Steam in the selected CrossOver bottle: {error}")
-    })?;
+    let mut launcher = crossover_command(&specification, false)
+        .and_then(|mut cmd| cmd.spawn())
+        .map_err(|error| {
+            format!("Could not start Steam in the selected CrossOver bottle: {error}")
+        })?;
     let wrapper_pid = launcher.id();
     log::info!(
         target: "perfect_sync::support",
@@ -988,12 +1011,23 @@ fn supervise_crossover_launch_with_readiness(
                 );
             }
             let wrapper_pid = launcher.id();
-            match launcher
-                .try_wait()
-                .map_err(|error| format!("Could not verify CrossOver's launch result: {error}"))?
-            {
+            let status = match launcher.try_wait() {
+                Ok(status) => status,
+                Err(error) => {
+                    let cleanup = stop_crossover_attempt(&mut launcher, game_dir);
+                    let message = with_crossover_output(
+                        format!("Could not verify CrossOver's launch result: {error}"),
+                        output.finish(),
+                    );
+                    cleanup.map_err(|error| format!("{message} {error}"))?;
+                    return Err(message);
+                }
+            };
+            match status {
                 Some(status) if !status.success() => {
+                    let cleanup = stop_crossover_attempt(&mut launcher, game_dir);
                     let error = crossover_exit_error(status, output.finish());
+                    cleanup.map_err(|failure| format!("{error} {failure}"))?;
                     log::error!(
                         target: "perfect_sync::support",
                         "CrossOver supervision failed after readiness: {}",
@@ -1046,10 +1080,19 @@ fn supervise_crossover_launch_with_readiness(
             Ok(())
         }
         Ok(false) => {
-            if let Some(status) = launcher
-                .try_wait()
-                .map_err(|error| format!("Could not verify CrossOver's launch result: {error}"))?
-            {
+            let status = match launcher.try_wait() {
+                Ok(status) => status,
+                Err(error) => {
+                    let cleanup = stop_crossover_attempt(&mut launcher, game_dir);
+                    let message = with_crossover_output(
+                        format!("Could not verify CrossOver after timeout: {error}"),
+                        output.finish(),
+                    );
+                    cleanup.map_err(|error| format!("{message} {error}"))?;
+                    return Err(message);
+                }
+            };
+            if let Some(status) = status {
                 let cleanup_result = stop_crossover_attempt(&mut launcher, game_dir);
                 let message = crossover_exit_error(status, output.finish());
                 cleanup_result.map_err(|error| format!("{message} {error}"))?;
@@ -1190,73 +1233,16 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-fn is_reparse(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_reparse(metadata: &fs::Metadata) -> bool {
     use std::os::windows::fs::MetadataExt;
     metadata.file_attributes() & 0x400 != 0
 }
 
 #[cfg(not(windows))]
-fn is_reparse(metadata: &fs::Metadata) -> bool {
+pub(crate) fn is_reparse(metadata: &fs::Metadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
-fn copy_profile_tree(source: &Path, destination: &Path) -> Result<(), String> {
-    let started = Instant::now();
-    let source_metadata = fs::symlink_metadata(source).map_err(|error| error.to_string())?;
-    if is_reparse(&source_metadata) || !source_metadata.is_dir() {
-        return Err("profile is not a regular directory".into());
-    }
-    fs::create_dir(destination).map_err(|error| error.to_string())?;
-    let mut pending = vec![(source.to_path_buf(), destination.to_path_buf())];
-    let mut files = 0_usize;
-    let mut bytes = 0_u64;
-    while let Some((from, to)) = pending.pop() {
-        for entry in fs::read_dir(&from).map_err(|error| error.to_string())? {
-            let entry = entry.map_err(|error| error.to_string())?;
-            let metadata = fs::symlink_metadata(entry.path()).map_err(|error| error.to_string())?;
-            if is_reparse(&metadata) {
-                return Err(format!(
-                    "profile contains a link or reparse point: {}",
-                    entry.path().display()
-                ));
-            }
-            let target = to.join(entry.file_name());
-            if metadata.is_dir() {
-                fs::create_dir(&target).map_err(|error| error.to_string())?;
-                pending.push((entry.path(), target));
-            } else if metadata.is_file() {
-                files += 1;
-                bytes = bytes
-                    .checked_add(metadata.len())
-                    .filter(|total| *total <= MAX_PROFILE_STAGE_BYTES)
-                    .ok_or("profile exceeds the staging byte limit")?;
-                if files > MAX_PROFILE_STAGE_FILES {
-                    return Err("profile contains too many files".into());
-                }
-                let mut input = File::open(entry.path()).map_err(|error| error.to_string())?;
-                let mut output = OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .open(&target)
-                    .map_err(|error| error.to_string())?;
-                let copied =
-                    io::copy(&mut input, &mut output).map_err(|error| error.to_string())?;
-                if copied != metadata.len() {
-                    return Err("profile file changed while it was staged".into());
-                }
-                output.sync_all().map_err(|error| error.to_string())?;
-            } else {
-                return Err("profile contains an unsupported filesystem entry".into());
-            }
-        }
-    }
-    log_perf("profile_tree_copy", started, files, bytes);
-    Ok(())
-}
-
-/// Build a transaction view without copying immutable payload bytes. Every profile
-/// mutation used by this module replaces, renames, or removes files; it never
-/// truncates an existing payload in place, so hard-linked inputs remain unchanged.
 fn stage_profile_tree(source: &Path, destination: &Path) -> Result<(), String> {
     let started = Instant::now();
     let source_metadata = fs::symlink_metadata(source).map_err(|error| error.to_string())?;
@@ -1295,7 +1281,13 @@ fn stage_profile_tree(source: &Path, destination: &Path) -> Result<(), String> {
             if files > MAX_PROFILE_STAGE_FILES {
                 return Err("profile contains too many files".into());
             }
-            if fs::hard_link(entry.path(), &target).is_err() {
+            let map = target
+                .extension()
+                .is_some_and(|extension| extension.eq_ignore_ascii_case("lim2"));
+            if map && !storage::is_regular_file(&entry.path(), &metadata) {
+                return Err("The profile contains a linked LevelImposter map. Recover the original map before continuing.".into());
+            }
+            if map || fs::hard_link(entry.path(), &target).is_err() {
                 let mut input = File::open(entry.path()).map_err(|error| error.to_string())?;
                 let mut output = OpenOptions::new()
                     .create_new(true)
@@ -1318,157 +1310,6 @@ fn stage_profile_tree(source: &Path, destination: &Path) -> Result<(), String> {
         started.elapsed().as_millis()
     );
     Ok(())
-}
-
-const DISABLED_DOORSTOP: &str = ".perfectsync-winhttp.disabled";
-const APP_LOADER_MARKER: &str = ".perfectsync_loader";
-
-fn copy_snapshot_path(source: &Path, destination: &Path) -> Result<(), String> {
-    let metadata = fs::symlink_metadata(source).map_err(|error| error.to_string())?;
-    if is_reparse(&metadata) {
-        return Err(format!("{} is a link or reparse point", source.display()));
-    }
-    if metadata.is_dir() {
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        }
-        copy_profile_tree(source, destination)
-    } else if metadata.is_file() {
-        if let Some(parent) = destination.parent() {
-            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        }
-        let mut input = File::open(source).map_err(|error| error.to_string())?;
-        let mut output = OpenOptions::new()
-            .create_new(true)
-            .write(true)
-            .open(destination)
-            .map_err(|error| error.to_string())?;
-        let copied = io::copy(&mut input, &mut output).map_err(|error| error.to_string())?;
-        if copied != metadata.len() {
-            return Err(format!(
-                "{} changed while it was snapshotted",
-                source.display()
-            ));
-        }
-        output.sync_all().map_err(|error| error.to_string())
-    } else {
-        Err(format!(
-            "{} is not a regular file or directory",
-            source.display()
-        ))
-    }
-}
-
-fn remove_snapshot_target(path: &Path) -> Result<(), String> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) if is_reparse(&metadata) => Err(format!(
-            "refusing to replace reparse point {}",
-            path.display()
-        )),
-        Ok(metadata) if metadata.is_dir() => {
-            fs::remove_dir_all(path).map_err(|error| error.to_string())
-        }
-        Ok(metadata) if metadata.is_file() => {
-            fs::remove_file(path).map_err(|error| error.to_string())
-        }
-        Ok(_) => Err(format!(
-            "{} is an unsupported filesystem entry",
-            path.display()
-        )),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.to_string()),
-    }
-}
-
-fn game_artifact_transaction<T>(
-    game_dir: &Path,
-    operation: impl FnOnce() -> Result<T, String>,
-) -> Result<T, String> {
-    let relative_paths = [
-        PathBuf::from("winhttp.dll"),
-        PathBuf::from(DISABLED_DOORSTOP),
-        PathBuf::from("doorstop_config.ini"),
-        PathBuf::from(".doorstop_version"),
-        PathBuf::from("changelog.txt"),
-        PathBuf::from("steam_appid.txt"),
-        PathBuf::from("dotnet"),
-        PathBuf::from("BepInEx").join(APP_LOADER_MARKER),
-        PathBuf::from("BepInEx").join(loader::DOORSTOP_PATCH_MARKER),
-        PathBuf::from("BepInEx").join(loader::MANAGED_TOU_PACKAGE_MARKER),
-        PathBuf::from(loader::DOORSTOP_PATCH_TRANSACTION),
-        PathBuf::from("BepInEx/core"),
-        PathBuf::from("BepInEx/config"),
-        PathBuf::from("BepInEx/patchers"),
-        PathBuf::from("BepInEx/interop"),
-        PathBuf::from("BepInEx/unity-libs"),
-        PathBuf::from("BepInEx/cache"),
-        PathBuf::from("BepInEx").join(loader::UNMANAGED_QUARANTINE_DIR),
-        PathBuf::from("BepInEx/plugins"),
-    ];
-    let backup = unique_sibling(game_dir, "prepare-backup")?;
-    fs::create_dir(&backup).map_err(|error| error.to_string())?;
-    let bep_existed = game_dir.join("BepInEx").exists();
-    for relative in &relative_paths {
-        let source = game_dir.join(relative);
-        match fs::symlink_metadata(&source) {
-            Ok(_) => {
-                if let Err(error) = copy_snapshot_path(&source, &backup.join(relative)) {
-                    let _ = fs::remove_dir_all(&backup);
-                    return Err(error);
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => {
-                let _ = fs::remove_dir_all(&backup);
-                return Err(error.to_string());
-            }
-        }
-    }
-    match operation() {
-        Ok(value) => {
-            let _ = fs::remove_dir_all(&backup);
-            Ok(value)
-        }
-        Err(error) => {
-            let mut rollback_errors = Vec::new();
-            for relative in relative_paths.iter().rev() {
-                let target = game_dir.join(relative);
-                if let Err(rollback) = remove_snapshot_target(&target) {
-                    rollback_errors.push(rollback);
-                    continue;
-                }
-                let saved = backup.join(relative);
-                if saved.exists() {
-                    if let Some(parent) = target.parent() {
-                        if let Err(rollback) = fs::create_dir_all(parent) {
-                            rollback_errors.push(rollback.to_string());
-                            continue;
-                        }
-                    }
-                    if let Err(rollback) = fs::rename(&saved, &target) {
-                        rollback_errors.push(rollback.to_string());
-                    }
-                }
-            }
-            if !bep_existed {
-                match fs::remove_dir(game_dir.join("BepInEx")) {
-                    Ok(()) => {}
-                    Err(rollback) if rollback.kind() == io::ErrorKind::NotFound => {}
-                    Err(rollback) => rollback_errors.push(rollback.to_string()),
-                }
-            }
-            if rollback_errors.is_empty() {
-                let _ = fs::remove_dir_all(&backup);
-                Err(error)
-            } else {
-                Err(format!(
-                    "{error}; additionally failed to restore game artifacts: {}. Recovery backup retained at {}",
-                    rollback_errors.join("; "),
-                    backup.display()
-                ))
-            }
-        }
-    }
 }
 
 fn with_profile_layout<T>(
@@ -2184,6 +2025,11 @@ fn apply_bundled_install_policy(active: &mut Catalog) {
     let bundled = bundled_catalog();
     for entry in &mut active.mods {
         if let Some(authoritative) = bundled.get(&entry.id) {
+            if let Some(repo) =
+                renamed_bundled_repo(authoritative, entry.repo.as_deref().unwrap_or(&entry.id))
+            {
+                entry.repo = Some(repo.to_owned());
+            }
             entry.asset_rules = authoritative.asset_rules.clone();
             entry.dependencies = authoritative.dependencies.clone();
             entry.provides = authoritative.provides.clone();
@@ -2193,10 +2039,26 @@ fn apply_bundled_install_policy(active: &mut Catalog) {
     }
 }
 
+fn renamed_bundled_repo<'a>(
+    entry: &'a perfect_sync_core::catalog::CatalogEntry,
+    current: &str,
+) -> Option<&'a str> {
+    let repo = entry.repo.as_deref()?;
+    let (owner, _) = repo.split_once('/')?;
+    let (old_owner, _) = current.split_once('/')?;
+    (current.eq_ignore_ascii_case(&entry.id)
+        && !repo.eq_ignore_ascii_case(current)
+        && owner.eq_ignore_ascii_case(old_owner))
+    .then_some(repo)
+}
+
 fn apply_bundled_display_policy(list: &mut [CatalogListItem]) {
     let bundled = bundled_catalog();
     for item in list {
         if let Some(authoritative) = bundled.get(&item.id) {
+            if let Some(repo) = renamed_bundled_repo(authoritative, &item.repo) {
+                item.repo = repo.to_owned();
+            }
             item.dependencies = authoritative.dependencies.clone();
             item.provides = authoritative.provides.clone();
             item.dependency_versions = authoritative.dependency_versions.clone();
@@ -2314,27 +2176,36 @@ fn download_resolved(
     let request_key = sha256_hex(&identity);
     let _guard = lock_asset_cache(&request_key).map_err(ResolveError::Http)?;
     let request_path = requests.join(&request_key);
-    let expected_digest = resolved.size.sha256().map(|digest| sha256_hex(&digest));
-    let indexed_digest = read_bounded(&request_path, 64)
-        .ok()
-        .flatten()
-        .and_then(|bytes| String::from_utf8(bytes).ok())
-        .filter(|digest| digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit()));
-    if let Some(digest) = expected_digest.as_ref().or(indexed_digest.as_ref()) {
-        let path = blobs.join(digest);
+    storage::validate_directory_chain(&blobs).map_err(ResolveError::Http)?;
+    storage::validate_directory_chain(&requests).map_err(ResolveError::Http)?;
+    let expected_digest = if let Some(digest) = resolved.size.sha256() {
+        Some(encode_sha256(digest))
+    } else {
+        read_bounded(&request_path, 64)
+            .map_err(ResolveError::Http)?
+            .and_then(|bytes| String::from_utf8(bytes).ok())
+            .filter(|digest| {
+                digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+            })
+    };
+    if let Some(digest) = expected_digest {
+        let path = blobs.join(&digest);
         if let Ok(metadata) = fs::symlink_metadata(&path) {
-            if metadata.is_file()
-                && !is_reparse(&metadata)
-                && metadata.len() == resolved.size.bytes()
-            {
-                let bytes =
-                    fs::read(&path).map_err(|error| ResolveError::Http(error.to_string()))?;
-                if sha256_hex(&bytes).eq_ignore_ascii_case(digest) {
-                    log_perf("asset_cache_hit", started, 1, bytes.len() as u64);
-                    return Ok(bytes);
+            if !storage::is_regular_file(&path, &metadata) {
+                return Err(ResolveError::Http(
+                    "The cached release is not a safe regular file.".into(),
+                ));
+            }
+            if metadata.len() == resolved.size.bytes() {
+                if let Some(bytes) =
+                    read_bounded(&path, metadata.len()).map_err(ResolveError::Http)?
+                {
+                    if sha256_hex(&bytes).eq_ignore_ascii_case(&digest) {
+                        log_perf("asset_cache_hit", started, 1, bytes.len() as u64);
+                        return Ok(bytes);
+                    }
                 }
             }
-            let _ = fs::remove_file(path);
         }
     }
 
@@ -2356,11 +2227,15 @@ fn download_resolved(
         let bytes = fs::read(&temporary).map_err(|error| ResolveError::Http(error.to_string()))?;
         let digest = sha256_hex(&bytes);
         let blob = blobs.join(&digest);
-        if blob.is_file() {
-            fs::remove_file(&temporary).map_err(|error| ResolveError::Http(error.to_string()))?;
-        } else {
-            fs::rename(&temporary, &blob).map_err(|error| ResolveError::Http(error.to_string()))?;
+        if fs::symlink_metadata(&blob)
+            .is_ok_and(|metadata| !storage::is_regular_file(&blob, &metadata))
+        {
+            return Err(ResolveError::Http(
+                "The release cache target is not a safe regular file.".into(),
+            ));
         }
+        atomic_replace_file(&temporary, &blob)
+            .map_err(|error| ResolveError::Http(error.to_string()))?;
         atomic_write(&request_path, digest.as_bytes()).map_err(ResolveError::Http)?;
         Ok(bytes)
     })();
@@ -2396,10 +2271,7 @@ fn selected_profile_instance<'a>(
 fn saved_game_arch(instance_id: Option<&str>) -> Result<String, String> {
     let saved = settings::load().map_err(|error| error.to_string())?;
     let instance = selected_profile_instance(&saved, instance_id)?;
-    let game_dir = canonical_game_path(Path::new(&instance.path))?;
-    game::exe_arch(&game_dir.join(process::GAME_EXE))
-        .map(arch_str)
-        .ok_or("Among Us executable architecture is unsupported".to_string())
+    Ok(arch_str(instance.arch))
 }
 
 fn profile_arch(profile_id: &str) -> Result<String, String> {
@@ -2445,6 +2317,7 @@ fn cache_tou_package(version: &str, asset_name: &str, bytes: &[u8]) -> Result<Pa
         return Err("Town of Us package has an invalid download size".into());
     }
     let path = tou_package_cache_path(version, asset_name);
+    storage::validate_directory_chain(path.parent().ok_or("Missing Town of Us cache folder.")?)?;
     if let Some(existing) = read_bounded(&path, MAX_TOU_PACKAGE_CACHE_BYTES)? {
         if existing == bytes {
             return Ok(path);
@@ -2452,18 +2325,6 @@ fn cache_tou_package(version: &str, asset_name: &str, bytes: &[u8]) -> Result<Pa
     }
     atomic_write(&path, bytes)?;
     Ok(path)
-}
-
-fn tou_asset_fragment(arch: &str, store: Store, runtime: Runtime) -> Result<&'static str, String> {
-    match arch {
-        "x64" => Ok("x64-epic-msstore.zip"),
-        "x86" if runtime != Runtime::Native => Ok("x86-macos-linux.zip"),
-        "x86" if matches!(store, Store::Steam | Store::Itch | Store::Manual) => {
-            Ok("x86-steam-itch.zip")
-        }
-        "x86" => Err("Town of Us has no x86 Epic/MS Store package for native Windows".into()),
-        _ => Err("Among Us executable architecture is unsupported".into()),
-    }
 }
 
 fn pick_profile_asset<'a>(
@@ -2477,19 +2338,18 @@ fn pick_profile_asset<'a>(
     if !is_tou_mira(repo) {
         return Ok(resolver::pick_asset(release, rules, arch));
     }
-    let fragment = tou_asset_fragment(arch, store, runtime)?;
-    let mut matches = release.assets.iter().filter(|asset| {
-        let name = asset.name.to_ascii_lowercase();
-        name.ends_with(".zip") && name.contains(fragment)
-    });
-    let selected = matches.next();
-    if selected.is_some() && matches.next().is_some() {
-        return Err(format!(
-            "Town of Us release {} has multiple {fragment} packages",
-            release.tag
-        ));
+    perfect_sync_core::tou_cosmetics::select_release_asset(release, arch, store, runtime)
+        .map_err(|error| error.to_string())
+}
+
+fn automatic_asset(
+    resolved: ResolvedDownload,
+    rules: &AssetRules,
+) -> Result<ResolvedDownload, String> {
+    if rules.dll_name.is_some() && !declared_asset(rules, &resolved.asset_name) {
+        return Err(format!("{} is not the catalog file for this release. Choose it explicitly and share a code with the exact file pinned.", resolved.asset_name));
     }
-    Ok(selected)
+    Ok(resolved)
 }
 
 fn resolve_profile_tag(
@@ -2502,8 +2362,9 @@ fn resolve_profile_tag(
     runtime: Runtime,
 ) -> Result<ResolvedDownload, String> {
     if !is_tou_mira(repo) {
-        return resolver::resolve_tag(http, repo, tag, rules, arch)
-            .map_err(|error| error.to_string());
+        let selected = resolver::resolve_tag(http, repo, tag, rules, arch)
+            .map_err(|error| error.to_string())?;
+        return automatic_asset(selected, rules);
     }
     let release =
         resolver::fetch_release_by_tag(http, repo, tag).map_err(|error| error.to_string())?;
@@ -2521,8 +2382,9 @@ fn resolve_profile_latest(
     runtime: Runtime,
 ) -> Result<ResolvedDownload, String> {
     if !is_tou_mira(repo) {
-        return resolver::resolve_latest(http, repo, rules, arch)
-            .map_err(|error| error.to_string());
+        let selected =
+            resolver::resolve_latest(http, repo, rules, arch).map_err(|error| error.to_string())?;
+        return automatic_asset(selected, rules);
     }
     let release = resolver::fetch_latest_release(http, repo).map_err(|error| error.to_string())?;
     let asset = pick_profile_asset(&release, repo, rules, arch, store, runtime)?
@@ -2530,24 +2392,25 @@ fn resolve_profile_latest(
     resolver::resolved_asset(http, &release, asset).map_err(|error| error.to_string())
 }
 
-fn latest_profile_version(
+fn latest_profile_asset(
     http: &dyn Http,
     repo: &str,
     rules: &AssetRules,
     arch: &str,
     store: Store,
     runtime: Runtime,
-) -> Result<String, String> {
+) -> Result<(String, String), String> {
     let release =
         resolver::fetch_latest_release_fresh(http, repo).map_err(|error| error.to_string())?;
-    if pick_profile_asset(&release, repo, rules, arch, store, runtime)?.is_none() {
+    let Some(asset) = pick_profile_asset(&release, repo, rules, arch, store, runtime)? else {
         return Err(if is_tou_mira(repo) {
             format!("Town of Us {} has no compatible full package", release.tag)
         } else {
             format!("{repo} release {} has no compatible package", release.tag)
         });
-    }
-    Ok(release.tag)
+    };
+    let asset = asset.name.clone();
+    Ok((release.tag, asset))
 }
 
 fn arch_str(a: Arch) -> String {
@@ -2628,34 +2491,32 @@ fn copy_game_tree(
         if *files > MAX_RECURSIVE_COPY_FILES || *bytes > MAX_RECURSIVE_COPY_BYTES {
             return Err("The backup exceeds its copy safety limit.".into());
         }
-        let mut input = File::open(&from).map_err(|error| error.to_string())?;
+        let input = File::open(&from).map_err(|error| error.to_string())?;
         let mut output = OpenOptions::new()
             .write(true)
             .create_new(true)
             .open(&to)
             .map_err(|error| error.to_string())?;
-        io::copy(&mut input, &mut output).map_err(|error| error.to_string())?;
+        let copied = io::copy(&mut input.take(metadata.len() + 1), &mut output)
+            .map_err(|error| error.to_string())?;
+        if copied != metadata.len() {
+            return Err("A save file changed during the backup. Close the game and retry.".into());
+        }
         output.sync_all().map_err(|error| error.to_string())?;
     }
     Ok(())
 }
 
 fn canonical_game_path(game_dir: &Path) -> Result<PathBuf, String> {
-    if !game_dir.is_dir() {
-        return Err(format!("game folder not found: {}", game_dir.display()));
-    }
-    let canonical = fs::canonicalize(game_dir).map_err(|error| error.to_string())?;
-    let executable = canonical.join(process::GAME_EXE);
-    let metadata = fs::symlink_metadata(&executable).map_err(|_| {
-        format!(
-            "This is not the Among Us folder: {} is missing",
-            executable.display()
-        )
+    storage::validate_directory_chain(game_dir).map_err(|_| {
+        "Choose the original game directory, not a link, junction or relative path."
     })?;
-    if is_reparse(&metadata) || !metadata.is_file() {
-        return Err("Among Us executable is not a regular file".into());
+    let canonical =
+        fs::canonicalize(game_dir).map_err(|error| format!("Game folder unavailable: {error}"))?;
+    if canonical.to_str().is_none() {
+        return Err("The game folder name must be valid Unicode.".into());
     }
-    game::exe_arch(&executable).ok_or("Among Us executable architecture is unsupported")?;
+    validate_game_dir(&canonical)?;
     Ok(canonical)
 }
 #[cfg(windows)]
@@ -2743,27 +2604,48 @@ fn refresh_game_instance(
 fn repair_moved_game_instances(saved: &mut Settings) -> Result<(bool, Vec<String>), String> {
     let mut changed = false;
     let mut repaired = Vec::new();
+    let mut assigned: HashSet<PathBuf> = saved
+        .game_instances
+        .iter()
+        .map(|instance| PathBuf::from(&instance.path))
+        .collect();
     for instance in &mut saved.game_instances {
-        if let Ok(canonical) = canonical_game_path(Path::new(&instance.path)) {
-            changed |= refresh_game_instance(instance, &canonical)?;
+        let original = PathBuf::from(&instance.path);
+        if let Ok(canonical) = canonical_game_path(&original) {
+            if instance.source_fingerprint.is_none() {
+                changed |= refresh_game_instance(instance, &canonical)?;
+            }
             continue;
         }
 
-        let original = PathBuf::from(&instance.path);
-        if original.is_dir() {
+        if !matches!(fs::symlink_metadata(&original), Err(error) if error.kind() == io::ErrorKind::NotFound)
+        {
             continue;
         }
         let Some(parent) = original.parent().filter(|parent| parent.is_dir()) else {
             continue;
         };
         let expected_identity = instance.executable_identity.as_deref();
+        if expected_identity.is_none() && instance.source_fingerprint.is_none() {
+            continue;
+        }
+        let Ok(entries) = fs::read_dir(parent) else {
+            continue;
+        };
         let mut candidates = Vec::new();
-        for entry in fs::read_dir(parent)
-            .map_err(|error| format!("Could not inspect the old game folder's parent: {error}"))?
-            .take(MAX_PROFILE_RECOVERY_PARENT_ENTRIES + 1)
-        {
-            let entry = entry.map_err(|error| error.to_string())?;
-            let metadata = fs::symlink_metadata(entry.path()).map_err(|error| error.to_string())?;
+        for (index, entry) in entries.enumerate() {
+            let Some((entry, metadata)) = entry.ok().and_then(|entry| {
+                fs::symlink_metadata(entry.path())
+                    .ok()
+                    .map(|meta| (entry, meta))
+            }) else {
+                candidates.clear();
+                break;
+            };
+            if index >= MAX_PROFILE_RECOVERY_PARENT_ENTRIES {
+                candidates.clear();
+                break;
+            }
             if is_reparse(&metadata) || !metadata.is_dir() {
                 continue;
             }
@@ -2784,18 +2666,31 @@ fn repair_moved_game_instances(saved: &mut Settings) -> Result<(bool, Vec<String
             if expected_identity.is_some() && candidate_identity.as_deref() != expected_identity {
                 continue;
             }
-            candidates.push((candidate, candidate_identity));
+            if game::store_for_path(&candidate, instance.store) != instance.store {
+                continue;
+            }
+            candidates.push(candidate);
+            if candidates.len() > 1 {
+                break;
+            }
         }
         if candidates.len() != 1 {
             continue;
         }
-        let (candidate, _) = candidates.pop().unwrap();
+        let candidate = candidates.pop().unwrap();
+        if assigned.contains(&candidate) {
+            continue;
+        }
         let rebound = if instance.source_fingerprint.is_some() {
-            managed_instance::rebind_source_record(instance, &candidate)?
+            let Some(source) = managed_instance::rebind_source_record(instance, &candidate)? else {
+                continue;
+            };
+            Some(source)
         } else {
             None
         };
         refresh_game_instance(instance, &candidate)?;
+        assigned.insert(candidate);
         if let Some(source) = rebound {
             instance.source_fingerprint = Some(source.record.fingerprint);
             instance.source_file_count = Some(source.record.file_count);
@@ -2806,38 +2701,6 @@ fn repair_moved_game_instances(saved: &mut Settings) -> Result<(bool, Vec<String
         changed = true;
     }
     Ok((changed, repaired))
-}
-
-fn validate_game_target(game_path: &str, profile_id: Option<&str>) -> Result<PathBuf, String> {
-    let canonical = canonical_game_path(Path::new(game_path))?;
-    let saved = settings::load().map_err(|error| error.to_string())?;
-    if let Some(profile_id) = profile_id {
-        validate_profile_id(profile_id)?;
-        let record = store()?
-            .load(profile_id)
-            .map_err(|error| error.to_string())?
-            .ok_or("profile not found")?;
-        let instance = selected_profile_instance(&saved, record.game_instance_id.as_deref())?;
-        if !same_path(Path::new(&instance.path), &canonical) {
-            return Err("game folder does not match the profile's saved instance".into());
-        }
-        return Ok(canonical);
-    }
-    if saved
-        .game_instances
-        .iter()
-        .any(|instance| same_path(Path::new(&instance.path), &canonical))
-    {
-        return Ok(canonical);
-    }
-    if INSPECTED_GAMES
-        .lock()
-        .map_err(|_| "inspected game lock is poisoned")?
-        .contains(&canonical)
-    {
-        return Ok(canonical);
-    }
-    Err("game folder must be saved or explicitly inspected before use".into())
 }
 
 fn configure_runtime_override(ctx: &compat::RuntimeContext) -> Result<(), String> {
@@ -2886,14 +2749,14 @@ fn ensure_or_refresh_source(
     instance: &settings::GameInstance,
     required_build: Option<&str>,
 ) -> Result<(), String> {
-    if let Ok(source) = managed_instance::source_for_rebuild(instance, required_build) {
-        if managed_instance::ensure_exact_source_available(&source).is_ok() {
-            return Ok(());
-        }
-    }
-
+    let required_build = required_build.or(instance.build.as_deref());
     let canonical = canonical_game_path(Path::new(&instance.path))?;
-    if !same_path(Path::new(&instance.path), &canonical) {
+    if Path::new(&instance.path) != canonical
+        || instance
+            .executable_identity
+            .as_deref()
+            .is_some_and(|id| game_executable_identity(&canonical).as_deref() != Some(id))
+    {
         return Err(
             "The saved Among Us source path changed. Open Settings to select it again.".into(),
         );
@@ -2922,6 +2785,15 @@ fn ensure_or_refresh_source(
         ));
     }
 
+    if let Some(source) = managed_instance::saved_source(instance)? {
+        if managed_instance::ensure_exact_source_available(&source).is_ok() {
+            return Ok(());
+        }
+    } else if instance.source_fingerprint.is_some() {
+        return Err(
+            "The saved source record is missing. Review and save the original game again.".into(),
+        );
+    }
     let mut refreshed = instance.clone();
     refreshed.path = canonical.to_string_lossy().into_owned();
     refreshed.executable_identity = game_executable_identity(&canonical);
@@ -3104,10 +2976,6 @@ pub async fn inspect_game(game_path: String) -> Result<GameInstallView, String> 
         let arch = game::exe_arch(&canonical.join(process::GAME_EXE))
             .ok_or("Among Us executable architecture is unsupported")?;
         let runtime = compat::resolve(&canonical).runtime;
-        INSPECTED_GAMES
-            .lock()
-            .map_err(|_| "inspected game lock is poisoned")?
-            .insert(canonical.clone());
         game_install_view(game::GameInstall {
             path: canonical.clone(),
             store,
@@ -3121,10 +2989,20 @@ pub async fn inspect_game(game_path: String) -> Result<GameInstallView, String> 
 }
 
 #[tauri::command]
+pub async fn check_update_ready() -> Result<(), String> {
+    blocking(|| {
+        let _guard = lock_mutations()?;
+        let _profiles = lock_all_profile_mutations()?;
+        managed_workspaces_are_stopped()
+    })
+    .await
+}
+
+#[tauri::command]
 pub async fn get_settings() -> Result<SettingsView, String> {
     blocking(|| {
         let _guard = lock_mutations()?;
-        managed_instance::migrate_direct_source_storage()?;
+        let _profiles = lock_all_profile_mutations()?;
         let mut view = settings::view().map_err(|error| error.to_string())?;
         let mut changed = false;
         for instance in &mut view.settings.game_instances {
@@ -3182,7 +3060,7 @@ pub async fn save_settings(
 ) -> Result<SettingsView, String> {
     blocking(move || {
         let _guard = lock_mutations()?;
-        managed_instance::migrate_direct_source_storage()?;
+        let _profiles = lock_all_profile_mutations()?;
         if let TokenAction::Set { token } = &mut token_action {
             *token = token.trim().to_string();
             if token.is_empty() {
@@ -3207,15 +3085,35 @@ pub async fn save_settings(
             if instance.name.is_empty() {
                 instance.name = "Among Us".to_string();
             }
+            if let Some(old) = previous_settings.game_instances.iter().find(|old| {
+                old.id == instance.id
+                    && old.source_fingerprint.is_some()
+                    && old.source_fingerprint == instance.source_fingerprint
+                    && old.path == instance.path
+                    && old.arch == instance.arch
+                    && old.store == instance.store
+                    && old.runtime == instance.runtime
+                    && old.build == instance.build
+            }) {
+                let name = std::mem::take(&mut instance.name);
+                *instance = old.clone();
+                instance.name = name;
+                let path = PathBuf::from(&old.path);
+                if paths.contains(&path) {
+                    return Err("Every Among Us instance needs a unique folder.".into());
+                }
+                paths.push(path);
+                continue;
+            }
             let canonical = canonical_game_path(Path::new(&instance.path))?;
-            validate_game_dir(&canonical)?;
             if paths.iter().any(|path| path == &canonical) {
                 return Err("Every Among Us instance needs a unique folder.".to_string());
             }
             instance.path = canonical.to_string_lossy().into_owned();
             instance.executable_identity = game_executable_identity(&canonical);
-            instance.arch = game::exe_arch(&canonical.join(process::GAME_EXE))
-                .ok_or("Among Us executable architecture is unsupported")?;
+            if game::exe_arch(&canonical.join(process::GAME_EXE)) != Some(instance.arch) {
+                return Err("The selected architecture does not match Among Us.exe. Inspect the source again before saving.".into());
+            }
             instance.runtime =
                 compat::resolve_with_hint(&canonical, Some(instance.runtime)).runtime;
             let detected_store = game::store_for_path(&canonical, Store::Manual);
@@ -3406,6 +3304,7 @@ fn storage_root_after_ambiguous_save(
 #[tauri::command]
 pub async fn move_storage(
     storage_path: Option<String>,
+    pending_game_path: Option<String>,
     on_progress: Channel<OperationProgress>,
 ) -> Result<SettingsView, String> {
     blocking(move || {
@@ -3423,16 +3322,14 @@ pub async fn move_storage(
         let current_cache = settings::cache_dir();
         let default_root = settings::default_managed_data_dir();
         let app_data_root = settings::app_data_dir();
-        let game_sources = previous
+        let mut game_sources = previous
             .game_instances
             .iter()
             .map(|instance| PathBuf::from(&instance.path))
             .collect::<Vec<_>>();
-        storage::retry_pending_storage_cleanup(&current_root, &game_sources).map_err(|error| {
-            format!(
-                "The previous storage cleanup is still pending. Close programs using the old storage and retry: {error}"
-            )
-        })?;
+        if let Some(pending) = pending_game_path {
+            game_sources.push(canonical_game_path(Path::new(&pending))?);
+        }
         let Some(target) = storage::resolve_target(
             storage_path.as_deref(),
             &current_root,
@@ -3456,40 +3353,13 @@ pub async fn move_storage(
         )?;
         let mut updated = previous;
         updated.storage_path = target.configured_path.clone();
-        if let Err(error) = settings::set_managed_data_dir(target.root.clone()) {
-            let rollback = storage::rollback_published(&published).err();
-            return Err(match rollback {
-                Some(rollback) => {
-                    format!("{error}; additionally could not remove the copied storage: {rollback}")
-                }
-                None => error.to_string(),
-            });
-        }
-        if let Err(error) =
-            storage::prepare_published_cleanup(&mut published, &current_root, &current_cache)
+        if let Err(error) = storage::prepare_published_cleanup(&mut published, &current_root, &current_cache)
+            .and_then(|()| settings::set_managed_data_dir(target.root.clone()).map_err(|error| error.to_string()))
         {
-            return match settings::set_managed_data_dir(current_root.clone()) {
-                Ok(()) => {
-                    let rollback = storage::rollback_published(&published).err();
-                    Err(match rollback {
-                        Some(rollback) => format!(
-                            "{error}; additionally could not remove the copied storage: {rollback}"
-                        ),
-                        None => error,
-                    })
-                }
-                Err(root_rollback) => {
-                    let disarm = storage::disarm_published_cleanup(&published).err();
-                    Err(match disarm {
-                        Some(disarm) => format!(
-                            "{error}; additionally could not restore the active storage path: {root_rollback}; automatic cleanup could not be disabled: {disarm}. Both storage copies were retained."
-                        ),
-                        None => format!(
-                            "{error}; additionally could not restore the active storage path: {root_rollback}. Automatic cleanup was disabled and both storage copies were retained."
-                        ),
-                    })
-                }
-            };
+            return Err(match storage::rollback_published(&published) {
+                Err(rollback) => format!("{error}; the original storage remains active. Could not remove the staged copy: {rollback}"),
+                Ok(()) => error,
+            });
         }
         if let Err(error) = settings::save(&updated) {
             let mut errors = vec![format!(
@@ -3528,6 +3398,7 @@ pub async fn move_storage(
                 current_root.display(),
                 target.root.display()
             ));
+            *STORAGE_READY.lock().map_err(|_| "Storage initialization failed.")? = false;
             return Err(errors.join("; "));
         }
 
@@ -3552,12 +3423,56 @@ pub async fn move_storage(
     .await
 }
 
+fn check_export_destination(path: &Path) -> Result<(), String> {
+    let parent = path.parent().ok_or("Choose a destination folder.")?;
+    storage::validate_directory_chain(parent)?;
+    let parent = fs::canonicalize(parent).map_err(|error| error.to_string())?;
+    let saved = settings::load().map_err(|error| error.to_string())?;
+    let protected = saved
+        .game_instances
+        .iter()
+        .map(|game| PathBuf::from(&game.path))
+        .chain([settings::app_data_dir(), settings::managed_data_dir()]);
+    for root in protected {
+        if parent.starts_with(fs::canonicalize(&root).unwrap_or(root)) {
+            return Err("Choose a folder outside the original games and Perfect Sync data.".into());
+        }
+    }
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if storage::is_regular_file(path, &metadata) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        _ => Err("Choose a regular export file, not a link or folder.".into()),
+    }
+}
+
 fn copy_error_log(source: &Path, destination: &Path, expected: u64) -> Result<(), String> {
-    let mut input = File::open(source)
+    let input = File::open(source)
         .map_err(|error| format!("Could not open the BepInEx error log: {error}"))?;
     AtomicFile::new(destination, AllowOverwrite)
         .write(|output| {
-            let copied = io::copy(&mut Read::by_ref(&mut input).take(expected), output)?;
+            let mut input = BufReader::new(input.take(expected));
+            let mut line = Vec::new();
+            let mut copied = 0;
+            let mut partial = false;
+            loop {
+                line.clear();
+                let count = Read::by_ref(&mut input)
+                    .take(MAX_SUPPORT_EVENT_BYTES as u64)
+                    .read_until(b'\n', &mut line)?;
+                if count == 0 {
+                    break;
+                }
+                copied += count as u64;
+                let continued = !line.ends_with(b"\n") && copied < expected;
+                if !partial && continued {
+                    output.write_all(b"<oversized line omitted>\n")?;
+                } else if !partial {
+                    let text = String::from_utf8_lossy(&line);
+                    let clean = redact_user_paths_and_tokens(text.into_owned());
+                    output.write_all(clean.as_bytes())?;
+                }
+                partial = continued;
+            }
             if copied != expected {
                 return Err(io::Error::new(
                     io::ErrorKind::UnexpectedEof,
@@ -3597,10 +3512,11 @@ pub async fn export_error_log(destination: String, profile_id: String) -> Result
             }
         }
 
-        let _guard = lock_mutations()?;
-        let source = managed_instance::workspace_game_dir(&profile_id)?
-            .join("BepInEx")
-            .join("LogOutput.log");
+        let _guard = lock_profile_mutation(&profile_id)?;
+        check_export_destination(&destination_path)?;
+        let workspace = managed_instance::bound_profile_workspace(&profile_id)?.ok_or("No managed log is available for this profile.")?;
+        storage::validate_directory_chain(&workspace.join("BepInEx"))?;
+        let source = workspace.join("BepInEx").join("LogOutput.log");
         let metadata = fs::symlink_metadata(&source).map_err(|error| {
             if error.kind() == io::ErrorKind::NotFound {
                 "No BepInEx error log is available yet. Launch a managed profile, then try again."
@@ -3628,32 +3544,54 @@ pub async fn export_error_log(destination: String, profile_id: String) -> Result
     .await
 }
 
+#[derive(Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum GameSession {
+    Starting,
+    Running,
+    Stopped,
+}
+
+fn game_session(profile_id: &str) -> Result<GameSession, String> {
+    validate_profile_id(profile_id)?;
+    if launch_pending(profile_id)? {
+        return Ok(GameSession::Starting);
+    }
+    let game_dir = managed_instance::workspace_game_dir(profile_id)?;
+    let running = process::try_is_game_dir_running(&game_dir).map_err(|error| error.to_string())?;
+    if launch_pending(profile_id)? {
+        Ok(GameSession::Starting)
+    } else if running {
+        validate_session_owner(&game_dir, profile_id)?;
+        Ok(GameSession::Running)
+    } else {
+        launcher_has_stopped(&game_dir)?;
+        Ok(GameSession::Stopped)
+    }
+}
+
 #[tauri::command]
-pub async fn game_running(profile_id: String) -> Result<bool, String> {
-    blocking(move || {
-        validate_profile_id(&profile_id)?;
-        if launch_pending(&profile_id)? {
-            return Ok(true);
+pub async fn game_running(profile_id: String) -> Result<GameSession, String> {
+    blocking(move || game_session(&profile_id)).await
+}
+
+fn stop_profile_session(profile_id: &str) -> Result<bool, String> {
+    let _guard = try_lock_session(profile_id)?;
+    match game_session(profile_id)? {
+        GameSession::Starting => {
+            Err("Wait for launch to finish before stopping this profile.".into())
         }
-        let game_dir = managed_instance::workspace_game_dir(&profile_id)?;
-        process::try_is_game_dir_running(&game_dir).map_err(|error| error.to_string())
-    })
-    .await
+        GameSession::Stopped => Ok(false),
+        GameSession::Running => {
+            let game_dir = managed_instance::workspace_game_dir(profile_id)?;
+            process::terminate_game_dir(&game_dir).map_err(|error| error.to_string())
+        }
+    }
 }
 
 #[tauri::command]
 pub async fn stop_game(profile_id: String) -> Result<bool, String> {
-    blocking(move || {
-        validate_profile_id(&profile_id)?;
-        let game_dir = managed_instance::workspace_game_dir(&profile_id)?;
-        let stopped = process::terminate_game_dir(&game_dir).map_err(|error| error.to_string())?;
-        let launching = LAUNCH_PENDING
-            .lock()
-            .map_err(|_| "launch-session lock is poisoned".to_string())?
-            .remove(&profile_id);
-        Ok(stopped || launching)
-    })
-    .await
+    blocking(move || stop_profile_session(&profile_id)).await
 }
 
 // ---------- catalog ----------
@@ -4101,7 +4039,7 @@ pub async fn save_profile(mut profile: ProfileRecord) -> Result<ProfileRecord, S
             return Err("profile name and crew color are required".into());
         }
         let saved = settings::load().map_err(|error| error.to_string())?;
-        if profile.game_instance_id.is_none() && !saved.game_instances.is_empty() {
+        if profile.game_instance_id.is_none() && !profile.mods.is_empty() && !saved.game_instances.is_empty() {
             return Err("choose and save an Among Us instance for this profile".into());
         }
         let proposed_instance = profile
@@ -4140,10 +4078,14 @@ pub async fn save_profile(mut profile: ProfileRecord) -> Result<ProfileRecord, S
                     );
                 }
             }
+            if existing.game_instance_id != profile.game_instance_id {
+                workspace_is_stopped(&profile.id)?;
+            }
             profile.game_build = existing.game_build;
             profile.mods = existing.mods;
-        } else if !profile.mods.is_empty() {
-            return Err("new profiles cannot contain backend-owned mods".into());
+            profile.levelimposter_maps = existing.levelimposter_maps;
+        } else if !profile.mods.is_empty() || !profile.levelimposter_maps.is_empty() || profile.game_build.is_some() {
+            return Err("New profiles cannot contain backend-owned mods, maps or build pins.".into());
         }
         store()?.save(&profile).map_err(|error| error.to_string())?;
         Ok(profile)
@@ -4190,18 +4132,11 @@ pub async fn encode_lobby_code(profile: ProfileRecord) -> Result<String, String>
     blocking(move || {
         let _guard = lock_profile_mutation(&profile.id)?;
         let profile_store = store()?;
-        let mut authoritative = profile_store
+        let authoritative = profile_store
             .load(&profile.id)
             .map_err(|error| error.to_string())?
             .ok_or("profile not found")?;
-        let saved = settings::load().map_err(|error| error.to_string())?;
-        let instance =
-            selected_profile_instance(&saved, authoritative.game_instance_id.as_deref())?;
-        authoritative.game_build = game::detect_build(Path::new(&instance.path));
-        authoritative.levelimposter_maps = list_levelimposter_maps_impl(&authoritative.id)?;
-        profile_store
-            .save(&authoritative)
-            .map_err(|error| error.to_string())?;
+        verify_profile_maps(&authoritative)?;
         codec::encode(&profile::to_manifest(&authoritative)).map_err(|error| error.to_string())
     })
     .await
@@ -4226,6 +4161,7 @@ pub async fn list_releases(repo: String) -> Result<Vec<Release>, String> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModInstallOption {
+    preferred: bool,
     tag: String,
     asset_name: String,
     size: u64,
@@ -4251,6 +4187,7 @@ fn install_options(
             .collect();
         assets.sort_by_key(|asset| preferred != Some(asset.name.as_str()));
         options.extend(assets.into_iter().map(|asset| ModInstallOption {
+            preferred: preferred == Some(asset.name.as_str()) && declared_asset(rules, &asset.name),
             tag: release.tag.clone(),
             asset_name: asset.name.clone(),
             size: asset.size.bytes(),
@@ -4276,6 +4213,7 @@ fn install_options_for_profile(
             let asset_name = asset.name.clone();
             let size = asset.size.bytes();
             options.push(ModInstallOption {
+                preferred: true,
                 tag: release.tag,
                 asset_name,
                 size,
@@ -4905,6 +4843,9 @@ fn selected_release_asset(
             target.runtime,
         )?
         .ok_or_else(|| format!("Town of Us {tag} has no compatible full package"))?;
+        if asset.name != asset_name {
+            return Err(format!("Town of Us {tag} requires {} for this installation, not the selected {asset_name}. Select the matching package.", asset.name));
+        }
         return resolver::resolved_asset(http, &release, asset).map_err(|error| error.to_string());
     }
 
@@ -5059,6 +5000,15 @@ fn reuse_installed_dependency(
     if !safe_nonempty_plugin(&plugins.join(file)) {
         return Ok(false);
     }
+    if let Some(expected) = &installed.plugin_sha256 {
+        let actual = profile::plugin_sha256(context.stage_root, context.profile_id, file)
+            .map_err(|error| error.to_string())?;
+        if expected != &actual {
+            return Err(format!(
+                "{file} changed since installation. Reinstall it before reusing this dependency."
+            ));
+        }
+    }
     if is_tou_mira(&installed.package_id) {
         let Ok(files) = profile::tou_bundle_files(context.stage_root, context.profile_id) else {
             return Ok(false);
@@ -5159,7 +5109,13 @@ fn install_tou_record(
         source: ModSource::Github,
         tags: request.tags,
         managed: request.managed && !preserve_explicit_root,
+        personal: previous.is_some_and(|position| record.mods[position].personal),
         update: None,
+        update_asset: None,
+        plugin_sha256: Some(
+            profile::plugin_sha256(context.stage_root, context.profile_id, &file)
+                .map_err(|error| error.to_string())?,
+        ),
         file: Some(file),
         asset: Some(request.resolved.asset_name),
     };
@@ -5257,7 +5213,13 @@ fn install_record(
         source: ModSource::Github,
         tags,
         managed: managed && !preserve_explicit_root,
+        personal: previous.is_some_and(|position| record.mods[position].personal),
         update: None,
+        update_asset: None,
+        plugin_sha256: Some(
+            profile::plugin_sha256(context.stage_root, context.profile_id, &file)
+                .map_err(|error| error.to_string())?,
+        ),
         file: Some(file),
         asset: Some(resolved.asset_name),
     };
@@ -5332,6 +5294,9 @@ fn install_catalog_latest(
             )
         })?
     };
+    if managed && !declared_asset(&entry.asset_rules, &resolved.asset_name) {
+        return Err(format!("{} does not have a recognized dependency file. Review and install its exact release first.", entry.name));
+    }
     install_record(
         context,
         record,
@@ -5408,7 +5373,13 @@ fn install_local_mod_into_record(
         source: ModSource::File,
         tags: Vec::new(),
         managed: false,
+        personal: false,
         update: None,
+        update_asset: None,
+        plugin_sha256: Some(
+            profile::plugin_sha256(profiles_root, profile_id, file_name)
+                .map_err(|error| error.to_string())?,
+        ),
         file: Some(file_name.to_string()),
         asset: Some(file_name.to_string()),
     };
@@ -5449,8 +5420,9 @@ fn install_asset_impl(
 ) -> Result<ProfileRecord, String> {
     reporter.stage("preparing", "Checking profile and dependencies");
     validate_profile_id(&profile_id)?;
-    let _ = arch;
-    let arch = profile_arch(&profile_id)?;
+    if arch != profile_arch(&profile_id)? {
+        return Err("Among Us architecture changed. Review the selected file again.".into());
+    }
     let (store, runtime) = profile_store_runtime(&profile_id)?;
     let repo = resolver::parse_repo(&repo).ok_or("invalid repo or URL")?;
     let catalog = catalog()?;
@@ -5612,11 +5584,6 @@ fn install_assets_impl(
         .collect();
     let selected_provided_ids = catalog_provided_dependency_ids(&catalog, &selected_catalog_roots);
     let allowed_ids: HashSet<String> = ordered.iter().map(|id| id.to_ascii_lowercase()).collect();
-    let selected_catalog_ids: HashSet<String> = prepared
-        .iter()
-        .filter_map(|(_, _, entry)| entry.as_ref())
-        .map(|entry| entry.id.to_ascii_lowercase())
-        .collect();
     for (selection, _, entry) in &prepared {
         if selection.managed {
             let id = entry.as_ref().unwrap().id.to_ascii_lowercase();
@@ -5628,14 +5595,6 @@ fn install_assets_impl(
             }
         }
     }
-    let omitted_dependencies: Vec<String> = ordered
-        .iter()
-        .filter(|id| {
-            let folded = id.to_ascii_lowercase();
-            !selected_root_ids.contains(&folded) && !selected_catalog_ids.contains(&folded)
-        })
-        .cloned()
-        .collect();
     let order: HashMap<String, usize> = ordered
         .iter()
         .enumerate()
@@ -5655,23 +5614,7 @@ fn install_assets_impl(
             .load(&profile_id)
             .map_err(|error| error.to_string())?
             .ok_or("profile not found")?;
-        let previous_roots = explicit_catalog_roots(&record, &catalog);
-        let other_roots: Vec<String> = previous_roots
-            .iter()
-            .filter(|id| !selected_root_ids.contains(&id.to_ascii_lowercase()))
-            .cloned()
-            .collect();
-        let other_required: HashSet<String> = if other_roots.is_empty() {
-            HashSet::new()
-        } else {
-            deps::resolve(&catalog, &other_roots)
-                .map_err(|error| error.to_string())?
-                .ordered
-                .into_iter()
-                .map(|id| id.to_ascii_lowercase())
-                .collect()
-        };
-        let mut explicit_roots = previous_roots;
+        let mut explicit_roots = explicit_catalog_roots(&record, &catalog);
         for id in &selected_catalog_roots {
             if !explicit_roots
                 .iter()
@@ -5699,8 +5642,19 @@ fn install_assets_impl(
                 .map_or(&[][..], Vec::as_slice);
             if selection.managed {
                 let entry = catalog_entry.as_ref().unwrap();
+                let matches_pin = record.mods.iter().any(|installed| {
+                    installed.package_id.eq_ignore_ascii_case(&entry.id)
+                        && installed.version == selection.tag
+                        && installed.asset.as_ref() == Some(&selection.asset_name)
+                });
                 if selected_provided_ids.contains(&entry.id.to_ascii_lowercase())
-                    || reuse_installed_dependency(&install, &mut record, &entry.id, requirements)?
+                    || (matches_pin
+                        && reuse_installed_dependency(
+                            &install,
+                            &mut record,
+                            &entry.id,
+                            requirements,
+                        )?)
                 {
                     continue;
                 }
@@ -5751,23 +5705,6 @@ fn install_assets_impl(
         }
         reporter.stage("finalizing", "Verifying files and saving the profile");
         normalize_dependency_ownership(stage_root, &profile_id, &mut record, &catalog)?;
-        for omitted in &omitted_dependencies {
-            if other_required.contains(&omitted.to_ascii_lowercase()) {
-                continue;
-            }
-            let position = record.mods.iter().position(|installed| {
-                installed.managed
-                    && catalog_entry_for(&catalog, &installed.package_id)
-                        .is_some_and(|entry| entry.id.eq_ignore_ascii_case(omitted))
-            });
-            if let Some(position) = position {
-                let removed = record.mods.remove(position);
-                if let Some(file) = removed.file {
-                    profile::remove_plugin(stage_root, &profile_id, &file)
-                        .map_err(|error| error.to_string())?;
-                }
-            }
-        }
         stage_store
             .save(&record)
             .map_err(|error| error.to_string())?;
@@ -5878,6 +5815,20 @@ fn search_levelimposter_maps_impl(query: &str) -> Result<Vec<LevelImposterMap>, 
         .collect())
 }
 
+fn verify_profile_maps(profile: &ProfileRecord) -> Result<(), String> {
+    let actual = list_levelimposter_maps_impl(&profile.id)?;
+    let mut selected: Vec<_> = profile
+        .levelimposter_maps
+        .iter()
+        .map(|id| id.to_ascii_lowercase())
+        .collect();
+    selected.sort_unstable();
+    if actual != selected {
+        return Err("The LevelImposter files no longer match this profile. Reinstall missing maps and move any unselected .lim2 files out of the profile before preparing or sharing it.".into());
+    }
+    Ok(())
+}
+
 fn list_levelimposter_maps_impl(profile_id: &str) -> Result<Vec<String>, String> {
     validate_profile_id(profile_id)?;
     recovered_profile_store(&settings::profiles_root())?
@@ -5889,6 +5840,7 @@ fn list_levelimposter_maps_impl(profile_id: &str) -> Result<Vec<String>, String>
         .join("BepInEx")
         .join("plugins")
         .join("LevelImposter");
+    storage::validate_directory_chain(&directory)?;
     let entries = match fs::read_dir(&directory) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -5911,11 +5863,16 @@ fn list_levelimposter_maps_impl(profile_id: &str) -> Result<Vec<String>, String>
             continue;
         };
         if valid_levelimposter_map_id(id) {
+            if metadata.len() == 0 || !storage::is_regular_file(&entry.path(), &metadata) {
+                return Err("The profile contains an invalid LevelImposter map. Reinstall it before continuing.".into());
+            }
             ids.push(id.to_ascii_lowercase());
         }
     }
     ids.sort();
-    ids.dedup();
+    if ids.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err("Duplicate LevelImposter files differ only by case.".into());
+    }
     Ok(ids)
 }
 
@@ -6175,6 +6132,14 @@ fn remove_levelimposter_maps_impl(
             .load(&profile_id)
             .map_err(|error| error.to_string())?
             .ok_or("profile not found")?;
+        if normalized.iter().any(|id| {
+            !record
+                .levelimposter_maps
+                .iter()
+                .any(|owned| owned.eq_ignore_ascii_case(id))
+        }) {
+            return Err("Only maps owned by this profile can be removed.".into());
+        }
         replace_profile_levelimposter_maps(stage_root, &profile_id, &normalized, &[])?;
         record
             .levelimposter_maps
@@ -6203,8 +6168,9 @@ pub async fn add_mod(
 
 fn add_mod_impl(profile_id: String, repo: String, arch: String) -> Result<ProfileRecord, String> {
     validate_profile_id(&profile_id)?;
-    let _ = arch;
-    let arch = profile_arch(&profile_id)?;
+    if arch != profile_arch(&profile_id)? {
+        return Err("Among Us architecture changed. Review the selected file again.".into());
+    }
     let (store, runtime) = profile_store_runtime(&profile_id)?;
     let repo = resolver::parse_repo(&repo).ok_or("invalid repo or URL")?;
     let catalog = catalog()?;
@@ -6376,8 +6342,9 @@ fn set_mod_version_impl(
     arch: String,
 ) -> Result<ProfileRecord, String> {
     validate_profile_id(&profile_id)?;
-    let _ = arch;
-    let arch = profile_arch(&profile_id)?;
+    if arch != profile_arch(&profile_id)? {
+        return Err("Among Us architecture changed. Review the selected file again.".into());
+    }
     let (store, runtime) = profile_store_runtime(&profile_id)?;
     let catalog = catalog()?;
     let root = settings::profiles_root();
@@ -6460,14 +6427,21 @@ pub async fn remove_mod(profile_id: String, package_id: String) -> Result<Profil
     .await
 }
 
+#[derive(Serialize)]
+pub struct UpdateReport {
+    profile: ProfileRecord,
+    failures: Vec<String>,
+}
+
 #[tauri::command]
-pub async fn check_mod_updates(profile_id: String, arch: String) -> Result<ProfileRecord, String> {
+pub async fn check_mod_updates(profile_id: String, arch: String) -> Result<UpdateReport, String> {
     blocking(move || {
         let started = Instant::now();
-        let _guard = lock_profile_mutation(&profile_id)?;
+        let guard = lock_profile_mutation(&profile_id)?;
         validate_profile_id(&profile_id)?;
-        let _ = arch;
-        let arch = profile_arch(&profile_id)?;
+        if arch != profile_arch(&profile_id)? {
+            return Err("The profile changed. Refresh its updates again.".into());
+        }
         let (store, runtime) = profile_store_runtime(&profile_id)?;
         let catalog = catalog()?;
         let root = settings::profiles_root();
@@ -6476,17 +6450,22 @@ pub async fn check_mod_updates(profile_id: String, arch: String) -> Result<Profi
             .load(&profile_id)
             .map_err(|error| error.to_string())?
             .ok_or("profile not found")?;
+        drop(guard);
         let http = http()?;
         let provided = provided_dependency_ids(&record, &catalog);
         let mut candidates = Vec::new();
+        let mut failures = Vec::new();
         for (position, installed) in record.mods.iter_mut().enumerate() {
-            if provided.contains(&installed.package_id.to_ascii_lowercase())
+            installed.update = None;
+            installed.update_asset = None;
+            if installed.source == ModSource::File
+                || installed.managed
+                || provided.contains(&installed.package_id.to_ascii_lowercase())
                 || installed
                     .repo
                     .as_deref()
                     .is_some_and(|repo| provided.contains(&repo.to_ascii_lowercase()))
             {
-                installed.update = None;
                 continue;
             }
             let Some(repo) = installed
@@ -6515,12 +6494,12 @@ pub async fn check_mod_updates(profile_id: String, arch: String) -> Result<Profi
                         scope.spawn(move || {
                             (
                                 *position,
-                                latest_profile_version(
-                                    &client, &repo, &rules, &arch, store, runtime,
-                                ),
+                                latest_profile_asset(&client, &repo, &rules, &arch, store, runtime),
                             )
                         })
                     })
+                    .collect::<Vec<_>>()
+                    .into_iter()
                     .map(|handle| {
                         handle
                             .join()
@@ -6531,33 +6510,39 @@ pub async fn check_mod_updates(profile_id: String, arch: String) -> Result<Profi
             for (position, latest) in results {
                 let installed = &mut record.mods[position];
                 match latest {
-                    Ok(latest) => {
-                        installed.update =
-                            perfect_sync_core::version::is_newer(&latest, &installed.version)
-                                .then_some(latest);
+                    Ok((latest, asset)) => {
+                        if perfect_sync_core::version::is_newer(&latest, &installed.version) {
+                            installed.update = Some(latest);
+                            installed.update_asset = Some(asset);
+                        }
                     }
-                    Err(error) => {
-                        log::warn!(
-                            "could not refresh update metadata for {}: {error}",
-                            installed.package_id
-                        );
-                    }
+                    Err(error) => failures.push(format!("{}: {error}", installed.name)),
                 }
             }
         }
-        profile_store
-            .save(&record)
-            .map_err(|error| error.to_string())?;
         log_perf("update_metadata_resolution", started, candidates.len(), 0);
-        Ok(record)
+        Ok(UpdateReport {
+            profile: record,
+            failures,
+        })
     })
     .await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ReviewedUpdate {
+    package_id: String,
+    from: String,
+    tag: String,
+    asset: String,
+    repo: String,
 }
 
 #[tauri::command]
 pub async fn apply_mod_updates(
     profile_id: String,
-    package_ids: Vec<String>,
+    updates: Vec<ReviewedUpdate>,
     arch: String,
     on_progress: Channel<OperationProgress>,
 ) -> Result<ProfileRecord, String> {
@@ -6565,17 +6550,20 @@ pub async fn apply_mod_updates(
         let _guard = lock_profile_mutation(&profile_id)?;
         validate_profile_id(&profile_id)?;
         require_profile_source_for_install(&profile_id)?;
-        if package_ids.is_empty() || package_ids.len() > 64 {
+        if updates.is_empty() || updates.len() > 64 {
             return Err("Choose between 1 and 64 reviewed mod updates.".into());
         }
         let mut selected = HashSet::new();
-        for package_id in &package_ids {
-            if package_id.is_empty() || !selected.insert(package_id.to_ascii_lowercase()) {
+        for update in &updates {
+            if update.package_id.is_empty()
+                || !selected.insert(update.package_id.to_ascii_lowercase())
+            {
                 return Err("Reviewed mod updates contain an invalid or duplicate id.".into());
             }
         }
-        let _ = arch;
-        let arch = profile_arch(&profile_id)?;
+        if arch != profile_arch(&profile_id)? {
+            return Err("The selected game changed. Review these updates again.".into());
+        }
         let (store, runtime) = profile_store_runtime(&profile_id)?;
         let catalog = catalog()?;
         let root = settings::profiles_root();
@@ -6586,7 +6574,8 @@ pub async fn apply_mod_updates(
                 .map_err(|error| error.to_string())?
                 .ok_or("profile not found")?;
             let progress_http = ProgressHttp::new(http()?, reporter.clone());
-            for (index, package_id) in package_ids.iter().enumerate() {
+            for (index, update) in updates.iter().enumerate() {
+                let package_id = &update.package_id;
                 let position = record
                     .mods
                     .iter()
@@ -6599,25 +6588,26 @@ pub async fn apply_mod_updates(
                         existing.name
                     ));
                 }
-                let version = existing
-                    .update
-                    .as_deref()
-                    .filter(|version| {
-                        perfect_sync_core::version::is_newer(version, &existing.version)
-                    })
-                    .ok_or_else(|| {
-                        format!("{} no longer has a newer reviewed version.", existing.name)
-                    })?
-                    .to_string();
+                let version = &update.tag;
+                if update.from != existing.version
+                    || !perfect_sync_core::version::is_newer(version, &existing.version)
+                {
+                    return Err(format!(
+                        "{} changed. Review its updates again.",
+                        existing.name
+                    ));
+                }
                 let repo = existing
                     .repo
                     .as_deref()
                     .and_then(resolver::parse_repo)
                     .or_else(|| resolver::parse_repo(&existing.package_id))
                     .ok_or_else(|| format!("Cannot resolve the source for {}.", existing.name))?;
+                if !repo.eq_ignore_ascii_case(&update.repo) {
+                    return Err("The mod repository changed. Review the update again.".into());
+                }
                 let rules = catalog_entry_for(&catalog, &existing.package_id)
-                    .map(|entry| entry.asset_rules.clone())
-                    .unwrap_or_else(default_rules);
+                    .map(|entry| &entry.asset_rules);
                 reporter.stage(
                     "resolving",
                     format!(
@@ -6625,17 +6615,20 @@ pub async fn apply_mod_updates(
                         existing.name,
                         version,
                         index + 1,
-                        package_ids.len()
+                        updates.len()
                     ),
                 );
-                let resolved = resolve_profile_tag(
+                let resolved = selected_release_asset(
                     &progress_http,
                     &repo,
-                    &version,
-                    &rules,
-                    &arch,
-                    store,
-                    runtime,
+                    version,
+                    &update.asset,
+                    ReleaseAssetTarget {
+                        rules,
+                        arch: &arch,
+                        store,
+                        runtime,
+                    },
                 )?;
                 let install = InstallContext {
                     stage_root,
@@ -6675,34 +6668,100 @@ pub async fn apply_lobby_code(
     code: String,
     arch: String,
     game_instance_id: Option<String>,
+    confirmed: bool,
     on_progress: Channel<OperationProgress>,
 ) -> Result<ProfileRecord, String> {
     blocking(move || {
         let _guard = lock_mutations()?;
         let _profile_guards = lock_all_profile_mutations()?;
-        require_instance_source_for_install(game_instance_id.as_deref())?;
         let reporter = ProgressReporter::new(on_progress);
-        apply_lobby_code_impl(code, arch, game_instance_id, &reporter)
+        apply_lobby_code_impl(code, arch, game_instance_id, confirmed, &reporter, http)
     })
     .await
 }
 
-fn lobby_digest(code: &str) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let digest = Sha256::digest(code.as_bytes());
-    let mut encoded = String::with_capacity(64);
-    for byte in digest {
-        encoded.push(HEX[(byte >> 4) as usize] as char);
-        encoded.push(HEX[(byte & 0x0f) as usize] as char);
+fn lobby_profile_id(
+    root: &Path,
+    code: &str,
+    slug: &str,
+    instance_id: &str,
+) -> Result<(String, String), String> {
+    let legacy = sha256_hex(code.as_bytes());
+    let make_id = |digest: &str| {
+        if slug.is_empty() {
+            format!("lobby-{}", &digest[..40])
+        } else {
+            format!("lobby-{slug}-{}", &digest[..40])
+        }
+    };
+    let previous = make_id(&legacy);
+    let profiles = recovered_profile_store(root)?;
+    if let Some(old) = profiles
+        .load(&previous)
+        .map_err(|error| error.to_string())?
+    {
+        if old.game_instance_id.as_deref() == Some(instance_id)
+            && read_bounded(&root.join(&previous).join(".perfectsync-lobby-source"), 128)?
+                .as_deref()
+                == Some(legacy.as_bytes())
+        {
+            return Ok((previous, legacy));
+        }
     }
-    encoded
+    let digest = sha256_hex(format!("{code}\0{instance_id}").as_bytes());
+    Ok((make_id(&digest), digest))
+}
+
+fn lobby_pin_takes_priority(host: &str, personal: &str) -> bool {
+    host.eq_ignore_ascii_case(personal)
+        || (is_tou_mira(host) && tou_bundle_dependency(personal))
+        || (is_tou_mira(personal) && tou_bundle_dependency(host))
+}
+
+fn require_lobby_consent(
+    code: &str,
+    confirmed: bool,
+    settings: &Settings,
+    catalog: &Catalog,
+) -> Result<(), String> {
+    if confirmed {
+        return Ok(());
+    }
+    let review = preview(code, catalog, &[]).map_err(|error| error.to_string())?;
+    let unreviewed = settings.personal_mods.iter().any(|personal| {
+        personal.enabled
+            && !review.items.iter().any(|row| {
+                row.repo
+                    .as_deref()
+                    .is_some_and(|repo| lobby_pin_takes_priority(repo, &personal.repo))
+            })
+            && catalog_entry_for(catalog, &personal.repo).is_none_or(|entry| {
+                entry.trust == Trust::Flagged
+                    || !declared_asset(&entry.asset_rules, &personal.asset)
+            })
+    });
+    if !review.warnings.is_empty() {
+        return Err(review.warnings.join(" "));
+    }
+    if review.items.iter().any(|row| row.trust == Trust::Flagged)
+        || unreviewed
+        || settings
+            .personal_local_mods
+            .iter()
+            .any(|local| local.enabled)
+    {
+        return Err("Review the unverified files and confirm this exact lobby before installing native code.".into());
+    }
+    Ok(())
 }
 
 fn apply_lobby_code_impl(
     code: String,
     arch: String,
     game_instance_id: Option<String>,
+    confirmed: bool,
     reporter: &ProgressReporter,
+    client: impl FnOnce() -> Result<UreqHttp, String>,
 ) -> Result<ProfileRecord, String> {
     reporter.stage("preparing", "Reading and validating the lobby code");
     let manifest = codec::decode(&code).map_err(|error| error.to_string())?;
@@ -6729,8 +6788,13 @@ fn apply_lobby_code_impl(
         .iter()
         .find(|instance| instance.id == instance_id)
         .ok_or("lobby profile refers to an unknown game instance")?;
-    let _ = arch;
-    let arch = saved_game_arch(Some(instance_id))?;
+    if arch != arch_str(target_instance.arch) {
+        return Err(
+            "The lobby target architecture changed. Review the selected game again.".into(),
+        );
+    }
+    let catalog = bundled_catalog();
+    require_lobby_consent(&code, confirmed, &settings, &catalog)?;
     let store = target_instance.store;
     let runtime = target_instance.runtime;
     let display = manifest
@@ -6749,15 +6813,11 @@ fn apply_lobby_code_impl(
         })
         .take(16)
         .collect();
-    let digest = lobby_digest(&code);
-    let slug = slug.trim_matches('-');
-    let id = if slug.is_empty() {
-        format!("lobby-{}", &digest[..40])
-    } else {
-        format!("lobby-{slug}-{}", &digest[..40])
-    };
+    let root = settings::profiles_root();
+    let (id, digest) = lobby_profile_id(&root, &code, slug.trim_matches('-'), instance_id)?;
     validate_profile_id(&id)?;
-    let catalog = catalog()?;
+    workspace_is_stopped(&id)?;
+    require_instance_source_for_install(Some(instance_id))?;
     let selected: Vec<String> = manifest
         .mods
         .iter()
@@ -6765,17 +6825,36 @@ fn apply_lobby_code_impl(
             catalog_entry_for(&catalog, &manifest_mod.id).map(|entry| entry.id.clone())
         })
         .collect();
-    let selected_provided_ids = catalog_provided_dependency_ids(&catalog, &selected);
+    let provided = catalog_provided_dependency_ids(&catalog, &selected);
+    if let Some(pin) = selected
+        .iter()
+        .find(|id| provided.contains(&id.to_ascii_lowercase()))
+    {
+        return Err(format!("This code pins {pin} and a bundle that supplies it. Ask the host for a code with one version of each DLL."));
+    }
     validate_authoritative_dependencies(&catalog, &selected)?;
     let included_dependencies = selected_dependencies(&catalog, &selected)?;
-    let http = ProgressHttp::new(http()?, reporter.clone());
-    let root = settings::profiles_root();
+    let mut identities = HashSet::new();
+    for requested in &manifest.mods {
+        let id =
+            catalog_entry_for(&catalog, &requested.id).map_or(&requested.id, |entry| &entry.id);
+        if !identities.insert(id.to_ascii_lowercase()) {
+            return Err(format!("The lobby requests {id} more than once."));
+        }
+    }
+    let http = ProgressHttp::new(client()?, reporter.clone());
     profile_transaction(&root, &id, |stage_root, stage_store| {
         let marker = stage_store
             .profile_dir(&id)
             .map_err(|error| error.to_string())?
             .join(".perfectsync-lobby-source");
         let existing_record = stage_store.load(&id).map_err(|error| error.to_string())?;
+        if existing_record
+            .as_ref()
+            .is_some_and(|old| old.game_instance_id != game_instance_id)
+        {
+            return Err("This lobby profile was reassigned. It will not be overwritten on another installation.".into());
+        }
         match (existing_record.is_some(), read_bounded(&marker, 128)?) {
             (_, Some(existing)) if existing != digest.as_bytes() => {
                 return Err("lobby profile id belongs to a different lobby source".into());
@@ -6784,6 +6863,9 @@ fn apply_lobby_code_impl(
                 return Err("refusing to overwrite a profile with unknown lobby source".into());
             }
             _ => {}
+        }
+        if existing_record.is_some() {
+            ensure_plugins_reviewed(&id)?;
         }
         let map_downloads = download_levelimposter_maps(&http, &manifest.levelimposter_maps)?;
         let mut record = existing_record.unwrap_or(ProfileRecord {
@@ -6819,11 +6901,6 @@ fn apply_lobby_code_impl(
         };
         for manifest_mod in &manifest.mods {
             let entry = catalog_entry_for(&catalog, &manifest_mod.id);
-            if entry
-                .is_some_and(|entry| selected_provided_ids.contains(&entry.id.to_ascii_lowercase()))
-            {
-                continue;
-            }
             let repo = entry
                 .and_then(|entry| entry.repo.clone())
                 .or_else(|| resolver::parse_repo(&manifest_mod.id))
@@ -6873,14 +6950,13 @@ fn apply_lobby_code_impl(
         {
             let repo = resolver::parse_repo(&personal.repo)
                 .ok_or_else(|| format!("invalid personal mod source {}", personal.repo))?;
-            if let Some(installed) = record.mods.iter_mut().find(|installed| {
-                installed.package_id.eq_ignore_ascii_case(&repo)
+            if record.mods.iter().any(|installed| {
+                lobby_pin_takes_priority(&installed.package_id, &repo)
                     || installed
                         .repo
                         .as_deref()
-                        .is_some_and(|source| source.eq_ignore_ascii_case(&repo))
+                        .is_some_and(|source| lobby_pin_takes_priority(source, &repo))
             }) {
-                installed.managed = false;
                 continue;
             }
             let entry = catalog_entry_for(&catalog, &repo);
@@ -6912,6 +6988,11 @@ fn apply_lobby_code_impl(
                     resolved,
                 },
             )?;
+            record
+                .mods
+                .last_mut()
+                .ok_or("Personal addition was not installed.")?
+                .personal = true;
         }
         for local in settings
             .personal_local_mods
@@ -6938,6 +7019,7 @@ fn apply_lobby_code_impl(
         stage_store
             .save(&record)
             .map_err(|error| error.to_string())?;
+        workspace_is_stopped(&id)?;
         atomic_write(&marker, digest.as_bytes())?;
         Ok(record)
     })
@@ -6945,22 +7027,40 @@ fn apply_lobby_code_impl(
 
 // ---------- loader + launch ----------
 
+fn validate_plugin_target(game_path: &str, profile_id: &str) -> Result<(), String> {
+    validate_profile_id(profile_id)?;
+    let profile = store()?
+        .load(profile_id)
+        .map_err(|error| error.to_string())?
+        .ok_or("Profile not found.")?;
+    saved_profile_instance(game_path, &profile)?;
+    Ok(())
+}
+
+fn ensure_plugins_reviewed(profile_id: &str) -> Result<(), String> {
+    if let Some(active) = managed_instance::inspect_profile_workspace(profile_id)? {
+        let extras = loader::unmanaged_plugins(&settings::profiles_root(), profile_id, &active)
+            .map_err(|error| error.to_string())?;
+        if !extras.is_empty() {
+            return Err(format!("Review {} unrecognized plugin(s) in this profile before replacing or starting its game.", extras.len()));
+        }
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn list_unmanaged_plugins(
     game_path: String,
     profile_id: String,
 ) -> Result<Vec<loader::UnmanagedPlugin>, String> {
     blocking(move || {
-        let _guard = lock_mutations()?;
-        validate_profile_id(&profile_id)?;
-        if managed_instance::active_marker(&profile_id)?.is_some() {
+        let _guard = lock_profile_mutation(&profile_id)?;
+        validate_plugin_target(&game_path, &profile_id)?;
+        let Some(game_dir) = managed_instance::inspect_profile_workspace(&profile_id)? else {
             return Ok(Vec::new());
-        }
-        let game_dir = validate_game_target(&game_path, Some(&profile_id))?;
-        with_existing_profile_layout(&settings::profiles_root(), &profile_id, || {
-            loader::unmanaged_plugins(&settings::profiles_root(), &profile_id, &game_dir)
-                .map_err(|error| error.to_string())
-        })
+        };
+        loader::unmanaged_plugins(&settings::profiles_root(), &profile_id, &game_dir)
+            .map_err(|error| error.to_string())
     })
     .await
 }
@@ -6969,23 +7069,22 @@ pub async fn list_unmanaged_plugins(
 pub async fn quarantine_unmanaged_plugins(
     game_path: String,
     profile_id: String,
-    paths: Vec<String>,
+    paths: Vec<loader::UnmanagedPluginSelection>,
 ) -> Result<Vec<loader::UnmanagedPlugin>, String> {
     blocking(move || {
-        let _guard = lock_mutations()?;
-        validate_profile_id(&profile_id)?;
-        let game_dir = validate_game_target(&game_path, Some(&profile_id))?;
-        game_path_is_stopped(&game_dir)?;
+        let _guard = lock_profile_mutation(&profile_id)?;
+        workspace_is_stopped(&profile_id)?;
+        validate_plugin_target(&game_path, &profile_id)?;
+        let game_dir = managed_instance::inspect_profile_workspace(&profile_id)?
+            .ok_or("This profile has no managed plugins to review.")?;
         with_existing_profile_layout(&settings::profiles_root(), &profile_id, || {
-            game_artifact_transaction(&game_dir, || {
-                loader::quarantine_unmanaged_plugins(
-                    &settings::profiles_root(),
-                    &profile_id,
-                    &game_dir,
-                    &paths,
-                )
-                .map_err(|error| error.to_string())
-            })
+            loader::quarantine_unmanaged_plugins(
+                &settings::profiles_root(),
+                &profile_id,
+                &game_dir,
+                &paths,
+            )
+            .map_err(|error| error.to_string())
         })
     })
     .await
@@ -6995,23 +7094,22 @@ pub async fn quarantine_unmanaged_plugins(
 pub async fn delete_unmanaged_plugins(
     game_path: String,
     profile_id: String,
-    paths: Vec<String>,
+    paths: Vec<loader::UnmanagedPluginSelection>,
 ) -> Result<Vec<loader::UnmanagedPlugin>, String> {
     blocking(move || {
-        let _guard = lock_mutations()?;
-        validate_profile_id(&profile_id)?;
-        let game_dir = validate_game_target(&game_path, Some(&profile_id))?;
-        game_path_is_stopped(&game_dir)?;
+        let _guard = lock_profile_mutation(&profile_id)?;
+        workspace_is_stopped(&profile_id)?;
+        validate_plugin_target(&game_path, &profile_id)?;
+        let game_dir = managed_instance::bound_profile_workspace(&profile_id)?
+            .ok_or("This profile has no managed plugins to review.")?;
         with_existing_profile_layout(&settings::profiles_root(), &profile_id, || {
-            game_artifact_transaction(&game_dir, || {
-                loader::delete_unmanaged_plugins(
-                    &settings::profiles_root(),
-                    &profile_id,
-                    &game_dir,
-                    &paths,
-                )
-                .map_err(|error| error.to_string())
-            })
+            loader::delete_unmanaged_plugins(
+                &settings::profiles_root(),
+                &profile_id,
+                &game_dir,
+                &paths,
+            )
+            .map_err(|error| error.to_string())
         })
     })
     .await
@@ -7021,13 +7119,15 @@ pub async fn delete_unmanaged_plugins(
 pub async fn import_unmanaged_plugins(
     game_path: String,
     profile_id: String,
-    paths: Vec<String>,
+    paths: Vec<loader::UnmanagedPluginSelection>,
 ) -> Result<ProfileRecord, String> {
     blocking(move || {
-        let _guard = lock_mutations()?;
-        validate_profile_id(&profile_id)?;
+        let _guard = lock_profile_mutation(&profile_id)?;
+        workspace_is_stopped(&profile_id)?;
+        validate_plugin_target(&game_path, &profile_id)?;
+        let game_dir = managed_instance::bound_profile_workspace(&profile_id)?
+            .ok_or("This profile has no managed plugins to import.")?;
         require_profile_source_for_install(&profile_id)?;
-        let game_dir = validate_game_target(&game_path, Some(&profile_id))?;
         let profiles_root = settings::profiles_root();
         let plugins =
             loader::selected_unmanaged_plugins(&profiles_root, &profile_id, &game_dir, &paths)
@@ -7044,6 +7144,7 @@ pub async fn import_unmanaged_plugins(
                 .map_err(|error| error.to_string())?
                 .ok_or("profile not found")?;
             for plugin in &plugins {
+                loader::verify_unmanaged_plugin(&game_dir, plugin).map_err(|error| error.to_string())?;
                 let source = game_dir
                     .join("BepInEx")
                     .join("plugins")
@@ -7054,6 +7155,9 @@ pub async fn import_unmanaged_plugins(
                     &mut record,
                     &source,
                 )?;
+                if profile::plugin_sha256(stage_root, &profile_id, &plugin.name).map_err(|error| error.to_string())? != plugin.sha256 {
+                    return Err("A selected plugin changed during import. Review its contents again.".into());
+                }
             }
             stage_store
                 .save(&record)
@@ -7084,7 +7188,7 @@ pub async fn ensure_loader(
             .load(&profile_id)
             .map_err(|error| error.to_string())?
             .ok_or("profile not found")?;
-        let instance = profile_game_instance(&game_path, &profile)?;
+        let instance = saved_profile_instance(&game_path, &profile)?;
         if arch_str(instance.arch) != arch {
             return Err("requested loader architecture does not match the game source".into());
         }
@@ -7125,7 +7229,7 @@ pub async fn reinstall_loader(
             .load(&profile_id)
             .map_err(|error| error.to_string())?
             .ok_or("profile not found")?;
-        let instance = profile_game_instance(&game_path, &profile)?;
+        let instance = saved_profile_instance(&game_path, &profile)?;
         if arch_str(instance.arch) != arch {
             return Err("requested loader architecture does not match the game source".into());
         }
@@ -7183,14 +7287,13 @@ pub async fn loader_status(game_path: String, profile_id: String) -> Result<Load
     blocking(move || {
         let _guard = lock_profile_mutation(&profile_id)?;
         validate_profile_id(&profile_id)?;
-        let source = validate_game_target(&game_path, Some(&profile_id))?;
         let root = settings::profiles_root();
         let profile_store = recovered_profile_store(&root)?;
         let profile = profile_store
             .load(&profile_id)
             .map_err(|error| error.to_string())?
             .ok_or_else(|| "profile not found".to_string())?;
-        let instance = profile_game_instance(&game_path, &profile)?;
+        let instance = saved_profile_instance(&game_path, &profile)?;
         let profile_root = profile_store
             .profile_dir(&profile_id)
             .map_err(|error| error.to_string())?;
@@ -7217,25 +7320,26 @@ pub async fn loader_status(game_path: String, profile_id: String) -> Result<Load
             }
             Ok(count)
         };
-        let context = compat::resolve_with_hint(&source, Some(instance.runtime));
+        let source = Path::new(&instance.path);
+        let context = compat::resolve_with_hint(source, Some(instance.runtime));
         let runtime_ready = context.runtime == Runtime::Native
             || context
                 .prefix
                 .as_deref()
                 .is_some_and(compat::has_winhttp_override);
-        let arch = game::exe_arch(&source.join(process::GAME_EXE))
-            .map(arch_str)
-            .ok_or("Among Us executable architecture is unsupported")?;
-        let revision = managed_instance::profile_revision(&profile_root)?;
+        let arch = arch_str(instance.arch);
+        let (revision, material_revision) = managed_instance::profile_revisions(&profile_root)?;
         let workspace = managed_instance::workspace_game_dir(&profile_id)?;
-        let workspace_ready = managed_instance::active_marker(&profile_id)?.is_some_and(|marker| {
-            marker.game_instance_id == instance.id
-                && marker.profile_id == profile_id
-                && marker.profile_revision == revision
-        });
+        let workspace_ready = cached_profile_ready(
+            &instance,
+            &profile,
+            &profile_root,
+            &revision,
+            &material_revision,
+        )?;
         let inspected = workspace_ready.then_some(workspace.as_path());
         Ok(LoaderStatus {
-            game_found: true,
+            game_found: workspace_ready || canonical_game_path(source).is_ok(),
             winhttp: inspected.is_some_and(|game| game.join("winhttp.dll").is_file()),
             preloader: inspected.is_some_and(|game| {
                 game.join("BepInEx")
@@ -7263,6 +7367,7 @@ pub async fn loader_status(game_path: String, profile_id: String) -> Result<Load
 }
 
 fn load_tou_package_bytes(
+    profile_id: &str,
     installed: &InstalledMod,
     arch: &str,
     store: Store,
@@ -7273,8 +7378,17 @@ fn load_tou_package_bytes(
         .as_deref()
         .ok_or("Town of Us profile is missing its exact release asset")?;
     let cache_path = tou_package_cache_path(&installed.version, asset_name);
+    storage::validate_directory_chain(
+        cache_path
+            .parent()
+            .ok_or("Missing Town of Us cache folder.")?,
+    )?;
     if let Some(bytes) = read_bounded(&cache_path, MAX_TOU_PACKAGE_CACHE_BYTES)? {
-        return Ok(bytes);
+        if profile::tou_bundle_matches_archive(&settings::profiles_root(), profile_id, &bytes)
+            .map_err(|error| error.to_string())?
+        {
+            return Ok(bytes);
+        }
     }
     let repo = installed
         .repo
@@ -7299,13 +7413,18 @@ fn load_tou_package_bytes(
             runtime,
         },
     )?;
-    if !resolved.asset_name.eq_ignore_ascii_case(asset_name) {
+    if resolved.asset_name != asset_name {
         return Err(format!(
             "Town of Us {} no longer resolves to the profile's exact asset {}",
             installed.version, asset_name
         ));
     }
     let bytes = download_resolved(&http, &resolved).map_err(|error| error.to_string())?;
+    if !profile::tou_bundle_matches_archive(&settings::profiles_root(), profile_id, &bytes)
+        .map_err(|error| error.to_string())?
+    {
+        return Err("This Town of Us package cannot be verified against the original selection. Choose its exact version and file again before rebuilding.".into());
+    }
     cache_tou_package(&installed.version, asset_name, &bytes)?;
     Ok(bytes)
 }
@@ -7316,42 +7435,72 @@ fn saved_profile_instance(
 ) -> Result<settings::GameInstance, String> {
     let saved = settings::load().map_err(|error| error.to_string())?;
     let instance = selected_profile_instance(&saved, profile.game_instance_id.as_deref())?;
-    let normalize = |path: &str| {
-        path.replace('\\', "/")
-            .trim_end_matches('/')
-            .to_ascii_lowercase()
-    };
-    if normalize(&instance.path) != normalize(game_path) {
+    if Path::new(&instance.path) != Path::new(game_path) {
         return Err("game folder does not match the profile's saved source".into());
     }
     Ok(instance.clone())
 }
 
-fn profile_game_instance(
-    game_path: &str,
+fn cached_profile_ready(
+    instance: &settings::GameInstance,
     profile: &ProfileRecord,
-) -> Result<settings::GameInstance, String> {
-    let canonical = validate_game_target(game_path, Some(&profile.id))?;
-    let saved = settings::load().map_err(|error| error.to_string())?;
-    let instance = selected_profile_instance(&saved, profile.game_instance_id.as_deref())?;
-    if !same_path(Path::new(&instance.path), &canonical) {
-        return Err("game folder does not match the profile's saved source".into());
+    profile_root: &Path,
+    revision: &str,
+    material_revision: &str,
+) -> Result<bool, String> {
+    if managed_instance::cached_active_source(
+        instance,
+        profile.game_build.as_deref(),
+        &profile.id,
+        revision,
+        material_revision,
+        &profile.id,
+    )?
+    .is_none()
+    {
+        return Ok(false);
     }
-    Ok(instance.clone())
-}
-
-fn saved_registered_game_instance(game_path: &str) -> Result<settings::GameInstance, String> {
-    let normalize = |path: &str| {
-        path.replace('\\', "/")
-            .trim_end_matches('/')
-            .to_ascii_lowercase()
+    let active = managed_instance::workspace_game_dir(&profile.id)?;
+    if !loader::profile_plugins_are_current(
+        &settings::profiles_root(),
+        &profile.id,
+        &active,
+        &tou_shadowed_plugin_files(profile),
+    )
+    .map_err(|error| error.to_string())?
+        || !loader::levelimposter_maps_are_current(&active, &profile.levelimposter_maps)
+            .map_err(|error| error.to_string())?
+    {
+        return Ok(false);
+    }
+    if let Some(tou) = profile
+        .mods
+        .iter()
+        .find(|m| m.enabled && is_tou_mira(&m.package_id))
+    {
+        let asset = tou
+            .asset
+            .as_deref()
+            .ok_or("Town of Us profile is missing its exact release asset")?;
+        return loader::tou_package_is_current(&active, &tou_package_key(&tou.version, asset))
+            .map_err(|error| error.to_string());
+    }
+    let preference = managed_instance::loader_preference(profile_root)?;
+    let desired = preference
+        .loader_version
+        .as_deref()
+        .unwrap_or(PINNED_LOADER_VERSION);
+    let doorstop_current = if preference.apply_doorstop_fix {
+        doorstop_fix_is_current(&active, &arch_str(instance.arch))
+    } else {
+        !loader::has_doorstop_patch_marker(&active)
     };
-    settings::load()
+    Ok(loader::managed_tou_package_key(&active)
         .map_err(|error| error.to_string())?
-        .game_instances
-        .into_iter()
-        .find(|instance| normalize(&instance.path) == normalize(game_path))
-        .ok_or_else(|| "game source is not registered".to_string())
+        .is_none()
+        && loader::has_loader(&active)
+        && loader::installed_version(&active).as_deref() == Some(desired)
+        && doorstop_current)
 }
 
 fn cached_loader_pack(
@@ -7406,7 +7555,9 @@ fn prepare_profile_with_guard(
         .ok_or("profile not found")?;
     managed_instance::migrate_direct_source_storage()?;
     let instance = saved_profile_instance(game_path, &profile)?;
-    let source_arch = arch_str(instance.arch).to_string();
+    ensure_plugins_reviewed(profile_id)?;
+    verify_profile_maps(&profile)?;
+    let source_arch = arch_str(instance.arch);
 
     if let Some(reporter) = reporter {
         reporter.stage(
@@ -7434,15 +7585,13 @@ fn prepare_profile_with_guard(
         )?;
     }
     if !force_rebuild
-        && managed_instance::cached_active_source(
+        && cached_profile_ready(
             &instance,
-            profile.game_build.as_deref(),
-            profile_id,
+            &profile,
+            &profile_root,
             &revision,
             &material_revision,
-            profile_id,
         )?
-        .is_some()
     {
         log_perf(
             "prepare_profile_cached_source",
@@ -7475,85 +7624,15 @@ fn prepare_profile_with_guard(
         .transpose()?;
     let shadowed_plugin_files = tou_shadowed_plugin_files(&profile);
     let preference = managed_instance::loader_preference(&profile_root)?;
-    if !force_rebuild {
-        if let Some(marker) = managed_instance::active_marker(profile_id)? {
-            let active = managed_instance::workspace_game_dir(profile_id)?;
-            let prior_workspace_is_valid = managed_instance::active_matches(
-                &source_record,
-                profile_id,
-                &marker.profile_revision,
-                &marker.material_revision,
-                profile_id,
-            )?;
-            let maps_are_current =
-                loader::levelimposter_maps_are_current(&active, &profile.levelimposter_maps)
-                    .unwrap_or(false);
-            let loader_is_current = if let Some(key) = tou_key.as_deref() {
-                loader::tou_package_is_current(&active, key).unwrap_or(false)
-            } else {
-                let desired_version = preference
-                    .loader_version
-                    .as_deref()
-                    .unwrap_or(PINNED_LOADER_VERSION);
-                let doorstop_is_current = if preference.apply_doorstop_fix {
-                    doorstop_fix_is_current(&active, &source_arch)
-                } else {
-                    !loader::has_doorstop_patch_marker(&active)
-                };
-                matches!(loader::managed_tou_package_key(&active), Ok(None))
-                    && loader::has_loader(&active)
-                    && loader::installed_version(&active).as_deref() == Some(desired_version)
-                    && doorstop_is_current
-            };
-            if prior_workspace_is_valid && maps_are_current && loader_is_current {
-                if let Some(reporter) = reporter {
-                    reporter.stage(
-                        "preparing",
-                        format!("Updating the active {} workspace", profile.name),
-                    );
-                }
-                process_guard()?;
-                let delta_result = (|| {
-                    loader::sync_profile_plugins_shadowing(
-                        &profiles_root,
-                        profile_id,
-                        &active,
-                        &shadowed_plugin_files,
-                    )
-                    .map_err(|error| error.to_string())?;
-                    loader::ensure_steam_appid(&active).map_err(|error| error.to_string())?;
-                    loader::write_console_off(&active).map_err(|error| error.to_string())?;
-                    process_guard()?;
-                    managed_instance::refresh_workspace_marker(
-                        &source_record,
-                        profile_id,
-                        &revision,
-                        &material_revision,
-                        profile_id,
-                    )?;
-                    let warning = fs::canonicalize(&instance.path).ok().and_then(|source| {
-                        let context = compat::resolve_with_hint(&source, Some(instance.runtime));
-                        configure_runtime_override(&context).err()
-                    });
-                    Ok::<Option<String>, String>(warning)
-                })();
-                match delta_result {
-                    Ok(warning) => {
-                        log_perf("prepare_profile_delta", started, profile.mods.len(), 0);
-                        return Ok(warning);
-                    }
-                    Err(error) => {
-                        log::warn!(
-                            "active workspace delta failed; falling back to a full rebuild: {error}"
-                        );
-                    }
-                }
-            }
-        }
-    }
     let tou_package = active_tou
         .map(|installed| {
-            load_tou_package_bytes(installed, &source_arch, instance.store, instance.runtime)
+            load_tou_package_bytes(
+                profile_id,
+                installed,
+                &source_arch,
+                instance.store,
+                instance.runtime,
+            )
         })
         .transpose()?;
     let loader_pack = if active_tou.is_none() {
@@ -7584,6 +7663,7 @@ fn prepare_profile_with_guard(
                     .as_deref()
                     .ok_or("Town of Us package key is missing")?,
                 PINNED_LOADER_VERSION,
+                instance.runtime,
             )
             .map_err(|error| error.to_string())?;
         } else {
@@ -7610,6 +7690,13 @@ fn prepare_profile_with_guard(
         .map_err(|error| error.to_string())?;
         loader::sync_levelimposter_maps(&profiles_root, profile_id, &stage)
             .map_err(|error| error.to_string())?;
+        if !loader::levelimposter_maps_are_current(&stage, &profile.levelimposter_maps)
+            .map_err(|error| error.to_string())?
+        {
+            return Err(
+                "The staged map selection changed. Check the LevelImposter files and retry.".into(),
+            );
+        }
         managed_instance::overlay_profile_config(&profile_root, &stage)?;
         loader::ensure_steam_appid(&stage).map_err(|error| error.to_string())?;
         loader::write_console_off(&stage).map_err(|error| error.to_string())?;
@@ -7620,6 +7707,7 @@ fn prepare_profile_with_guard(
                 "Verifying and publishing the isolated workspace",
             );
         }
+        ensure_plugins_reviewed(profile_id)?;
         managed_instance::publish_workspace(
             &stage,
             &source_record,
@@ -7651,7 +7739,12 @@ fn prepare_vanilla(
 ) -> Result<(PathBuf, settings::GameInstance), String> {
     workspace_is_stopped(workspace_id)?;
     managed_instance::migrate_direct_source_storage()?;
-    let instance = saved_registered_game_instance(game_path)?;
+    let profile = store()?
+        .load(workspace_id)
+        .map_err(|error| error.to_string())?
+        .ok_or("Profile not found.")?;
+    let instance = saved_profile_instance(game_path, &profile)?;
+    ensure_plugins_reviewed(workspace_id)?;
     managed_instance::capture_workspace_config(&settings::profiles_root(), workspace_id)?;
     let source = managed_instance::source_for_rebuild(&instance, None)?;
     let revision = sha256_hex(format!("vanilla\\0{}", source.record.fingerprint).as_bytes());
@@ -7659,14 +7752,18 @@ fn prepare_vanilla(
         managed_instance::ensure_source_build_allows_launch(&source)?;
     } else {
         let stage = managed_instance::begin_workspace(&source, workspace_id)?;
-        let result = managed_instance::publish_workspace(
-            &stage,
-            &source,
-            "_vanilla",
-            &revision,
-            &revision,
-            workspace_id,
-        );
+        let result = workspace_is_stopped(workspace_id)
+            .and_then(|_| ensure_plugins_reviewed(workspace_id))
+            .and_then(|_| {
+                managed_instance::publish_workspace(
+                    &stage,
+                    &source,
+                    "_vanilla",
+                    &revision,
+                    &revision,
+                    workspace_id,
+                )
+            });
         if result.is_err() && stage.exists() {
             let _ = managed_instance::discard_workspace(&stage, workspace_id);
         }
@@ -7755,8 +7852,11 @@ fn validated_epic_executable(archive: &[u8]) -> Result<Vec<u8>, String> {
 }
 
 fn sha256_hex(bytes: &[u8]) -> String {
+    encode_sha256(Sha256::digest(bytes).into())
+}
+
+fn encode_sha256(digest: [u8; 32]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let digest = Sha256::digest(bytes);
     let mut encoded = String::with_capacity(64);
     for byte in digest {
         encoded.push(HEX[(byte >> 4) as usize] as char);
@@ -7896,14 +7996,130 @@ fn prepare_epic_auth_stores(
     Ok(())
 }
 
-fn validate_managed_launch_target(game_dir: &Path, workspace_id: &str) -> Result<(), String> {
-    let active = managed_instance::workspace_game_dir(workspace_id)?;
-    if !same_path(game_dir, &active) {
-        return Err("refusing to launch outside the managed profile workspace".into());
+fn validate_session_owner(
+    game_dir: &Path,
+    workspace_id: &str,
+) -> Result<managed_instance::WorkspaceMarker, String> {
+    if managed_instance::workspace_game_dir(workspace_id)? != game_dir {
+        return Err("The game is outside the managed profile workspace.".into());
+    }
+    storage::validate_directory_chain(game_dir)?;
+    let executable = game_dir.join(process::GAME_EXE);
+    match fs::symlink_metadata(&executable) {
+        Ok(metadata) if storage::is_regular_file(&executable, &metadata) => {}
+        Ok(_) => return Err("The managed game executable is a link or an unsafe file.".into()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
     }
     managed_instance::active_marker(workspace_id)?
-        .ok_or("the managed profile workspace has no validated marker")?;
+        .ok_or_else(|| "The managed profile workspace has no validated marker.".into())
+}
+
+fn validate_managed_launch_target(game_dir: &Path, workspace_id: &str) -> Result<(), String> {
+    let marker = validate_session_owner(game_dir, workspace_id)?;
+    let profile = store()?
+        .load(workspace_id)
+        .map_err(|error| error.to_string())?
+        .ok_or("Profile not found.")?;
+    if profile.id != workspace_id
+        || profile.game_instance_id.as_deref() != Some(marker.game_instance_id.as_str())
+    {
+        return Err("The managed game belongs to a different profile or installation. Prepare the profile again.".into());
+    }
+    let saved = settings::load().map_err(|error| error.to_string())?;
+    let instance = selected_profile_instance(&saved, profile.game_instance_id.as_deref())?;
+    if game::exe_arch(&game_dir.join(process::GAME_EXE)) != Some(instance.arch) {
+        return Err("Managed Among Us.exe does not match the selected game architecture.".into());
+    }
     validate_game_dir(game_dir)
+}
+
+fn supervise_game_child(
+    mut child: std::process::Child,
+    game_dir: &Path,
+    direct: bool,
+    timeout: Duration,
+) -> Result<(), String> {
+    let executable = game_dir.join(process::GAME_EXE);
+    let started = Instant::now();
+    let outcome = wait_for_readiness(
+        "Among Us",
+        timeout,
+        Duration::from_secs(1),
+        || {
+            if let Some(status) = child
+                .try_wait()
+                .map_err(|error| format!("Could not check the launcher: {error}"))?
+            {
+                if direct || !status.success() {
+                    return Err(format!("The game launcher exited with {status} before the managed game was ready. Check the store login and loader log, then retry."));
+                }
+            }
+            process::try_has_usable_window(&executable)
+                .map_err(|error| format!("Could not check the managed game: {error}"))
+        },
+        || started.elapsed(),
+        std::thread::sleep,
+    );
+    let error = match outcome {
+        Ok(true) => {
+            #[cfg(not(windows))]
+            std::thread::spawn(move || {
+                if let Err(error) = child.wait() {
+                    log::warn!("Could not reap the game launcher: {error}");
+                }
+            });
+            return Ok(());
+        }
+        Ok(false) => format!("No stable managed game was detected within {}. Check the selected store and runtime, then retry.", crossover_timeout_label(timeout)),
+        Err(error) => error,
+    };
+    let launcher = child.kill().and_then(|()| child.wait());
+    if let Err(cleanup) = launcher {
+        if child.try_wait().ok().flatten().is_none() {
+            return Err(format!(
+                "{error} The launcher may still be running: {cleanup}"
+            ));
+        }
+    }
+    Err(error)
+}
+
+fn launch_runtime_game(
+    specification: &process::LaunchSpec,
+    context: &compat::RuntimeContext,
+    game_dir: &Path,
+    epic: bool,
+) -> Result<(), String> {
+    let launcher = if context.runtime == Runtime::Crossover {
+        crossover_command(specification, epic).and_then(process::spawn_launcher)
+    } else if epic {
+        process::launch_interactive(specification)
+    } else {
+        process::launch(specification)
+    }
+    .map_err(|error| launch_err_msg(context, &error))?;
+    let result = if context.runtime == Runtime::Crossover {
+        supervise_crossover_launch(launcher.child, game_dir, CROSSOVER_GAME_START_TIMEOUT)
+    } else {
+        let timeout = if epic {
+            Duration::from_secs(300)
+        } else {
+            Duration::from_secs(30)
+        };
+        supervise_game_child(
+            launcher.child,
+            game_dir,
+            !epic && context.runtime == Runtime::Native,
+            timeout,
+        )
+    };
+    #[cfg(unix)]
+    if let Err(error) = &result {
+        retain_failed_wrapper(game_dir, launcher.handoff)
+            .map_err(|cleanup| format!("{error} {cleanup}"))?;
+    }
+    result
 }
 
 fn launch_prepared_game(
@@ -7939,31 +8155,31 @@ fn launch_prepared_game(
         prepare_epic_auth_stores(game_dir, &context)?;
         if cfg!(windows) {
             return spawn_launch(workspace_id, || {
-                let helper_pid = process::launch_console_interactive(&starter, game_dir)
-                    .map_err(|error| format!("couldn't run EpicGamesStarter: {error}"))?;
-                crate::console_monitor::wait_for_game_and_submit_enter(
-                    helper_pid,
+                let mut helper = process::launch_console_interactive(&starter, game_dir)
+                    .map_err(|error| format!("Could not run EpicGamesStarter: {error}"))?;
+                if let Err(error) = crate::console_monitor::wait_for_game_and_submit_enter(
+                    &mut helper,
                     game_dir,
                     Duration::from_secs(300),
-                )
-                .map_err(|error| format!("Epic launch failed: {error}"))
+                ) {
+                    let helper_cleanup = helper.kill().and_then(|()| helper.wait());
+                    if let Err(cleanup) = helper_cleanup {
+                        if helper.try_wait().ok().flatten().is_none() {
+                            return Err(format!("Epic launch failed: {error}. The helper may still be running: {cleanup}"));
+                        }
+                    }
+                    return Err(format!("Epic launch failed: {error}. Check the managed game window before retrying."));
+                }
+                Ok(())
             });
         }
         let specification = compat::build_program_spec(&starter, game_dir, &context);
         return spawn_launch(workspace_id, || {
-            if context.runtime == Runtime::Crossover {
-                let launcher = launch_crossover(&specification, true)
-                    .map_err(|error| launch_err_msg(&context, &error))?;
-                supervise_crossover_launch(launcher, game_dir, CROSSOVER_GAME_START_TIMEOUT)
-            } else {
-                process::launch_interactive(&specification)
-                    .map(|_| ())
-                    .map_err(|error| launch_err_msg(&context, &error))
-            }
+            launch_runtime_game(&specification, &context, game_dir, true)
         });
     }
     if store == Store::Msstore {
-        if !game::is_writable_game_dir(game_dir) {
+        if !game::probe_managed_workspace(game_dir) {
             return Err(
                 "Microsoft Store/Game Pass installs must use a writable managed workspace.".into(),
             );
@@ -7976,20 +8192,17 @@ fn launch_prepared_game(
         }
     }
     let specification = compat::build_launch_spec(game_dir, &context);
-    if context.runtime == Runtime::Crossover {
-        return spawn_launch(workspace_id, || {
-            if store == Store::Steam && context.host == compat::HostPlatform::Macos {
-                ensure_crossover_steam_ready(Path::new(&instance.path), &context)?;
-            }
-            let launcher = launch_crossover(&specification, false)
-                .map_err(|error| launch_err_msg(&context, &error))?;
-            supervise_crossover_launch(launcher, game_dir, CROSSOVER_GAME_START_TIMEOUT)
-        });
+    if let Some(error) = &specification.error {
+        return Err(error.clone());
     }
     spawn_launch(workspace_id, || {
-        process::launch(&specification)
-            .map(|_| ())
-            .map_err(|error| launch_err_msg(&context, &error))
+        if store == Store::Steam
+            && context.runtime == Runtime::Crossover
+            && context.host == compat::HostPlatform::Macos
+        {
+            ensure_crossover_steam_ready(Path::new(&instance.path), &context)?;
+        }
+        launch_runtime_game(&specification, &context, game_dir, false)
     })
 }
 
@@ -8000,7 +8213,7 @@ pub async fn launch_profile(
     on_progress: Channel<OperationProgress>,
 ) -> Result<Option<String>, String> {
     blocking(move || {
-        let _guard = lock_profile_mutation(&profile_id)?;
+        let _guard = try_lock_session(&profile_id)?;
         let reporter = ProgressReporter::new(on_progress);
         if let Some(guidance) =
             prepare_profile(&game_path, &profile_id, Some(&reporter), false)?
@@ -8042,7 +8255,7 @@ pub async fn launch_vanilla(
     on_progress: Channel<OperationProgress>,
 ) -> Result<(), String> {
     blocking(move || {
-        let _guard = lock_profile_mutation(&profile_id)?;
+        let _guard = try_lock_session(&profile_id)?;
         let reporter = ProgressReporter::new(on_progress);
         validate_profile_id(&profile_id)?;
         reporter.stage(
@@ -8078,6 +8291,24 @@ pub struct SaveBackupInfo {
     pub created_at: u64,
     pub files: usize,
     pub bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
+}
+
+impl SaveBackupInfo {
+    fn verify(&self, path: &Path) -> Result<(), String> {
+        let (files, bytes, digest) = storage::save_tree_digest(path)?;
+        if self.files != files
+            || self.bytes != bytes
+            || self
+                .sha256
+                .as_ref()
+                .is_some_and(|expected| *expected != digest)
+        {
+            return Err("The save backup changed or is incomplete. Choose another backup. Current saves have not been replaced.".into());
+        }
+        Ok(())
+    }
 }
 
 fn unix_millis() -> Result<u64, String> {
@@ -8106,6 +8337,7 @@ fn save_backups_root() -> PathBuf {
 
 fn create_save_backup_impl() -> Result<SaveBackupInfo, String> {
     let source = innersloth_save_dir()?;
+    storage::validate_directory_chain(&source)?;
     let metadata = fs::symlink_metadata(&source).map_err(|error| {
         format!(
             "Among Us save data was not found at {}: {error}",
@@ -8121,20 +8353,24 @@ fn create_save_backup_impl() -> Result<SaveBackupInfo, String> {
         TEMP_COUNTER.fetch_add(1, Ordering::Relaxed)
     );
     let root = save_backups_root();
+    storage::validate_directory_chain(&root)?;
     fs::create_dir_all(&root).map_err(|error| error.to_string())?;
     let destination = root.join(&id);
     let stage = root.join(format!(".stage-{id}"));
+    let (files, bytes, digest) = storage::save_tree_digest(&source)?;
+    let info = SaveBackupInfo {
+        id,
+        created_at,
+        files,
+        bytes,
+        sha256: Some(digest),
+    };
+    fs::create_dir(&stage).map_err(|error| error.to_string())?;
     let result = (|| {
-        fs::create_dir(&stage).map_err(|error| error.to_string())?;
-        let mut files = 0;
-        let mut bytes = 0;
-        copy_game_tree(&source, &stage.join("data"), &mut files, &mut bytes)?;
-        let info = SaveBackupInfo {
-            id: id.clone(),
-            created_at,
-            files,
-            bytes,
-        };
+        let data = stage.join("data");
+        copy_game_tree(&source, &data, &mut 0, &mut 0)?;
+        info.verify(&data)?;
+        info.verify(&source)?;
         let manifest = serde_json::to_vec_pretty(&info).map_err(|error| error.to_string())?;
         atomic_write(&stage.join("manifest.json"), &manifest)?;
         fs::rename(&stage, &destination).map_err(|error| error.to_string())?;
@@ -8150,6 +8386,7 @@ fn create_save_backup_impl() -> Result<SaveBackupInfo, String> {
 pub async fn backup_save_data() -> Result<SaveBackupInfo, String> {
     blocking(move || {
         let _guard = lock_mutations()?;
+        let _profiles = lock_all_profile_mutations()?;
         all_games_are_stopped()?;
         let backup = create_save_backup_impl()?;
         if let Err(error) = prune_save_backups() {
@@ -8169,11 +8406,22 @@ fn prune_save_backups() -> Result<(), String> {
     backups.sort_by_key(|backup| backup.created_at);
     let excess = backups.len().saturating_sub(25);
     for backup in backups.into_iter().take(excess) {
-        let path = root.join(backup.id);
+        if backup.sha256.is_none() {
+            continue;
+        }
+        let path = root.join(&backup.id);
         let metadata = fs::symlink_metadata(&path).map_err(|error| error.to_string())?;
         if is_reparse(&metadata) || !metadata.is_dir() {
             return Err("A save-backup path is not a safe regular directory.".into());
         }
+        let entries = fs::read_dir(&path).map_err(|error| error.to_string())?;
+        for entry in entries {
+            let name = entry.map_err(|error| error.to_string())?.file_name();
+            if name != "data" && name != "manifest.json" {
+                return Err("A save backup contains unrelated files. Keeping the folder.".into());
+            }
+        }
+        backup.verify(&path.join("data"))?;
         fs::remove_dir_all(path).map_err(|error| error.to_string())?;
     }
     Ok(())
@@ -8181,6 +8429,7 @@ fn prune_save_backups() -> Result<(), String> {
 
 fn list_save_backups_impl() -> Result<Vec<SaveBackupInfo>, String> {
     let root = save_backups_root();
+    storage::validate_directory_chain(&root)?;
     let entries = match fs::read_dir(&root) {
         Ok(entries) => entries,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
@@ -8198,7 +8447,11 @@ fn list_save_backups_impl() -> Result<Vec<SaveBackupInfo>, String> {
         };
         let info: SaveBackupInfo =
             serde_json::from_slice(&bytes).map_err(|error| error.to_string())?;
-        if info.id == entry.file_name().to_string_lossy() {
+        if info.id == entry.file_name().to_string_lossy()
+            && info.id.split_once('-').is_some_and(|(stamp, counter)| {
+                stamp.parse::<u64>() == Ok(info.created_at) && counter.parse::<u64>().is_ok()
+            })
+        {
             backups.push(info);
         }
     }
@@ -8215,71 +8468,83 @@ pub async fn list_save_backups() -> Result<Vec<SaveBackupInfo>, String> {
 pub async fn restore_save_data(backup_id: String) -> Result<SaveBackupInfo, String> {
     blocking(move || {
         let _guard = lock_mutations()?;
+        let _profiles = lock_all_profile_mutations()?;
         all_games_are_stopped()?;
-        if backup_id.is_empty()
-            || backup_id.len() > 64
-            || !backup_id
-                .chars()
-                .all(|character| character.is_ascii_digit() || character == '-')
-        {
-            return Err("Invalid save backup id.".into());
-        }
-        let backup = list_save_backups_impl()?
-            .into_iter()
-            .find(|backup| backup.id == backup_id)
-            .ok_or("Save backup was not found.")?;
-        let backup_data = save_backups_root().join(&backup.id).join("data");
-        let backup_metadata =
-            fs::symlink_metadata(&backup_data).map_err(|error| error.to_string())?;
-        if is_reparse(&backup_metadata) || !backup_metadata.is_dir() {
-            return Err("Save backup data is not a safe regular directory.".into());
-        }
-
-        let target = innersloth_save_dir()?;
-        let parent = target
-            .parent()
-            .ok_or("Among Us save-data folder has no parent directory.")?;
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-        let safety_backup = if target.is_dir() {
-            Some(create_save_backup_impl()?)
-        } else {
-            None
-        };
-        let stage = unique_sibling(&target, "restore")?;
-        let rollback = unique_sibling(&target, "rollback")?;
-        let mut files = 0;
-        let mut bytes = 0;
-        if let Err(error) = copy_game_tree(&backup_data, &stage, &mut files, &mut bytes) {
-            let _ = fs::remove_dir_all(&stage);
-            return Err(error);
-        }
-        let had_target = target.exists();
-        if had_target {
-            let metadata = fs::symlink_metadata(&target).map_err(|error| error.to_string())?;
-            if is_reparse(&metadata) || !metadata.is_dir() {
-                let _ = fs::remove_dir_all(&stage);
-                return Err("Current save data is not a safe regular directory.".into());
-            }
-            fs::rename(&target, &rollback).map_err(|error| error.to_string())?;
-        }
-        if let Err(error) = fs::rename(&stage, &target) {
-            if had_target {
-                let _ = fs::rename(&rollback, &target);
-            }
-            let _ = fs::remove_dir_all(&stage);
-            return Err(format!("Could not publish restored save data: {error}"));
-        }
-        if had_target {
-            if let Err(error) = fs::remove_dir_all(&rollback) {
-                log::warn!("restored save data but could not remove rollback folder: {error}");
-            }
-        }
-        if let Err(error) = prune_save_backups() {
-            log::warn!("restored save data but could not prune old backups: {error}");
-        }
-        Ok(safety_backup.unwrap_or(backup))
+        restore_save_backup(&backup_id)
     })
     .await
+}
+
+fn restore_save_backup(backup_id: &str) -> Result<SaveBackupInfo, String> {
+    if backup_id.is_empty()
+        || backup_id.len() > 64
+        || !backup_id
+            .chars()
+            .all(|character| character.is_ascii_digit() || character == '-')
+    {
+        return Err("Invalid save backup id.".into());
+    }
+    let backup = list_save_backups_impl()?
+        .into_iter()
+        .find(|backup| backup.id == backup_id)
+        .ok_or("Save backup was not found.")?;
+    let backup_data = save_backups_root().join(&backup.id).join("data");
+    backup.verify(&backup_data)?;
+    let target = innersloth_save_dir()?;
+    storage::validate_directory_chain(&target)?;
+    let parent = target
+        .parent()
+        .ok_or("Among Us save-data folder has no parent directory.")?;
+    fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    let safety_backup = if target.is_dir() {
+        Some(create_save_backup_impl()?)
+    } else {
+        None
+    };
+    let stage = unique_sibling(&target, "restore")?;
+    let rollback = unique_sibling(&target, "rollback")?;
+    let mut files = 0;
+    let mut bytes = 0;
+    if let Err(error) = copy_game_tree(&backup_data, &stage, &mut files, &mut bytes) {
+        let _ = fs::remove_dir_all(&stage);
+        return Err(error);
+    }
+    let publish = (|| {
+        backup.verify(&stage)?;
+        backup.verify(&backup_data)?;
+        all_games_are_stopped()?;
+        if let Some(current) = safety_backup.as_ref() {
+            current.verify(&target)?;
+            fs::rename(&target, &rollback).map_err(|error| {
+                format!("Could not move the current saves. Close the game and retry: {error}")
+            })?;
+        }
+        if let Err(error) = fs::rename(&stage, &target) {
+            if safety_backup.is_some() {
+                fs::rename(&rollback, &target).map_err(|failure| format!("Save restore failed ({error}). The original saves were retained at {} because rollback failed: {failure}", rollback.display()))?;
+            }
+            return Err(format!("Could not publish restored save data: {error}"));
+        }
+        Ok::<(), String>(())
+    })();
+    if let Err(error) = publish {
+        if backup.verify(&stage).is_ok() {
+            fs::remove_dir_all(&stage)
+                .map_err(|cleanup| format!("{error} Could not remove staging: {cleanup}"))?;
+        }
+        return Err(error);
+    }
+    if let Some(current) = &safety_backup {
+        if current.verify(&rollback).is_ok() {
+            if let Err(error) = fs::remove_dir_all(&rollback) {
+                log::warn!("Restored save data but retained its backup: {error}");
+            }
+        }
+    }
+    if let Err(error) = prune_save_backups() {
+        log::warn!("restored save data but could not prune old backups: {error}");
+    }
+    Ok(safety_backup.unwrap_or(backup))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -8358,6 +8623,7 @@ fn redact_sensitive(mut text: String, saved: &Settings) -> String {
         .game_instances
         .iter()
         .map(|instance| instance.path.as_str())
+        .chain(saved.storage_path.as_deref())
         .chain(
             saved
                 .personal_local_mods
@@ -8372,8 +8638,9 @@ fn redact_sensitive(mut text: String, saved: &Settings) -> String {
     redact_user_paths_and_tokens(text)
 }
 
-fn recent_log_errors(game_dir: &Path, saved: &Settings) -> Result<Vec<String>, String> {
+fn recent_log_errors(game_dir: &Path) -> Result<Vec<String>, String> {
     const MAX_LOG_TAIL: u64 = 2 * 1024 * 1024;
+    storage::validate_directory_chain(&game_dir.join("BepInEx"))?;
     let path = game_dir.join("BepInEx").join("LogOutput.log");
     let metadata = match fs::symlink_metadata(&path) {
         Ok(metadata) => metadata,
@@ -8389,21 +8656,32 @@ fn recent_log_errors(game_dir: &Path, saved: &Settings) -> Result<Vec<String>, S
             .map_err(|error| error.to_string())?;
     }
     let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
+    file.take(MAX_LOG_TAIL)
+        .read_to_end(&mut bytes)
         .map_err(|error| error.to_string())?;
-    let text = String::from_utf8_lossy(&bytes);
-    let mut errors: Vec<String> = text
+    let errors = String::from_utf8_lossy(&bytes)
         .lines()
         .filter(|line| {
             let folded = line.to_ascii_lowercase();
             folded.contains("[error") || folded.contains("exception")
         })
-        .map(|line| redact_sensitive(line.trim().to_string(), saved))
-        .collect();
-    if errors.len() > 50 {
-        errors.drain(..errors.len() - 50);
+        .count();
+    if errors == 0 {
+        return Ok(Vec::new());
     }
-    Ok(errors)
+    Ok(vec![format!(
+        "{errors} error or exception lines in the last 2 MiB. Log text was not included."
+    )])
+}
+
+fn diagnostic_version(version: &str) -> Option<&str> {
+    (version.len() <= 48
+        && version.bytes().any(|b| b.is_ascii_digit())
+        && version
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+        && !SUPPORT_TOKEN_PATTERN.is_match(version))
+    .then_some(version)
 }
 
 fn diagnostics_report_impl(profile_id: Option<&str>) -> Result<DiagnosticsReport, String> {
@@ -8425,7 +8703,7 @@ fn diagnostics_report_impl(profile_id: Option<&str>) -> Result<DiagnosticsReport
                 .iter()
                 .find(|instance| instance.id == id)
         }),
-        None => saved.game_instances.first(),
+        None => None,
     };
     let mut warnings = Vec::new();
     let mut loader_status = None;
@@ -8450,7 +8728,8 @@ fn diagnostics_report_impl(profile_id: Option<&str>) -> Result<DiagnosticsReport
                     if let Some(workspace) = workspace_dir.as_ref() {
                         loader_status = Some(DiagnosticLoader {
                             current: loader::has_loader(workspace),
-                            installed_version: loader::installed_version(workspace),
+                            installed_version: loader::installed_version(workspace)
+                                .filter(|value| diagnostic_version(value).is_some()),
                             winhttp: workspace.join("winhttp.dll").is_file(),
                             preloader: workspace
                                 .join("BepInEx")
@@ -8465,7 +8744,7 @@ fn diagnostics_report_impl(profile_id: Option<&str>) -> Result<DiagnosticsReport
                                 &workspace.join("BepInEx").join("plugins"),
                             )?,
                         });
-                        log_errors = recent_log_errors(workspace, &saved)?;
+                        log_errors = recent_log_errors(workspace)?;
                     } else {
                         warnings.push(
                             "This profile's isolated workspace has not been prepared.".to_string(),
@@ -8473,7 +8752,7 @@ fn diagnostics_report_impl(profile_id: Option<&str>) -> Result<DiagnosticsReport
                     }
                 }
                 Some(DiagnosticGame {
-                    name: instance.name.clone(),
+                    name: "Selected installation".into(),
                     store: instance.store,
                     arch: instance.arch,
                     runtime: instance.runtime,
@@ -8481,8 +8760,8 @@ fn diagnostics_report_impl(profile_id: Option<&str>) -> Result<DiagnosticsReport
                     writable,
                 })
             }
-            Err(error) => {
-                warnings.push(error);
+            Err(_) => {
+                warnings.push("The original game is unavailable or changed. A verified local copy may still be usable.".into());
                 None
             }
         }
@@ -8497,13 +8776,20 @@ fn diagnostics_report_impl(profile_id: Option<&str>) -> Result<DiagnosticsReport
             );
         }
     }
-    let game_running = match process::try_is_running() {
-        Ok(running) => Some(running),
-        Err(error) => {
-            warnings.push(format!("Could not check the Among Us process: {error}"));
+    let game_running = match profile_id.map(game_session).transpose() {
+        Ok(Some(GameSession::Running)) => Some(true),
+        Ok(Some(GameSession::Stopped)) => Some(false),
+        Ok(Some(GameSession::Starting)) => {
+            warnings.push("Startup still in progress.".into());
+            None
+        }
+        Ok(None) => None,
+        Err(_) => {
+            warnings.push("Could not verify this profile's game process.".into());
             None
         }
     };
+    let bundled = bundled_catalog();
     let assets = profile
         .as_ref()
         .map(|profile| {
@@ -8511,9 +8797,14 @@ fn diagnostics_report_impl(profile_id: Option<&str>) -> Result<DiagnosticsReport
                 .mods
                 .iter()
                 .map(|asset| DiagnosticAsset {
-                    name: asset.name.clone(),
-                    version: asset.version.clone(),
-                    file: asset.file.clone(),
+                    name: bundled
+                        .get(&asset.package_id)
+                        .map(|entry| entry.name.clone())
+                        .unwrap_or_else(|| "Private addition".into()),
+                    version: diagnostic_version(&asset.version)
+                        .unwrap_or("private")
+                        .into(),
+                    file: None,
                     enabled: asset.enabled,
                     source: asset.source,
                 })
@@ -8523,7 +8814,7 @@ fn diagnostics_report_impl(profile_id: Option<&str>) -> Result<DiagnosticsReport
     Ok(DiagnosticsReport {
         generated_at: unix_millis()?,
         app_version: env!("CARGO_PKG_VERSION").to_string(),
-        profile_name: profile.as_ref().map(|profile| profile.name.clone()),
+        profile_name: profile.as_ref().map(|_| "Selected profile".into()),
         game: game_status,
         loader: loader_status,
         assets,
@@ -8551,90 +8842,30 @@ fn remove_regular_file_if_present(path: &Path) -> Result<(), String> {
 }
 
 fn refresh_bepinex_support_log(log_dir: &Path, profile_id: Option<&str>) -> Result<(), String> {
-    let destination = log_dir.join("bepinex.log");
-    let status_path = log_dir.join("bepinex-status.txt");
-    let source = match profile_id {
-        Some(profile_id) => {
-            validate_profile_id(profile_id)?;
-            managed_instance::workspace_game_dir(profile_id)?
-                .join("BepInEx")
-                .join("LogOutput.log")
-        }
-        None => {
-            remove_regular_file_if_present(&destination)?;
-            return atomic_write(
-                &status_path,
-                b"No profile was selected when this support snapshot was created.\n",
-            );
-        }
+    remove_regular_file_if_present(&log_dir.join("bepinex.log"))?;
+    let status = if profile_id.is_some() {
+        "Raw BepInEx logs are private. Diagnostics include counts only. Review any separate log export before sharing."
+    } else {
+        "No profile was selected when this support snapshot was created."
     };
-    let metadata = match fs::symlink_metadata(&source) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            remove_regular_file_if_present(&destination)?;
-            return atomic_write(
-                &status_path,
-                b"BepInEx LogOutput.log is not available yet. Launch the profile before collecting logs.\n",
-            );
-        }
-        Err(error) => return Err(error.to_string()),
-    };
-    if is_reparse(&metadata) || !metadata.is_file() || metadata.len() == 0 {
-        remove_regular_file_if_present(&destination)?;
-        return atomic_write(
-            &status_path,
-            b"BepInEx LogOutput.log is not a usable regular file.\n",
-        );
-    }
-    if metadata.len() > MAX_ERROR_LOG_BYTES {
-        remove_regular_file_if_present(&destination)?;
-        return atomic_write(
-            &status_path,
-            b"BepInEx LogOutput.log exceeds the 256 MiB support-log limit.\n",
-        );
-    }
-    copy_error_log(&source, &destination, metadata.len())?;
-    remove_regular_file_if_present(&status_path)
+    atomic_write(&log_dir.join("bepinex-status.txt"), status.as_bytes())
 }
 
-fn redacted_settings_value(saved: &Settings) -> Result<serde_json::Value, String> {
-    let mut redacted = serde_json::to_value(saved).map_err(|error| error.to_string())?;
-    if let Some(instances) = redacted
-        .get_mut("gameInstances")
-        .and_then(serde_json::Value::as_array_mut)
-    {
-        for instance in instances {
-            if let Some(object) = instance.as_object_mut() {
-                object.insert(
-                    "path".to_string(),
-                    serde_json::Value::String("<redacted-game-path>".to_string()),
-                );
-            }
-        }
-    }
-    if let Some(locals) = redacted
-        .get_mut("personalLocalMods")
-        .and_then(serde_json::Value::as_array_mut)
-    {
-        for local in locals {
-            if let Some(object) = local.as_object_mut() {
-                object.insert(
-                    "path".to_string(),
-                    serde_json::Value::String("<redacted-local-mod-path>".to_string()),
-                );
-            }
-        }
-    }
-    if redacted
-        .get("storagePath")
-        .is_some_and(|value| !value.is_null())
-    {
-        redacted["storagePath"] = serde_json::Value::String("<redacted-storage-path>".to_string());
-    }
-    Ok(redacted)
+fn redacted_settings_value(saved: &Settings) -> serde_json::Value {
+    serde_json::json!({
+        "gameInstances": saved.game_instances.iter().map(|instance| serde_json::json!({
+            "store": instance.store, "runtime": instance.runtime, "arch": instance.arch,
+        })).collect::<Vec<_>>(),
+        "personalModCount": saved.personal_mods.len(),
+        "localModCount": saved.personal_local_mods.len(),
+        "setupComplete": saved.setup_complete,
+        "supportLogging": saved.support_logging,
+        "storagePath": saved.storage_path.as_ref().map(|_| "<redacted-storage-path>"),
+    })
 }
 
 fn refresh_support_artifacts(log_dir: &Path, profile_id: Option<&str>) -> Result<(), String> {
+    storage::validate_directory_chain(log_dir)?;
     fs::create_dir_all(log_dir).map_err(|error| error.to_string())?;
     let metadata = fs::symlink_metadata(log_dir).map_err(|error| error.to_string())?;
     if is_reparse(&metadata) || !metadata.is_dir() {
@@ -8642,35 +8873,19 @@ fn refresh_support_artifacts(log_dir: &Path, profile_id: Option<&str>) -> Result
     }
     let diagnostics = match diagnostics_report_impl(profile_id) {
         Ok(report) => serde_json::to_vec_pretty(&report).map_err(|error| error.to_string())?,
-        Err(error) => serde_json::to_vec_pretty(&serde_json::json!({
+        Err(_) => serde_json::to_vec_pretty(&serde_json::json!({
             "generatedAt": unix_millis()?,
             "appVersion": env!("CARGO_PKG_VERSION"),
-            "error": redact_crossover_text(support_log_message(error)),
+            "error": "The profile could not be inspected. Check storage and profile settings.",
         }))
         .map_err(|error| error.to_string())?,
     };
     atomic_write(&log_dir.join("diagnostics.json"), &diagnostics)?;
     let saved = settings::load().map_err(|error| error.to_string())?;
-    let redacted_settings = serde_json::to_vec_pretty(&redacted_settings_value(&saved)?)
+    let redacted_settings = serde_json::to_vec_pretty(&redacted_settings_value(&saved))
         .map_err(|error| error.to_string())?;
     atomic_write(&log_dir.join("settings-redacted.json"), &redacted_settings)?;
-    let profile_path = log_dir.join("profile.json");
-    match profile_id {
-        Some(profile_id) => {
-            validate_profile_id(profile_id)?;
-            match recovered_profile_store(&settings::profiles_root())?
-                .load(profile_id)
-                .map_err(|error| error.to_string())?
-            {
-                Some(profile) => atomic_write(
-                    &profile_path,
-                    &serde_json::to_vec_pretty(&profile).map_err(|error| error.to_string())?,
-                )?,
-                None => remove_regular_file_if_present(&profile_path)?,
-            }
-        }
-        None => remove_regular_file_if_present(&profile_path)?,
-    }
+    remove_regular_file_if_present(&log_dir.join("profile.json"))?;
     refresh_bepinex_support_log(log_dir, profile_id)
 }
 
@@ -8707,11 +8922,7 @@ pub async fn open_support_logs(
         .map_err(|error| format!("Could not locate the support logs folder: {error}"))?;
     blocking(move || {
         refresh_support_artifacts(&log_dir, profile_id.as_deref())?;
-        log::info!(
-            target: "perfect_sync::support",
-            "Support snapshot refreshed; profile={}",
-            profile_id.as_deref().unwrap_or("none")
-        );
+        log::info!(target: "perfect_sync::support", "Support snapshot refreshed");
         open_directory(&log_dir)?;
         Ok(log_dir.to_string_lossy().into_owned())
     })
@@ -8735,13 +8946,8 @@ pub async fn export_support_bundle(
         }
         let report = diagnostics_report_impl(profile_id.as_deref())?;
         let saved = settings::load().map_err(|error| error.to_string())?;
-        let redacted_settings = redacted_settings_value(&saved)?;
-        let profile = match profile_id.as_deref() {
-            Some(profile_id) => recovered_profile_store(&settings::profiles_root())?
-                .load(profile_id)
-                .map_err(|error| error.to_string())?,
-            None => None,
-        };
+        check_export_destination(&path)?;
+        let redacted_settings = redacted_settings_value(&saved);
         let temporary = unique_sibling(&path, "support")?;
         let result = (|| {
             let output = OpenOptions::new()
@@ -8767,16 +8973,6 @@ pub async fn export_support_bundle(
                         .map_err(|error| error.to_string())?,
                 )
                 .map_err(|error| error.to_string())?;
-            if let Some(profile) = profile {
-                archive
-                    .start_file("profile.json", options)
-                    .map_err(|error| error.to_string())?;
-                archive
-                    .write_all(
-                        &serde_json::to_vec_pretty(&profile).map_err(|error| error.to_string())?,
-                    )
-                    .map_err(|error| error.to_string())?;
-            }
             let output = archive.finish().map_err(|error| error.to_string())?;
             output.sync_all().map_err(|error| error.to_string())?;
             atomic_replace_file(&temporary, &path).map_err(|error| error.to_string())
@@ -8815,7 +9011,9 @@ mod tests {
     #[test]
     fn crossover_steam_preflight_uses_the_same_bottle_without_applaunch() {
         let temp = tempfile::tempdir().unwrap();
-        let prefix = temp.path().join("CrossOver/Bottles/AU");
+        let prefix = fs::canonicalize(temp.path())
+            .unwrap()
+            .join("CrossOver/Bottles/AU");
         let steam_root = prefix.join("drive_c/Program Files (x86)/Steam");
         let source_game_dir = steam_root.join("steamapps/common/Among Us");
         fs::create_dir_all(&source_game_dir).unwrap();
@@ -8910,6 +9108,35 @@ mod tests {
     }
 
     #[test]
+    fn diagnostic_counts_and_manual_log_exports_never_expose_credentials() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        fs::create_dir(root.join("BepInEx")).unwrap();
+        let log = root.join("BepInEx/LogOutput.log");
+        let private = "[Error] Authorization: Bearer example-secret\nException /Users/Private/Steam\nhelper --password private-value\nrefresh_token=synthetic_private_value\nid_token=secret-id\napi_key=secret-api\n/custom/personal/directory\n[Error] local failure\n";
+        fs::write(&log, private).unwrap();
+        let counts = recent_log_errors(&root).unwrap();
+        assert!(counts[0].starts_with("3 error"));
+        assert!(!counts[0].contains("local failure"));
+        let export = root.join("error.log");
+        copy_error_log(&log, &export, private.len() as u64).unwrap();
+        let filtered = fs::read_to_string(export).unwrap();
+        assert!(filtered.contains("local failure"));
+        for secret in [
+            "example-secret",
+            "Private/Steam",
+            "private-value",
+            "synthetic_private_value",
+            "secret-id",
+            "secret-api",
+            "/custom/personal",
+        ] {
+            assert!(!filtered.contains(secret));
+            assert!(!support_log_message(private.to_string()).contains(secret));
+        }
+    }
+
+    #[test]
     fn support_snapshot_explains_missing_profile_log() {
         let temp = tempfile::tempdir().unwrap();
 
@@ -8941,7 +9168,7 @@ mod tests {
             ..Settings::default()
         };
 
-        let redacted = redacted_settings_value(&settings).unwrap();
+        let redacted = redacted_settings_value(&settings);
 
         assert_eq!(redacted["storagePath"], "<redacted-storage-path>");
         assert_eq!(redacted["supportLogging"], true);
@@ -9311,6 +9538,10 @@ mod tests {
         assert_eq!(installed.mods[0].source, ModSource::File);
         assert_eq!(installed.mods[0].file.as_deref(), Some("CustomRoles.dll"));
         assert_eq!(
+            installed.mods[0].plugin_sha256,
+            Some(sha256_hex(b"local-dll"))
+        );
+        assert_eq!(
             fs::read(
                 profiles_root
                     .join(profile_id)
@@ -9332,10 +9563,168 @@ mod tests {
     }
 
     #[test]
-    fn lobby_digest_is_collision_resistant_and_stable() {
-        assert_eq!(lobby_digest("abc"), lobby_digest("abc"));
-        assert_ne!(lobby_digest("abc"), lobby_digest("abd"));
-        assert_eq!(lobby_digest("anything").len(), 64);
+    fn lobby_identity_is_stable_and_bound_to_the_selected_installation() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("profiles");
+        let id = |code, game| lobby_profile_id(&root, code, "speedrun", game).unwrap().0;
+        let steam = id("abc", "steam");
+        assert_eq!(steam, id("abc", "steam"));
+        assert_ne!(steam, id("abc", "epic"));
+        assert_ne!(steam, id("abd", "steam"));
+        validate_profile_id(&steam).unwrap();
+    }
+
+    #[test]
+    fn replacing_a_personal_release_keeps_its_bytes_private_after_restart() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("profiles");
+        let id = "personal";
+        let catalog = bundled_catalog();
+        let mut record = ProfileRecord {
+            id: id.into(),
+            name: "Private".into(),
+            crew_color: "#fff".into(),
+            game_build: None,
+            game_instance_id: None,
+            mods: Vec::new(),
+            levelimposter_maps: Vec::new(),
+        };
+        let store = ProfileStore::new(&root);
+        store.save(&record).unwrap();
+        for (tag, bytes) in [("v1", b"past"), ("v2", b"good")] {
+            let http = DownloadHttp(bytes);
+            let ctx = InstallContext {
+                stage_root: &root,
+                profile_id: id,
+                http: &http,
+                catalog: &catalog,
+                arch: "x86",
+                store: Store::Steam,
+                runtime: Runtime::Native,
+            };
+            let mut resolved = resolved_download(4, None);
+            resolved.version = tag.into();
+            install_record(
+                &ctx,
+                &mut record,
+                InstallRequest {
+                    package_id: "Private/Player".into(),
+                    name: "Device only".into(),
+                    repo: "Private/Player".into(),
+                    tags: Vec::new(),
+                    managed: false,
+                    resolved,
+                },
+            )
+            .unwrap();
+            if tag == "v1" {
+                record.mods[0].personal = true;
+            }
+            store.save(&record).unwrap();
+            record = store.load(id).unwrap().unwrap();
+        }
+        assert_eq!(record.mods[0].version, "v2");
+        assert_eq!(record.mods[0].plugin_sha256, Some(sha256_hex(b"good")));
+        assert!(profile::to_manifest(&record).mods.is_empty());
+    }
+
+    #[test]
+    fn alternative_files_and_overridden_dependency_pins_require_review() {
+        let catalog = bundled_catalog();
+        let rules = &catalog.get("NuclearPowered/Reactor").unwrap().asset_rules;
+        let mut other = resolved_download(4, None);
+        other.asset_name = "Other.dll".into();
+        assert!(automatic_asset(other, rules).is_err());
+        let manifest = perfect_sync_core::types::LobbyManifest {
+            v: 1,
+            name: None,
+            platform: None,
+            game_build: None,
+            loader: None,
+            levelimposter_maps: Vec::new(),
+            mods: vec![
+                perfect_sync_core::types::ManifestMod {
+                    id: "TheOtherRolesAU/TheOtherRoles".into(),
+                    v: "v4.8.0".into(),
+                    asset: Some("TheOtherRoles.zip".into()),
+                },
+                perfect_sync_core::types::ManifestMod {
+                    id: "NuclearPowered/Reactor".into(),
+                    v: "2.5.0".into(),
+                    asset: Some("Reactor.dll".into()),
+                },
+            ],
+        };
+        let code = codec::encode(&manifest).unwrap();
+        let review = preview(&code, &catalog, &[]).unwrap();
+        assert!(review
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("Reactor")
+                && warning.contains("2.5.0")
+                && warning.contains("2.4.0")));
+        assert!(require_lobby_consent(&code, false, &Settings::default(), &catalog).is_err());
+        require_lobby_consent(&code, true, &Settings::default(), &catalog).unwrap();
+        assert_eq!(codec::decode(&code).unwrap().mods[1].v, "2.5.0");
+    }
+
+    #[test]
+    fn unverified_lobby_is_refused_before_any_source_access() {
+        let manifest = perfect_sync_core::types::LobbyManifest {
+            v: 1,
+            name: Some("Night".into()),
+            platform: None,
+            game_build: None,
+            loader: None,
+            mods: vec![perfect_sync_core::types::ManifestMod {
+                id: "Other/Custom".into(),
+                v: "v1".into(),
+                asset: Some("Custom.dll".into()),
+            }],
+            levelimposter_maps: Vec::new(),
+        };
+        let code = codec::encode(&manifest).unwrap();
+        let catalog = bundled_catalog();
+        let saved = Settings::default();
+        assert!(require_lobby_consent(&code, false, &saved, &catalog)
+            .unwrap_err()
+            .contains("unverified"));
+        require_lobby_consent(&code, true, &saved, &catalog).unwrap();
+    }
+
+    #[test]
+    fn exact_host_reactor_pin_displaces_an_unverified_personal_bundle() {
+        let catalog = bundled_catalog();
+        let saved = Settings {
+            personal_mods: vec![settings::PersonalMod {
+                repo: TOU_MIRA_ID.to_ascii_lowercase(),
+                tag: "1.8.0".into(),
+                asset: "Other.dll".into(),
+                name: None,
+                enabled: true,
+            }],
+            ..Settings::default()
+        };
+        let mut manifest = perfect_sync_core::types::LobbyManifest {
+            v: 1,
+            name: None,
+            platform: None,
+            game_build: None,
+            loader: None,
+            levelimposter_maps: vec![],
+            mods: vec![perfect_sync_core::types::ManifestMod {
+                id: "NuclearPowered/Reactor".into(),
+                v: "2.4.0".into(),
+                asset: Some("Reactor.dll".into()),
+            }],
+        };
+        let code = codec::encode(&manifest).unwrap();
+        require_lobby_consent(&code, false, &saved, &catalog).unwrap();
+        manifest.mods.clear();
+        let without_pin = codec::encode(&manifest).unwrap();
+        assert!(require_lobby_consent(&without_pin, false, &saved, &catalog)
+            .unwrap_err()
+            .contains("unverified"));
     }
 
     #[test]
@@ -9420,7 +9809,10 @@ mod tests {
             source: ModSource::Github,
             tags: Vec::new(),
             managed,
+            personal: false,
             update: None,
+            update_asset: None,
+            plugin_sha256: None,
             file: Some(file.into()),
             asset: Some(file.into()),
         };
@@ -9485,7 +9877,10 @@ mod tests {
             source: ModSource::Github,
             tags: Vec::new(),
             managed,
+            personal: false,
             update: None,
+            update_asset: None,
+            plugin_sha256: None,
             file: Some(file.into()),
             asset: Some(file.into()),
         };
@@ -9596,7 +9991,10 @@ mod tests {
                 source: ModSource::Github,
                 tags: Vec::new(),
                 managed: false,
+                personal: false,
                 update: None,
+                update_asset: None,
+                plugin_sha256: None,
                 file: Some(file.into()),
                 asset: Some(file.into()),
             }],
@@ -9694,7 +10092,7 @@ mod tests {
         let paths = allocate_profile_transaction_paths(&root).unwrap();
         fs::create_dir(&paths.stage_root).unwrap();
         fs::create_dir(&paths.backup_root).unwrap();
-        copy_profile_tree(&root.join(id), &paths.stage_root.join(id)).unwrap();
+        stage_profile_tree(&root.join(id), &paths.stage_root.join(id)).unwrap();
         let stage_store = ProfileStore::new(&paths.stage_root);
         let mut committed = stage_store.load(id).unwrap().unwrap();
         committed.name = "Committed".into();
@@ -9760,10 +10158,10 @@ mod tests {
         let paths = allocate_profile_transaction_paths(&root).unwrap();
         fs::create_dir(&paths.stage_root).unwrap();
         fs::create_dir(&paths.backup_root).unwrap();
-        copy_profile_tree(&root.join(id), &paths.stage_root.join(id)).unwrap();
+        stage_profile_tree(&root.join(id), &paths.stage_root.join(id)).unwrap();
         write_profile_recovery_journal(&paths.journal, id, ProfileRecoveryAction::Publish).unwrap();
         fs::rename(root.join(id), paths.backup_root.join(id)).unwrap();
-        copy_profile_tree(&paths.backup_root.join(id), &root.join(id)).unwrap();
+        stage_profile_tree(&paths.backup_root.join(id), &root.join(id)).unwrap();
 
         let error = recovered_profile_store(&root).err().unwrap();
 
@@ -9793,35 +10191,6 @@ mod tests {
         assert!(stage_root.exists());
         assert_eq!(fs::read(backup.join("profile.json")).unwrap(), b"intact");
         assert!(error.contains(&backup.display().to_string()));
-    }
-
-    #[test]
-    fn failed_game_prepare_restores_all_touched_artifacts() {
-        let temp = tempfile::tempdir().unwrap();
-        fs::create_dir_all(temp.path().join("BepInEx/config")).unwrap();
-        fs::write(temp.path().join("winhttp.dll"), b"old-loader").unwrap();
-        fs::write(
-            temp.path().join("BepInEx/config/BepInEx.cfg"),
-            b"old-config",
-        )
-        .unwrap();
-        let error = game_artifact_transaction(temp.path(), || {
-            fs::write(temp.path().join("winhttp.dll"), b"new-loader").unwrap();
-            fs::create_dir_all(temp.path().join("BepInEx/plugins")).unwrap();
-            fs::write(temp.path().join("BepInEx/plugins/New.dll"), b"new").unwrap();
-            Err::<(), _>("injected prepare failure".into())
-        })
-        .unwrap_err();
-        assert_eq!(error, "injected prepare failure");
-        assert_eq!(
-            fs::read(temp.path().join("winhttp.dll")).unwrap(),
-            b"old-loader"
-        );
-        assert_eq!(
-            fs::read(temp.path().join("BepInEx/config/BepInEx.cfg")).unwrap(),
-            b"old-config"
-        );
-        assert!(!temp.path().join("BepInEx/plugins/New.dll").exists());
     }
 
     fn epic_zip(entries: &[(&str, &[u8])]) -> Vec<u8> {
@@ -9939,7 +10308,7 @@ mod tests {
         let catalog = bundled_catalog();
         let rules = &catalog.get(TOU_MIRA_ID).unwrap().asset_rules;
         assert_eq!(
-            latest_profile_version(
+            latest_profile_asset(
                 &ReleaseHttp,
                 TOU_MIRA_ID,
                 rules,
@@ -9948,7 +10317,7 @@ mod tests {
                 Runtime::Native,
             )
             .unwrap(),
-            "1.7.0"
+            ("1.7.0".into(), "TouMira.v1.7.0-x86-steam-itch.zip".into())
         );
     }
 
@@ -10312,6 +10681,57 @@ mod tests {
     }
 
     #[test]
+    fn save_restore_verifies_content_and_keeps_a_pre_restore_copy() {
+        const ROOT: &str = "PERFECT_SYNC_SAVE_TEST_ROOT";
+        const TEST: &str =
+            "commands::tests::save_restore_verifies_content_and_keeps_a_pre_restore_copy";
+        if let Some(root) = std::env::var_os(ROOT) {
+            let root = PathBuf::from(root);
+            settings::initialize_app_data_dir(root.join("app")).unwrap();
+            assert_eq!(
+                std::env::var_os("LOCALAPPDATA").unwrap(),
+                root.join("Local")
+            );
+            let saves = innersloth_save_dir().unwrap();
+            assert!(saves.starts_with(&root));
+            fs::create_dir_all(saves.join("options")).unwrap();
+            let file = saves.join("options/settings");
+            fs::write(&file, b"before").unwrap();
+            let original = create_save_backup_impl().unwrap();
+            fs::write(&file, b"after").unwrap();
+            let backup = save_backups_root()
+                .join(&original.id)
+                .join("data/options/settings");
+            fs::write(&backup, b"tamper").unwrap();
+            assert!(restore_save_backup(&original.id).is_err());
+            assert_eq!(fs::read(&file).unwrap(), b"after");
+            fs::write(&backup, b"before").unwrap();
+            let rollback = restore_save_backup(&original.id).unwrap();
+            assert_eq!(fs::read(&file).unwrap(), b"before");
+            assert_eq!(
+                fs::read(
+                    save_backups_root()
+                        .join(rollback.id)
+                        .join("data/options/settings")
+                )
+                .unwrap(),
+                b"after"
+            );
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let status = process::command(std::env::current_exe().unwrap())
+            .env(ROOT, &root)
+            .env("LOCALAPPDATA", root.join("Local"))
+            .env("PERFECT_SYNC_SMOKE_ALLOW_RUNNING", "1")
+            .args(["--exact", TEST, "--nocapture"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
     fn recursive_game_copy_preserves_tree_and_skips_internal_work_files() {
         let temp = tempfile::tempdir().unwrap();
         let source = temp.path().join("source");
@@ -10464,7 +10884,10 @@ mod tests {
                 source: ModSource::Github,
                 tags: vec![ModTag::Role, ModTag::AllClient],
                 managed: false,
+                personal: false,
                 update: None,
+                update_asset: None,
+                plugin_sha256: None,
                 file: Some("TownOfUsMira.dll".into()),
                 asset: Some("TouMirav1.6.3b2-x86-steam-itch.zip".into()),
             }],
@@ -10522,7 +10945,10 @@ mod tests {
                 source: ModSource::Github,
                 tags: Vec::new(),
                 managed: false,
+                personal: false,
                 update: None,
+                update_asset: None,
+                plugin_sha256: None,
                 file: Some("Bundle.dll".into()),
                 asset: Some("Bundle.zip".into()),
             }],
@@ -10599,7 +11025,10 @@ mod tests {
             source: ModSource::Github,
             tags: Vec::new(),
             managed: false,
+            personal: false,
             update: None,
+            update_asset: None,
+            plugin_sha256: None,
             file: Some(file.into()),
             asset: Some(file.into()),
         };
@@ -10733,6 +11162,301 @@ mod tests {
         assert!(error.contains("repository, release tag, and asset"));
     }
 
+    fn disposable_game(root: &Path) -> (PathBuf, String) {
+        settings::initialize_app_data_dir(root.join("app")).unwrap();
+        settings::initialize_managed_data_dir(root.join("managed")).unwrap();
+        let source = root.join("原本 Among Us");
+        fs::create_dir_all(source.join("Among Us_Data")).unwrap();
+        let mut executable = vec![0_u8; 72];
+        executable[0..2].copy_from_slice(b"MZ");
+        executable[0x3c..0x40].copy_from_slice(&(64_u32).to_le_bytes());
+        executable[64..68].copy_from_slice(b"PE\0\0");
+        executable[68..70].copy_from_slice(&(0x014c_u16).to_le_bytes());
+        fs::write(source.join("Among Us.exe"), executable).unwrap();
+        fs::write(
+            source.join("Among Us_Data/data.unity3d"),
+            vec![42_u8; 1024 * 1024],
+        )
+        .unwrap();
+        fs::write(
+            source.join("Among Us_Data/globalgamemanagers"),
+            b"Among Us 2026.8.4",
+        )
+        .unwrap();
+        let source = fs::canonicalize(source).unwrap();
+        let mut instance = settings::GameInstance {
+            id: "source-1".into(),
+            name: "Source".into(),
+            path: source.to_string_lossy().into_owned(),
+            executable_identity: None,
+            source_fingerprint: None,
+            source_file_count: None,
+            source_byte_count: None,
+            arch: Arch::X86,
+            store: Store::Steam,
+            runtime: Runtime::Native,
+            build: Some("2026.8.4".into()),
+            writable: true,
+        };
+        let managed = managed_instance::record_source(&instance).unwrap();
+        let original_fingerprint = managed.record.fingerprint.clone();
+        instance.source_fingerprint = Some(managed.record.fingerprint.clone());
+        instance.source_file_count = Some(managed.record.file_count);
+        instance.source_byte_count = Some(managed.record.byte_count);
+        settings::save(&Settings {
+            game_instances: vec![instance],
+            active_profile: Some("profile-1".into()),
+            skip_launch_warning: true,
+            ..Settings::default()
+        })
+        .unwrap();
+        ProfileStore::new(settings::profiles_root())
+            .save(&ProfileRecord {
+                id: "profile-1".into(),
+                name: "Profile".into(),
+                crew_color: "#fff".into(),
+                game_build: Some("2026.8.4".into()),
+                game_instance_id: Some("source-1".into()),
+                mods: Vec::new(),
+                levelimposter_maps: Vec::new(),
+            })
+            .unwrap();
+        let pack =
+            loader::loader_cache_dir(&settings::cache_dir(), PINNED_LOADER_VERSION, "x86").unwrap();
+        for file in [
+            "winhttp.dll",
+            "doorstop_config.ini",
+            "dotnet/coreclr.dll",
+            "BepInEx/core/BepInEx.Unity.IL2CPP.dll",
+        ] {
+            let path = pack.join(file);
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, b"fixture").unwrap();
+        }
+        assert!(loader::locate_pack_root(&pack).is_some());
+        (source, original_fingerprint)
+    }
+
+    #[test]
+    fn exact_workspace_reuse_and_repair_keep_the_source_unchanged() {
+        const TEST: &str =
+            "commands::tests::exact_workspace_reuse_and_repair_keep_the_source_unchanged";
+        const CHILD: &str = "PERFECT_SYNC_DISPOSABLE_GAME_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = process::command(std::env::current_exe().unwrap())
+                .args(["--exact", TEST, "--nocapture"])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let (source, fingerprint) = disposable_game(&root);
+        let game = source.to_str().unwrap();
+        let profile = "profile-1";
+        let prepare = |force| prepare_profile_with_guard(game, profile, None, force, || Ok(()));
+        let start = Instant::now();
+        prepare(false).unwrap();
+        let first = start.elapsed();
+        let active = managed_instance::workspace_game_dir(profile).unwrap();
+        let before = fs::metadata(active.join(process::GAME_EXE))
+            .unwrap()
+            .modified()
+            .unwrap();
+        let start = Instant::now();
+        prepare(false).unwrap();
+        let reuse = start.elapsed();
+        eprintln!(
+            "managed fixture first_us={} reuse_us={}",
+            first.as_micros(),
+            reuse.as_micros()
+        );
+        assert_eq!(
+            fs::metadata(active.join(process::GAME_EXE))
+                .unwrap()
+                .modified()
+                .unwrap(),
+            before
+        );
+        assert!(loader::has_loader(&active));
+        validate_managed_launch_target(&active, profile).unwrap();
+        assert!(validate_managed_launch_target(&source, profile).is_err());
+        let instance = settings::load().unwrap().game_instances.remove(0);
+        assert_eq!(
+            managed_instance::record_source(&instance)
+                .unwrap()
+                .record
+                .fingerprint,
+            fingerprint
+        );
+        let offline = root.join("offline");
+        fs::rename(&source, &offline).unwrap();
+        prepare(false).unwrap();
+        assert!(prepare(true).is_err());
+        assert!(loader::has_loader(&active));
+        fs::rename(&offline, &source).unwrap();
+        let config = active.join("BepInEx/config/example.cfg");
+        fs::write(&config, b"keep this setting").unwrap();
+        prepare(true).unwrap();
+        assert_eq!(fs::read(&config).unwrap(), b"keep this setting");
+        assert_eq!(
+            managed_instance::record_source(&instance)
+                .unwrap()
+                .record
+                .fingerprint,
+            fingerprint
+        );
+        let executable = active.join(process::GAME_EXE);
+        fs::remove_file(&executable).unwrap();
+        validate_session_owner(&active, profile).unwrap();
+        assert!(validate_managed_launch_target(&active, profile).is_err());
+        assert!(validate_session_owner(&source, profile).is_err());
+        assert!(validate_session_owner(&active, "other").is_err());
+        prepare(true).unwrap();
+        assert!(executable.is_file());
+        fs::write(&executable, b"damaged").unwrap();
+        prepare(true).unwrap();
+        assert_eq!(
+            fs::read(&executable).unwrap(),
+            fs::read(source.join(process::GAME_EXE)).unwrap()
+        );
+        assert_eq!(fs::read(&config).unwrap(), b"keep this setting");
+        let profiles = settings::profiles_root();
+        let plugins = profiles.join(profile).join("BepInEx/plugins");
+        let map = "00000000-0000-4000-8000-000000000001";
+        let map_dir = plugins.join("LevelImposter");
+        fs::create_dir_all(&map_dir).unwrap();
+        let unexpected = map_dir.join(format!("{map}.lim2"));
+        fs::write(&unexpected, b"unselected").unwrap();
+        assert!(prepare(true).unwrap_err().contains("LevelImposter"));
+        assert_eq!(fs::read(&unexpected).unwrap(), b"unselected");
+        fs::remove_file(&unexpected).unwrap();
+        let mut settings = settings::load().unwrap();
+        settings.game_instances[0].arch = Arch::X64;
+        settings::save(&settings).unwrap();
+        validate_session_owner(&active, profile).unwrap();
+        assert!(validate_managed_launch_target(&active, profile).is_err());
+        settings.game_instances[0].arch = Arch::X86;
+        settings::save(&settings).unwrap();
+        let store = ProfileStore::new(&profiles);
+        let mut saved_profile = store.load(profile).unwrap().unwrap();
+        saved_profile.levelimposter_maps.push(map.into());
+        store.save(&saved_profile).unwrap();
+        assert!(prepare(true).unwrap_err().contains("LevelImposter"));
+        fs::write(&unexpected, b"original map").unwrap();
+        let interrupted = allocate_profile_transaction_paths(&profiles).unwrap();
+        fs::create_dir(&interrupted.stage_root).unwrap();
+        let abandoned = interrupted.stage_root.join(profile);
+        stage_profile_tree(&profiles.join(profile), &abandoned).unwrap();
+        recover_profile_transactions(&profiles).unwrap();
+        verify_profile_maps(&saved_profile).unwrap();
+        let staged_map = abandoned
+            .join("BepInEx/plugins/LevelImposter")
+            .join(format!("{map}.lim2"));
+        fs::write(staged_map, b"new map").unwrap();
+        assert_eq!(fs::read(&unexpected).unwrap(), b"original map");
+        let external = root.join("linked-map");
+        fs::hard_link(&unexpected, &external).unwrap();
+        assert!(verify_profile_maps(&saved_profile).is_err());
+        assert!(stage_profile_tree(&profiles.join(profile), &root.join("rejected-stage")).is_err());
+        fs::remove_file(external).unwrap();
+        fs::remove_file(&unexpected).unwrap();
+        saved_profile.levelimposter_maps.clear();
+        store.save(&saved_profile).unwrap();
+        let local_dll = root.join("local.dll");
+        fs::write(&local_dll, b"reviewed").unwrap();
+        install_local_mod_impl(&profiles, profile, &local_dll).unwrap();
+        prepare(true).unwrap();
+        fs::write(plugins.join("local.dll"), b"modified").unwrap();
+        assert!(prepare(true).is_err());
+        assert_eq!(
+            fs::read(active.join("BepInEx/plugins/local.dll")).unwrap(),
+            b"reviewed"
+        );
+        fs::write(plugins.join("local.dll"), b"reviewed").unwrap();
+        let unauthorized = active.join("BepInEx/plugins/unreviewed.dll");
+        fs::create_dir_all(unauthorized.parent().unwrap()).unwrap();
+        fs::write(&unauthorized, b"leave me").unwrap();
+        assert!(ensure_plugins_reviewed(profile).is_err());
+        assert_eq!(fs::read(&unauthorized).unwrap(), b"leave me");
+        assert!(!source.join("BepInEx").exists());
+        let code = codec::encode(&perfect_sync_core::types::LobbyManifest {
+            v: 1,
+            name: Some("Reapply".into()),
+            platform: None,
+            game_build: None,
+            loader: None,
+            mods: Vec::new(),
+            levelimposter_maps: Vec::new(),
+        })
+        .unwrap();
+        let reporter = ProgressReporter::new(Channel::new(|_| Ok(())));
+        let apply = || {
+            apply_lobby_code_impl(
+                code.clone(),
+                "x86".into(),
+                Some("source-1".into()),
+                false,
+                &reporter,
+                || Ok(UreqHttp::new(None)),
+            )
+        };
+        let imported = apply().unwrap();
+        let id = &imported.id;
+        assert_eq!(apply().unwrap().id, *id);
+        prepare_profile_with_guard(game, id, None, false, || Ok(())).unwrap();
+        let retained = managed_instance::workspace_game_dir(id)
+            .unwrap()
+            .join("BepInEx/plugins/Unknown.dll");
+        fs::create_dir_all(retained.parent().unwrap()).unwrap();
+        fs::write(&retained, b"must remain unapproved").unwrap();
+        assert!(apply().unwrap_err().contains("unrecognized"));
+        delete_profile_transaction(&profiles, id).unwrap();
+        assert_eq!(apply().unwrap().id, *id);
+        assert!(prepare_profile_with_guard(game, id, None, false, || Ok(())).is_err());
+        assert_eq!(fs::read(&retained).unwrap(), b"must remain unapproved");
+        let reviewed = loader::UnmanagedPluginSelection {
+            path: "Unknown.dll".into(),
+            sha256: sha256_hex(b"must remain unapproved"),
+        };
+        let workspace = managed_instance::workspace_game_dir(id).unwrap();
+        fs::write(&retained, b"replacement").unwrap();
+        let stale = std::slice::from_ref(&reviewed);
+        assert!(loader::quarantine_unmanaged_plugins(&profiles, id, &workspace, stale).is_err());
+        assert!(loader::delete_unmanaged_plugins(&profiles, id, &workspace, stale).is_err());
+        assert_eq!(fs::read(&retained).unwrap(), b"replacement");
+        fs::write(&retained, b"must remain unapproved").unwrap();
+        loader::quarantine_unmanaged_plugins(&profiles, id, &workspace, &[reviewed]).unwrap();
+        prepare_profile_with_guard(game, id, None, false, || Ok(())).unwrap();
+        assert!(!retained.exists());
+        assert_eq!(
+            managed_instance::record_source(&instance)
+                .unwrap()
+                .record
+                .fingerprint,
+            fingerprint
+        );
+        let asset = resolved_download(
+            4,
+            Some("sha256:770e607624d689265ca6c44884d0807d9b054d23c473c106c72be9de08b7376c"),
+        );
+        let good = DownloadHttp(b"good");
+        let unavailable = DownloadHttp(b"");
+        assert_eq!(download_resolved(&good, &asset).unwrap(), b"good");
+        assert_eq!(download_resolved(&unavailable, &asset).unwrap(), b"good");
+        let blob = settings::cache_dir()
+            .join("assets/sha256")
+            .join(sha256_hex(b"good"));
+        fs::write(&blob, b"evil").unwrap();
+        assert!(download_resolved(&unavailable, &asset).is_err());
+        assert_eq!(fs::read(&blob).unwrap(), b"evil");
+        assert_eq!(download_resolved(&good, &asset).unwrap(), b"good");
+        assert_eq!(fs::read(&blob).unwrap(), b"good");
+        assert_eq!(download_resolved(&unavailable, &asset).unwrap(), b"good");
+    }
+
     #[test]
     fn durable_profile_mutations_refresh_compatible_source_changes() {
         const CHILD: &str = "PERFECT_SYNC_MUTATION_SOURCE_CHILD";
@@ -10742,60 +11466,7 @@ mod tests {
 
         if std::env::var_os(CHILD).is_some() {
             let root = PathBuf::from(std::env::var_os(ROOT).unwrap());
-            settings::initialize_app_data_dir(root.join("app")).unwrap();
-            settings::initialize_managed_data_dir(root.join("managed")).unwrap();
-            let source = root.join("source");
-            fs::create_dir_all(source.join("Among Us_Data")).unwrap();
-            let mut executable = vec![0_u8; 72];
-            executable[0..2].copy_from_slice(b"MZ");
-            executable[0x3c..0x40].copy_from_slice(&(64_u32).to_le_bytes());
-            executable[64..68].copy_from_slice(b"PE\0\0");
-            executable[68..70].copy_from_slice(&(0x014c_u16).to_le_bytes());
-            fs::write(source.join("Among Us.exe"), executable).unwrap();
-            fs::write(source.join("Among Us_Data/data.unity3d"), b"game data").unwrap();
-            fs::write(
-                source.join("Among Us_Data/globalgamemanagers"),
-                b"Among Us 2026.8.4",
-            )
-            .unwrap();
-            let source = fs::canonicalize(source).unwrap();
-            let mut instance = settings::GameInstance {
-                id: "source-1".into(),
-                name: "Source".into(),
-                path: source.to_string_lossy().into_owned(),
-                executable_identity: None,
-                source_fingerprint: None,
-                source_file_count: None,
-                source_byte_count: None,
-                arch: Arch::X86,
-                store: Store::Steam,
-                runtime: Runtime::Native,
-                build: Some("2026.8.4".into()),
-                writable: true,
-            };
-            let managed = managed_instance::record_source(&instance).unwrap();
-            let original_fingerprint = managed.record.fingerprint.clone();
-            instance.source_fingerprint = Some(managed.record.fingerprint.clone());
-            instance.source_file_count = Some(managed.record.file_count);
-            instance.source_byte_count = Some(managed.record.byte_count);
-            settings::save(&Settings {
-                game_instances: vec![instance],
-                active_profile: Some("profile-1".into()),
-                skip_launch_warning: true,
-                ..Settings::default()
-            })
-            .unwrap();
-            ProfileStore::new(settings::profiles_root())
-                .save(&ProfileRecord {
-                    id: "profile-1".into(),
-                    name: "Profile".into(),
-                    crew_color: "#fff".into(),
-                    game_build: Some("2026.8.4".into()),
-                    game_instance_id: Some("source-1".into()),
-                    mods: Vec::new(),
-                    levelimposter_maps: Vec::new(),
-                })
-                .unwrap();
+            let (source, original_fingerprint) = disposable_game(&fs::canonicalize(root).unwrap());
 
             require_profile_source_for_install("profile-1").unwrap();
             fs::write(source.join("Among Us_Data/data.unity3d"), b"changed").unwrap();
@@ -10824,14 +11495,26 @@ mod tests {
             fs::remove_dir_all(&source).unwrap();
             assert!(require_profile_source_for_install("profile-1")
                 .unwrap_err()
-                .contains("game folder not found"));
+                .contains("Game folder unavailable"));
+            assert_eq!(
+                settings::load().unwrap().game_instances[0].source_fingerprint,
+                refreshed_instance.source_fingerprint
+            );
+            assert_eq!(
+                managed_instance::saved_source(refreshed_instance)
+                    .unwrap()
+                    .unwrap()
+                    .record
+                    .fingerprint,
+                refreshed_source.record.fingerprint
+            );
             return;
         }
 
         let root = tempfile::tempdir().unwrap();
         let output = process::command(std::env::current_exe().unwrap())
             .env(CHILD, "1")
-            .env(ROOT, root.path())
+            .env(ROOT, fs::canonicalize(root.path()).unwrap())
             .args(["--exact", TEST, "--nocapture"])
             .output()
             .unwrap();
@@ -10841,6 +11524,100 @@ mod tests {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn startup_deadlines_require_one_continuous_interval_within_the_window() {
+        use std::cell::Cell;
+        for (name, timeout, stability) in [
+            (
+                "Steam",
+                CROSSOVER_STEAM_START_TIMEOUT,
+                CROSSOVER_STEAM_STABILITY,
+            ),
+            (
+                "Among Us",
+                CROSSOVER_GAME_START_TIMEOUT,
+                CROSSOVER_GAME_STABILITY,
+            ),
+        ] {
+            let now = Cell::new(Duration::ZERO);
+            let advance = |step| now.set(now.get() + step);
+            let ready = wait_for_readiness(
+                name,
+                timeout,
+                stability,
+                || Ok(now.get() >= Duration::from_secs(2)),
+                || now.get(),
+                advance,
+            )
+            .unwrap();
+            assert!(ready && now.get() >= stability + Duration::from_secs(2));
+            now.set(Duration::ZERO);
+            assert!(!wait_for_readiness(
+                name,
+                timeout,
+                stability,
+                || Ok(now.get() >= timeout - stability),
+                || now.get(),
+                advance
+            )
+            .unwrap());
+            assert_eq!(now.get(), timeout);
+            now.set(Duration::ZERO);
+            assert!(wait_for_readiness(
+                name,
+                timeout,
+                stability,
+                || Ok(now.get().is_zero()),
+                || now.get(),
+                advance
+            )
+            .unwrap_err()
+            .contains("stopped meeting"));
+            now.set(Duration::ZERO);
+            assert!(!wait_for_readiness(
+                name,
+                timeout,
+                stability,
+                || {
+                    advance(timeout);
+                    Ok(true)
+                },
+                || now.get(),
+                advance
+            )
+            .unwrap());
+            now.set(Duration::ZERO);
+            assert!(wait_for_readiness(
+                name,
+                timeout,
+                stability,
+                || Err("query failed".into()),
+                || now.get(),
+                advance
+            )
+            .is_err());
+        }
+    }
+
+    #[test]
+    fn crossover_steam_never_follows_an_external_library_to_another_client() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = fs::canonicalize(temp.path()).unwrap();
+        let outside = root.join("other/steamapps/common/Among Us");
+        let prefix = root.join("Bottles/Among Us");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(prefix.join("drive_c")).unwrap();
+        fs::write(root.join("other/steam.exe"), b"not in this bottle").unwrap();
+        let context = compat::RuntimeContext {
+            host: compat::HostPlatform::Macos,
+            runtime: Runtime::Crossover,
+            prefix: Some(prefix),
+            launcher: None,
+            launcher_args: vec![],
+        };
+        assert!(crossover_steam_client(&outside, &context).is_err());
     }
 
     #[test]
@@ -10985,7 +11762,10 @@ mod tests {
             ],
             error: None,
         };
-        let launcher = launch_crossover(&specification, true).unwrap();
+        let launcher = crossover_command(&specification, true)
+            .unwrap()
+            .spawn()
+            .unwrap();
         let delayed_game = std::thread::spawn({
             let game_executable = game_executable.clone();
             move || {
@@ -11023,7 +11803,10 @@ mod tests {
         if std::env::var_os(CHILD).is_some() {
             println!("wrapper dispatch detail");
             io::stdout().flush().unwrap();
-            eprint!("{}", "x".repeat(CROSSOVER_OUTPUT_BYTES_PER_STREAM * 2));
+            eprintln!(
+                "Authorization: Bearer {}private-fragment",
+                "x".repeat(CROSSOVER_OUTPUT_BYTES_PER_STREAM * 2)
+            );
             eprintln!("bottle configuration missing");
             io::stderr().flush().unwrap();
             std::process::exit(23);
@@ -11039,7 +11822,10 @@ mod tests {
             env: vec![(CHILD.into(), "1".into())],
             error: None,
         };
-        let launcher = launch_crossover(&specification, false).unwrap();
+        let launcher = crossover_command(&specification, false)
+            .unwrap()
+            .spawn()
+            .unwrap();
 
         let started = Instant::now();
         let error =
@@ -11053,6 +11839,7 @@ mod tests {
         assert!(error.contains("CrossOver stderr"));
         assert!(error.contains("earlier output omitted"));
         assert!(error.contains("bottle configuration missing"));
+        assert!(!error.contains("private-fragment"));
         assert!(started.elapsed() < Duration::from_secs(2));
     }
 
@@ -11079,7 +11866,10 @@ mod tests {
             env: vec![(CHILD.into(), "1".into())],
             error: None,
         };
-        let launcher = launch_crossover(&specification, false).unwrap();
+        let launcher = crossover_command(&specification, false)
+            .unwrap()
+            .spawn()
+            .unwrap();
 
         let started = Instant::now();
         let error =
@@ -11124,6 +11914,12 @@ mod tests {
 
             assert_eq!(
                 spawn_launch("repeat-profile", || {
+                    assert_eq!(
+                        game_session("repeat-profile").unwrap(),
+                        GameSession::Starting
+                    );
+                    assert!(stop_profile_session("repeat-profile").is_err());
+                    assert!(spawn_launch("repeat-profile", || Ok(())).is_err());
                     assert!(launch_pending("repeat-profile").unwrap());
                     if wait_for_crossover_process(
                         &game_dir.join(process::GAME_EXE),
@@ -11143,6 +11939,13 @@ mod tests {
             );
             assert!(!launch_pending("repeat-profile").unwrap());
 
+            assert!(spawn_launch("repeat-profile", || Ok(()))
+                .unwrap_err()
+                .contains("closed"));
+            assert_eq!(
+                game_session("repeat-profile").unwrap(),
+                GameSession::Stopped
+            );
             assert_eq!(
                 spawn_launch("repeat-profile", || Err("retry reached dispatcher".into()))
                     .unwrap_err(),
@@ -11155,7 +11958,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let output = process::command(std::env::current_exe().unwrap())
             .env(CHILD, "1")
-            .env(ROOT, root.path())
+            .env(ROOT, fs::canonicalize(root.path()).unwrap())
             .args(["--exact", TEST, "--nocapture"])
             .output()
             .unwrap();
@@ -11198,6 +12001,30 @@ mod tests {
                     .spawn()
                     .map_err(|error| error.to_string())
             };
+            let helper_path = epic_dir.join("EpicGamesStarter.exe");
+            fs::copy(&test_executable, &helper_path).unwrap();
+            let mut helper = spawn_fake(&helper_path).unwrap();
+            assert!(workspace_is_stopped("epic-profile").is_err());
+            assert!(game_session("epic-profile").is_err());
+            assert!(managed_workspaces_are_stopped().is_err());
+            assert!(workspace_is_stopped("steam-profile").is_ok());
+            helper.kill().unwrap();
+            helper.wait().unwrap();
+            managed_workspaces_are_stopped().unwrap();
+            let legacy = steam_dir
+                .parent()
+                .unwrap()
+                .parent()
+                .unwrap()
+                .join("current");
+            fs::create_dir(&legacy).unwrap();
+            let path = legacy.join(process::GAME_EXE);
+            fs::copy(&test_executable, &path).unwrap();
+            let mut old = spawn_fake(&path).unwrap();
+            assert!(managed_workspaces_are_stopped().is_err());
+            old.kill().unwrap();
+            old.wait().unwrap();
+            managed_workspaces_are_stopped().unwrap();
             let mut steam = None;
             spawn_launch("steam-profile", || {
                 steam = Some(spawn_fake(&steam_executable)?);
@@ -11245,7 +12072,7 @@ mod tests {
         let managed_root = tempfile::tempdir().unwrap();
         let output = process::command(std::env::current_exe().unwrap())
             .env(COORDINATOR, "1")
-            .env(MANAGED_ROOT, managed_root.path())
+            .env(MANAGED_ROOT, fs::canonicalize(managed_root.path()).unwrap())
             .args(["--exact", TEST_NAME, "--nocapture"])
             .output()
             .unwrap();
@@ -11301,10 +12128,24 @@ mod tests {
                 .find(|instance| instance.id == marker.game_instance_id)
                 .unwrap();
             let arch = arch_str(instance.arch);
-            let package =
-                load_tou_package_bytes(installed, &arch, instance.store, instance.runtime).unwrap();
+            let package = load_tou_package_bytes(
+                &profile_id,
+                installed,
+                &arch,
+                instance.store,
+                instance.runtime,
+            )
+            .unwrap();
             let mut archive = zip::ZipArchive::new(Cursor::new(package)).unwrap();
-            for name in ["MiraAPI.dll", "touhats.bundle", "touhats.catalog"] {
+            let modern = archive
+                .file_names()
+                .any(|name| name.ends_with("/CorsacCosmetics.dll"));
+            let files = if modern {
+                ["MiraAPI.dll", "CorsacCosmetics.dll", "AchievementsAPI.dll"]
+            } else {
+                ["MiraAPI.dll", "touhats.bundle", "touhats.catalog"]
+            };
+            for name in files {
                 let mut expected = Vec::new();
                 let mut found = false;
                 for index in 0..archive.len() {

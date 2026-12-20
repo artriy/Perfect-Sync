@@ -1,5 +1,6 @@
 //! App settings and persistent data under the host's standard application-data directory.
 
+use crate::storage;
 use atomicwrites::{AllowOverwrite, AtomicFile};
 use perfect_sync_core::types::{Arch, Runtime, Store};
 use perfect_sync_core::{compat, game, process};
@@ -15,7 +16,6 @@ use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
 const KEYRING_SERVICE: &str = "com.artriy.perfectsync";
 const KEYRING_USER: &str = "github-token";
 const MAX_SETTINGS_BYTES: u64 = 1024 * 1024;
-const V016_PROFILE_RESET_MARKER: &str = ".perfectsync-v0.1.6-profile-reset";
 
 static APP_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 static DEFAULT_MANAGED_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
@@ -139,6 +139,7 @@ pub enum SettingsError {
     Json(serde_json::Error),
     Keyring(keyring::Error),
     ManualRecoveryRequired,
+    UnsafeSource(String),
     SettingsTooLarge,
     Transaction {
         operation: Box<SettingsError>,
@@ -151,7 +152,7 @@ impl fmt::Display for SettingsError {
         match self {
             Self::NotInitialized => write!(f, "application data directory is not initialized"),
             Self::InvalidDataDirectory => {
-                write!(f, "application data directory must be an absolute path")
+                write!(f, "Check that the application data folder is available, absolute and not linked.")
             }
             Self::AlreadyInitialized => {
                 write!(f, "application data directory was already initialized")
@@ -169,8 +170,9 @@ impl fmt::Display for SettingsError {
             Self::Keyring(_) => write!(f, "OS credential storage operation failed"),
             Self::ManualRecoveryRequired => write!(
                 f,
-                "saved settings cannot be recovered safely; move settings.json to a secure location and remove it manually before retrying"
+                "Back up the Perfect Sync data folder. Restore a valid settings.json with the original storage location before retrying. Check for a settings.corrupt-*.json recovery copy."
             ),
+            Self::UnsafeSource(reason) => f.write_str(reason),
             Self::SettingsTooLarge => write!(
                 f,
                 "serialized settings exceed the limit of {MAX_SETTINGS_BYTES} bytes"
@@ -257,6 +259,7 @@ pub fn initialize_app_data_dir(path: PathBuf) -> Result<(), SettingsError> {
             Err(SettingsError::AlreadyInitialized)
         };
     }
+    storage::validate_directory_chain(&path).map_err(|_| SettingsError::InvalidDataDirectory)?;
     fs::create_dir_all(&path).map_err(|e| io_error("create the application data directory", e))?;
     APP_DATA_DIR
         .set(path)
@@ -273,6 +276,7 @@ pub fn initialize_managed_data_dir(path: PathBuf) -> Result<(), SettingsError> {
             Err(SettingsError::AlreadyInitialized)
         };
     }
+    storage::validate_directory_chain(&path).map_err(|_| SettingsError::InvalidDataDirectory)?;
     fs::create_dir_all(&path).map_err(|e| io_error("create the managed data directory", e))?;
     DEFAULT_MANAGED_DATA_DIR
         .set(path.clone())
@@ -282,16 +286,22 @@ pub fn initialize_managed_data_dir(path: PathBuf) -> Result<(), SettingsError> {
         .map_err(|_| SettingsError::AlreadyInitialized)
 }
 
-pub fn set_managed_data_dir(path: PathBuf) -> Result<(), SettingsError> {
-    if !path.is_absolute() {
+fn activate_storage(active: &RwLock<PathBuf>, path: PathBuf) -> Result<(), SettingsError> {
+    storage::validate_directory_chain(&path).map_err(|_| SettingsError::InvalidDataDirectory)?;
+    if !path.is_dir() {
         return Err(SettingsError::InvalidDataDirectory);
     }
-    fs::create_dir_all(&path).map_err(|e| io_error("create the managed data directory", e))?;
-    let active = MANAGED_DATA_DIR
-        .get()
-        .ok_or(SettingsError::NotInitialized)?;
     *active.write().map_err(|_| SettingsError::LockPoisoned)? = path;
     Ok(())
+}
+
+pub fn set_managed_data_dir(path: PathBuf) -> Result<(), SettingsError> {
+    activate_storage(
+        MANAGED_DATA_DIR
+            .get()
+            .ok_or(SettingsError::NotInitialized)?,
+        path,
+    )
 }
 
 pub fn managed_data_dir() -> PathBuf {
@@ -368,7 +378,6 @@ struct ParsedSettings {
 enum ReadSettings {
     Missing,
     Valid(ParsedSettings),
-    Recovered(String),
 }
 
 enum DecodedSettings {
@@ -380,11 +389,15 @@ enum DecodedSettings {
 }
 
 fn open_bounded(path: &Path) -> Result<Option<(File, Vec<u8>, bool)>, SettingsError> {
-    let mut file = match File::open(path) {
-        Ok(file) => file,
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(io_error("open", error)),
+        Err(error) => return Err(io_error("inspect", error)),
     };
+    if !storage::is_regular_file(path, &metadata) {
+        return Err(SettingsError::ManualRecoveryRequired);
+    }
+    let mut file = File::open(path).map_err(|error| io_error("open", error))?;
     let mut bytes = Vec::new();
     (&mut file)
         .take(MAX_SETTINGS_BYTES + 1)
@@ -458,12 +471,6 @@ fn quarantine(path: &Path, sanitized: &[u8]) -> Result<String, SettingsError> {
     quarantine_with_sync(path, sanitized, sync_parent)
 }
 
-fn recovery_warning(name: &str) -> String {
-    format!(
-        "Settings were reset because the saved file was invalid. A sanitized copy with legacy credentials removed was preserved as {name}."
-    )
-}
-
 fn redact_legacy_secrets(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(object) => {
@@ -483,7 +490,7 @@ fn redact_legacy_secrets(value: &mut serde_json::Value) {
 
 fn decode_settings(bytes: &[u8]) -> Result<DecodedSettings, serde_json::Error> {
     let value = serde_json::from_slice::<serde_json::Value>(bytes)?;
-    let parsed = Settings::deserialize(&value);
+    let parsed = serde_json::from_slice::<Settings>(bytes);
     let legacy = LegacySecretSettings::deserialize(&value);
     let needs_scrub = value
         .as_object()
@@ -491,13 +498,20 @@ fn decode_settings(bytes: &[u8]) -> Result<DecodedSettings, serde_json::Error> {
     let legacy_token = legacy.ok().and_then(|legacy| legacy.github_token);
 
     match parsed {
-        Ok(mut settings) => {
-            if settings.game_instances.is_empty() {
-                if let Ok(text) = std::str::from_utf8(bytes) {
-                    if let Some(instance) = migrate_legacy_game(text) {
-                        settings.game_instances.push(instance);
-                    }
-                }
+        Ok(mut settings) if value.is_object() => {
+            if settings.game_instances.is_empty()
+                && value.get("gamePath").is_some_and(|path| !path.is_null())
+            {
+                let Some(instance) = std::str::from_utf8(bytes)
+                    .ok()
+                    .and_then(migrate_legacy_game)
+                else {
+                    return Ok(DecodedSettings::Invalid {
+                        value,
+                        legacy_token,
+                    });
+                };
+                settings.game_instances.push(instance);
             }
             Ok(DecodedSettings::Valid(ParsedSettings {
                 settings,
@@ -505,7 +519,8 @@ fn decode_settings(bytes: &[u8]) -> Result<DecodedSettings, serde_json::Error> {
                 needs_scrub,
             }))
         }
-        Err(_) => Ok(DecodedSettings::Invalid {
+        Err(error) if Settings::deserialize(&value).is_ok() => Err(error),
+        _ => Ok(DecodedSettings::Invalid {
             value,
             legacy_token,
         }),
@@ -514,6 +529,17 @@ fn decode_settings(bytes: &[u8]) -> Result<DecodedSettings, serde_json::Error> {
 
 fn read_settings_at(path: &Path) -> Result<ReadSettings, SettingsError> {
     let Some((file, bytes, oversized)) = open_bounded(path)? else {
+        let parent = path.parent().ok_or(SettingsError::InvalidDataDirectory)?;
+        for entry in fs::read_dir(parent).map_err(|e| io_error("locate saved", e))? {
+            let entry = entry.map_err(|e| io_error("inspect saved", e))?;
+            if entry
+                .file_name()
+                .to_string_lossy()
+                .starts_with("settings.corrupt-")
+            {
+                return Err(SettingsError::ManualRecoveryRequired);
+            }
+        }
         return Ok(ReadSettings::Missing);
     };
     if oversized {
@@ -534,7 +560,7 @@ fn read_settings_at(path: &Path) -> Result<ReadSettings, SettingsError> {
             drop(file);
             let name = quarantine(path, &sanitized)?;
             log::warn!("malformed settings were quarantined in {name}");
-            Ok(ReadSettings::Recovered(recovery_warning(&name)))
+            Err(SettingsError::ManualRecoveryRequired)
         }
     }
 }
@@ -624,113 +650,67 @@ fn write_settings_unlocked(settings: &Settings) -> Result<(), SettingsError> {
     write_settings_at(&path, settings, sync_parent)
 }
 
-fn remove_profile_reset_tree(path: &Path) -> Result<(), SettingsError> {
-    let metadata = match fs::symlink_metadata(path) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(io_error("inspect profile data for the v0.1.6 reset", error)),
-    };
-    if metadata.file_type().is_symlink() {
-        return fs::remove_file(path)
-            .map_err(|error| io_error("remove linked profile data for the v0.1.6 reset", error));
-    }
-    if !metadata.is_dir() {
-        return Err(io_error(
-            "validate profile data for the v0.1.6 reset",
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "profile data path is not a directory",
-            ),
-        ));
-    }
-    fs::remove_dir_all(path)
-        .map_err(|error| io_error("remove profile data for the v0.1.6 reset", error))
-}
-
-fn write_profile_reset_marker(path: &Path) -> Result<(), SettingsError> {
-    AtomicFile::new(path, AllowOverwrite)
-        .write(|file| {
-            file.write_all(b"v0.1.6\n")?;
-            file.flush()?;
-            file.sync_all()
-        })
-        .map_err(|error| io_error("record the v0.1.6 profile reset", error.into()))?;
-    sync_parent(path)
-}
-
-fn reset_v016_profiles_at(
+fn load_startup_at(
     app_data: &Path,
-    managed_roots: &[PathBuf],
-    saved: &Settings,
-) -> Result<Settings, SettingsError> {
-    let marker = app_data.join(V016_PROFILE_RESET_MARKER);
-    match fs::symlink_metadata(&marker) {
-        Ok(metadata) if metadata.is_file() => return Ok(saved.clone()),
-        Ok(_) => {
-            return Err(io_error(
-                "validate the v0.1.6 profile reset marker",
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "profile reset marker is not a regular file",
-                ),
-            ));
+    default_root: &Path,
+    active: &RwLock<PathBuf>,
+) -> Result<Settings, String> {
+    storage::validate_directory_chain(&app_data.join("profiles")).map_err(|_| {
+        "Restore the Perfect Sync profiles folder as a local directory without links."
+    })?;
+    let path = app_data.join("settings.json");
+    let parsed = match read_settings_at(&path).map_err(|error| error.to_string())? {
+        ReadSettings::Valid(parsed) => parsed,
+        ReadSettings::Missing => {
+            for directory in [app_data, default_root] {
+                for name in ["profiles", "managed-games", ".perfectsync-storage.json"] {
+                    if !matches!(fs::symlink_metadata(directory.join(name)), Err(error) if error.kind() == io::ErrorKind::NotFound)
+                    {
+                        return Err(SettingsError::ManualRecoveryRequired.to_string());
+                    }
+                }
+            }
+            storage::validate_default_root(default_root, app_data, &[])
+                .map_err(|_| "Back up the Perfect Sync data folders and check for links or interrupted storage moves before retrying.")?;
+            let settings = Settings::default();
+            write_settings_at(&path, &settings, sync_parent).map_err(|error| error.to_string())?;
+            activate_storage(active, default_root.to_path_buf())
+                .map_err(|error| error.to_string())?;
+            return Ok(settings);
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => {
-            return Err(io_error("inspect the v0.1.6 profile reset marker", error));
-        }
-    }
-
-    for root in managed_roots {
-        let metadata = fs::symlink_metadata(root)
-            .map_err(|error| io_error("access managed data for the v0.1.6 reset", error))?;
-        if metadata.file_type().is_symlink() || !metadata.is_dir() {
-            return Err(io_error(
-                "validate managed data for the v0.1.6 reset",
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "managed data root is not a regular directory",
-                ),
-            ));
-        }
-    }
-
-    remove_profile_reset_tree(&app_data.join("profiles"))?;
-    for root in managed_roots {
-        remove_profile_reset_tree(&root.join("managed-games"))?;
-    }
-
-    let reset = Settings {
-        storage_path: saved.storage_path.clone(),
-        ..Settings::default()
     };
-    write_settings_at(&app_data.join("settings.json"), &reset, sync_parent)?;
-    write_profile_reset_marker(&marker)?;
-    Ok(reset)
+    let sources = parsed
+        .settings
+        .game_instances
+        .iter()
+        .map(|game| PathBuf::from(&game.path))
+        .collect::<Vec<_>>();
+    let root = match &parsed.settings.storage_path {
+        Some(configured) => storage::validate_configured_root(configured, default_root, app_data, &sources)
+            .map_err(|_| "Reconnect the configured storage drive and check its Perfect Sync folder and ownership marker. Restore the original storage location before retrying.")?,
+        None => {
+            storage::validate_default_root(default_root, app_data, &sources)
+                .map_err(|_| "Check the default Perfect Sync storage for links, an interrupted move or overlap with an original game. Back up both locations before recovery.")?;
+            default_root.to_path_buf()
+        }
+    };
+    let settings = finish_parsed_settings_with(parsed, migrate_token_unlocked, |settings| {
+        write_settings_at(&path, settings, sync_parent)
+    })
+    .map_err(|error| error.to_string())?;
+    activate_storage(active, root).map_err(|error| error.to_string())?;
+    Ok(settings)
 }
 
-/// Delete every pre-v0.1.6 profile and managed game artifact exactly once.
-/// The selected large-data root remains configured, while setup, sources,
-/// personal mods, and profile selection return to first-run defaults.
-pub fn reset_v016_profiles_once(saved: &Settings) -> Result<Settings, SettingsError> {
-    let _guard = lock_settings()?;
-    let app_data = app_data_dir();
-    let mut managed_roots = vec![
-        managed_data_dir(),
-        default_managed_data_dir(),
-        app_data.clone(),
-    ];
-    if let Some(configured) = saved.storage_path.as_deref() {
-        managed_roots.push(PathBuf::from(configured));
-    }
-    let reset = reset_v016_profiles_at(&app_data, &managed_roots, saved)?;
-    if reset.setup_complete != saved.setup_complete
-        || reset.active_profile != saved.active_profile
-        || reset.game_instances.len() != saved.game_instances.len()
-    {
-        log::info!("completed the one-time v0.1.6 profile reset");
-    }
-    Ok(reset)
+pub fn load_startup() -> Result<Settings, String> {
+    let _guard = lock_settings().map_err(|error| error.to_string())?;
+    load_startup_at(
+        &app_data_dir(),
+        &default_managed_data_dir(),
+        MANAGED_DATA_DIR
+            .get()
+            .ok_or_else(|| SettingsError::NotInitialized.to_string())?,
+    )
 }
 
 fn replace_github_token_unlocked(token: Option<&SecretString>) -> Result<(), SettingsError> {
@@ -795,31 +775,46 @@ where
     Ok(())
 }
 
-fn make_view(
-    settings: Settings,
-    has_github_token: bool,
-    recovery_warning: Option<String>,
-) -> SettingsView {
+fn make_view(settings: Settings, has_github_token: bool) -> SettingsView {
     let active = managed_data_dir();
     let default = default_managed_data_dir();
-    let configured = settings.storage_path.as_deref().map(Path::new);
-    let storage_warning = configured
-        .filter(|configured| *configured != active)
-        .map(|configured| {
-            format!(
-                "The configured storage folder {} is unavailable. Perfect Sync is using {} for this session.",
-                configured.display(),
-                active.display()
-            )
-        });
     SettingsView {
         settings,
         has_github_token,
-        recovery_warning,
+        recovery_warning: None,
         active_storage_path: active.to_string_lossy().into_owned(),
         default_storage_path: default.to_string_lossy().into_owned(),
-        storage_warning,
+        storage_warning: None,
     }
+}
+
+pub(crate) fn validate_source_location(source: &Path) -> Result<(), String> {
+    if APP_DATA_DIR
+        .get()
+        .is_some_and(|root| storage::source_overlaps(root, source))
+    {
+        return Err(
+            "Choose an Among Us folder separate from Perfect Sync settings and profiles.".into(),
+        );
+    }
+    if let Some(active) = MANAGED_DATA_DIR.get() {
+        let root = active
+            .read()
+            .map_err(|_| SettingsError::LockPoisoned.to_string())?;
+        if storage::source_overlaps(&root, source) {
+            return Err(
+                "Choose an Among Us folder separate from Perfect Sync managed storage.".into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn validate_saved_sources(settings: &Settings) -> Result<(), SettingsError> {
+    for game in &settings.game_instances {
+        validate_source_location(Path::new(&game.path)).map_err(SettingsError::UnsafeSource)?;
+    }
+    Ok(())
 }
 
 pub fn apply_transaction(
@@ -827,9 +822,8 @@ pub fn apply_transaction(
     token_action: &TokenAction,
 ) -> Result<SettingsView, SettingsError> {
     let _guard = lock_settings()?;
-    // Loading first migrates and scrubs a legacy plaintext token before a
-    // clear can remove the keyring copy, so the plaintext cannot be re-imported.
-    let (old_settings, recovery_warning) = load_unlocked()?;
+    validate_saved_sources(settings)?;
+    let old_settings = load_unlocked()?;
     let old_token = github_token_unlocked()?;
     apply_transaction_with(
         &old_settings,
@@ -844,11 +838,7 @@ pub fn apply_transaction(
         TokenAction::Set { .. } => true,
         TokenAction::Clear => false,
     };
-    Ok(make_view(
-        settings.clone(),
-        has_github_token,
-        recovery_warning,
-    ))
+    Ok(make_view(settings.clone(), has_github_token))
 }
 
 fn finish_parsed_settings_with<Migrate, Write>(
@@ -868,37 +858,29 @@ where
     Ok(parsed.settings)
 }
 
-fn load_unlocked() -> Result<(Settings, Option<String>), SettingsError> {
+fn load_unlocked() -> Result<Settings, SettingsError> {
     match read_settings_unlocked()? {
-        ReadSettings::Missing => Ok((Settings::default(), None)),
-        ReadSettings::Recovered(warning) => Ok((Settings::default(), Some(warning))),
+        ReadSettings::Missing => Err(SettingsError::ManualRecoveryRequired),
         ReadSettings::Valid(parsed) => {
-            let settings = finish_parsed_settings_with(
-                parsed,
-                migrate_token_unlocked,
-                write_settings_unlocked,
-            )?;
-            Ok((settings, None))
+            finish_parsed_settings_with(parsed, migrate_token_unlocked, write_settings_unlocked)
         }
     }
 }
 
 pub fn load() -> Result<Settings, SettingsError> {
     let _guard = lock_settings()?;
-    load_unlocked().map(|(settings, _)| settings)
+    load_unlocked()
 }
 
 pub fn save(settings: &Settings) -> Result<(), SettingsError> {
     let _guard = lock_settings()?;
+    validate_saved_sources(settings)?;
     match read_settings_unlocked()? {
         ReadSettings::Valid(parsed) => {
             if parsed.needs_scrub {
                 migrate_token_unlocked(parsed.legacy_token)?;
                 log::info!("legacy GitHub credential was removed from settings");
             }
-        }
-        ReadSettings::Recovered(_) => {
-            log::warn!("recovered malformed settings before saving");
         }
         ReadSettings::Missing => {}
     }
@@ -909,7 +891,7 @@ pub fn update_game_instance_source(
     refreshed: &GameInstance,
 ) -> Result<bool, SettingsError> {
     let _guard = lock_settings()?;
-    let (mut settings, _) = load_unlocked()?;
+    let mut settings = load_unlocked()?;
     let Some(instance) = settings
         .game_instances
         .iter_mut()
@@ -942,7 +924,7 @@ pub fn update_game_instance_source(
 
 pub fn set_active_profile(profile_id: &str) -> Result<(), SettingsError> {
     let _guard = lock_settings()?;
-    let (mut settings, _) = load_unlocked()?;
+    let mut settings = load_unlocked()?;
     if settings.active_profile.as_deref() == Some(profile_id) {
         return Ok(());
     }
@@ -952,9 +934,9 @@ pub fn set_active_profile(profile_id: &str) -> Result<(), SettingsError> {
 
 pub fn view() -> Result<SettingsView, SettingsError> {
     let _guard = lock_settings()?;
-    let (settings, recovery_warning) = load_unlocked()?;
+    let settings = load_unlocked()?;
     let has_github_token = github_token_unlocked()?.is_some();
-    Ok(make_view(settings, has_github_token, recovery_warning))
+    Ok(make_view(settings, has_github_token))
 }
 
 pub fn github_token() -> Result<Option<SecretString>, SettingsError> {
@@ -979,8 +961,106 @@ mod tests {
     }
 
     #[test]
-    fn v016_profile_reset_is_complete_and_idempotent() {
-        let temporary = tempfile::tempdir().unwrap();
+    fn saving_overlapping_sources_cannot_break_restart() {
+        const CHILD: &str = "PERFECT_SYNC_STORAGE_OVERLAP_TEST";
+        const TEST: &str = "settings::tests::saving_overlapping_sources_cannot_break_restart";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", TEST])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+        let temp = storage::storage_fixture();
+        let app = temp.path().join("app");
+        let local = temp.path().join("local");
+        initialize_app_data_dir(app.clone()).unwrap();
+        initialize_managed_data_dir(local.clone()).unwrap();
+        let mut settings = load_startup().unwrap();
+        let original = fs::read(app.join("settings.json")).unwrap();
+        for root in [&app, &local] {
+            let source = root.join("Among Us");
+            fs::create_dir(&source).unwrap();
+            let text = serde_json::json!({
+                "gamePath": source,
+                "arch": "x86",
+                "store": "steam",
+                "runtime": "native"
+            })
+            .to_string();
+            settings.game_instances = vec![migrate_legacy_game(&text).unwrap()];
+            assert!(save(&settings).is_err());
+            assert_eq!(fs::read(app.join("settings.json")).unwrap(), original);
+            assert!(load_startup().unwrap().game_instances.is_empty());
+        }
+        let external = temp.path().join("offline");
+        settings.game_instances[0].path = external.to_str().unwrap().into();
+        save(&settings).unwrap();
+        assert_eq!(
+            load_startup().unwrap().game_instances,
+            settings.game_instances
+        );
+    }
+
+    #[test]
+    fn fresh_start_and_legacy_upgrade_preserve_the_chosen_game() {
+        let temp = storage::storage_fixture();
+        let app = &temp.path().join("app");
+        fs::create_dir(app).unwrap();
+        let active = RwLock::new(PathBuf::new());
+        let fresh = load_startup_at(app, app, &active).unwrap();
+        assert!(!fresh.setup_complete);
+        assert_eq!(active.read().unwrap().as_path(), app);
+        let offline = temp.path().join("offline");
+        let original = serde_json::to_vec(&serde_json::json!({
+            "gamePath": offline,
+            "arch": "x64",
+            "store": "epic",
+            "runtime": "native",
+            "activeProfile": "p",
+            "setupComplete": true
+        }))
+        .unwrap();
+        fs::write(app.join("settings.json"), &original).unwrap();
+        fs::create_dir_all(app.join("profiles/p")).unwrap();
+        fs::write(app.join("profiles/p/profile.json"), b"legacy profile").unwrap();
+        for _ in 0..2 {
+            let restored = load_startup_at(app, app, &active).unwrap();
+            assert_eq!(Path::new(&restored.game_instances[0].path), offline);
+            assert_eq!(restored.game_instances[0].store, Store::Epic);
+            assert_eq!(restored.active_profile.as_deref(), Some("p"));
+            assert!(restored.setup_complete);
+            assert!(!restored.fresh_source_setup_complete);
+            assert_eq!(fs::read(app.join("settings.json")).unwrap(), original);
+            assert_eq!(
+                fs::read(app.join("profiles/p/profile.json")).unwrap(),
+                b"legacy profile"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_settings_do_not_silently_adopt_existing_data() {
+        let temp = storage::storage_fixture();
+        let app = temp.path();
+        let active = RwLock::new(PathBuf::new());
+        fs::create_dir(app.join("profiles")).unwrap();
+        fs::write(app.join("profiles/keep"), b"profile").unwrap();
+        assert!(load_startup_at(app, app, &active).is_err());
+        assert!(!app.join("settings.json").exists());
+        assert_eq!(fs::read(app.join("profiles/keep")).unwrap(), b"profile");
+    }
+
+    #[test]
+    fn restored_profiles_survive_missing_invalid_and_historical_reset_markers() {
+        let temporary = storage::storage_fixture();
         let app_data = temporary.path().join("app-data");
         let local_data = temporary.path().join("local-data");
         let custom_data = temporary.path().join("custom-data");
@@ -1002,7 +1082,12 @@ mod tests {
             game_instances: vec![GameInstance {
                 id: "steam".into(),
                 name: "Steam".into(),
-                path: "C:/Among Us".into(),
+                path: temporary
+                    .path()
+                    .join("offline-game")
+                    .to_str()
+                    .unwrap()
+                    .into(),
                 executable_identity: Some("identity".into()),
                 source_fingerprint: None,
                 source_file_count: None,
@@ -1034,48 +1119,98 @@ mod tests {
         };
         write_settings_at(&app_data.join("settings.json"), &saved, |_| Ok(())).unwrap();
 
-        let reset = reset_v016_profiles_at(&app_data, &managed_roots, &saved).unwrap();
-        assert!(reset.game_instances.is_empty());
-        assert!(reset.personal_mods.is_empty());
-        assert!(reset.personal_local_mods.is_empty());
-        assert!(!reset.setup_complete);
-        assert!(!reset.fresh_source_setup_complete);
-        assert!(!reset.skip_launch_warning);
-        assert!(reset.active_profile.is_none());
-        assert_eq!(reset.storage_path, saved.storage_path);
-        assert!(!app_data.join("profiles").exists());
+        let settings_path = app_data.join("settings.json");
+        let original = fs::read(&settings_path).unwrap();
+        let marker = app_data.join(".perfectsync-v0.1.6-profile-reset");
+        let active = RwLock::new(local_data.clone());
+        fs::write(
+            custom_data.join(".perfectsync-storage.json"),
+            br#"{"schema":1}"#,
+        )
+        .unwrap();
         for root in &managed_roots {
-            assert!(!root.join("managed-games").exists());
-            assert_eq!(fs::read(root.join("cache/keep.bin")).unwrap(), b"cache");
+            fs::write(
+                root.join("managed-games/workspace/old-profile/keep"),
+                b"save",
+            )
+            .unwrap();
         }
-        assert_eq!(fs::read(app_data.join("catalog.json")).unwrap(), b"catalog");
-        assert_eq!(
-            fs::read(app_data.join(V016_PROFILE_RESET_MARKER)).unwrap(),
-            b"v0.1.6\n"
-        );
-        let persisted: Settings =
-            serde_json::from_slice(&fs::read(app_data.join("settings.json")).unwrap()).unwrap();
-        assert!(!persisted.setup_complete);
-        assert!(persisted.game_instances.is_empty());
-        assert_eq!(persisted.storage_path, saved.storage_path);
+        for phase in 0..3 {
+            if phase == 1 {
+                fs::create_dir(&marker).unwrap();
+            } else if phase == 2 {
+                fs::remove_dir(&marker).unwrap();
+                fs::write(&marker, b"v0.1.6\n").unwrap();
+            }
+            let restored = load_startup_at(&app_data, &local_data, &active).unwrap();
+            assert_eq!(
+                *active.read().unwrap(),
+                fs::canonicalize(&custom_data).unwrap()
+            );
+            assert_eq!(restored.game_instances, saved.game_instances);
+            assert_eq!(restored.personal_mods[0].tag, "v1");
+            assert_eq!(restored.personal_local_mods[0].name, "Local");
+            assert!(restored.setup_complete && restored.fresh_source_setup_complete);
+            assert!(restored.skip_launch_warning);
+            assert_eq!(restored.active_profile, saved.active_profile);
+            assert_eq!(restored.storage_path, saved.storage_path);
+            assert_eq!(fs::read(&settings_path).unwrap(), original);
+            assert_eq!(
+                fs::read(app_data.join("profiles/old-profile/profile.json")).unwrap(),
+                b"old profile"
+            );
+            for root in &managed_roots {
+                assert_eq!(
+                    fs::read(root.join("managed-games/workspace/old-profile/keep")).unwrap(),
+                    b"save"
+                );
+                assert_eq!(fs::read(root.join("cache/keep.bin")).unwrap(), b"cache");
+            }
+            assert_eq!(fs::read(app_data.join("catalog.json")).unwrap(), b"catalog");
+            assert_eq!(marker.exists(), phase != 0);
+        }
+    }
 
-        fs::create_dir_all(app_data.join("profiles/new-profile")).unwrap();
-        fs::create_dir_all(custom_data.join("managed-games/workspace/new-profile")).unwrap();
-        let mut completed = reset;
-        completed.setup_complete = true;
-        completed.active_profile = Some("new-profile".into());
-        write_settings_at(&app_data.join("settings.json"), &completed, |_| Ok(())).unwrap();
-        let unchanged = reset_v016_profiles_at(&app_data, &managed_roots, &completed).unwrap();
-        assert!(unchanged.setup_complete);
-        assert_eq!(unchanged.active_profile.as_deref(), Some("new-profile"));
-        assert!(app_data.join("profiles/new-profile").is_dir());
-        assert!(custom_data
-            .join("managed-games/workspace/new-profile")
-            .is_dir());
-        let persisted: Settings =
-            serde_json::from_slice(&fs::read(app_data.join("settings.json")).unwrap()).unwrap();
-        assert!(persisted.setup_complete);
-        assert_eq!(persisted.active_profile.as_deref(), Some("new-profile"));
+    #[test]
+    fn unavailable_or_rejected_custom_storage_never_activates_the_default() {
+        let temp = storage::storage_fixture();
+        let app = temp.path().join("app");
+        let default = temp.path().join("default");
+        let custom = temp.path().join("private-drive");
+        fs::create_dir_all(app.join("profiles")).unwrap();
+        fs::create_dir(&default).unwrap();
+        fs::write(app.join("profiles/keep"), b"profile").unwrap();
+        let active = RwLock::new(PathBuf::new());
+        let saved = Settings {
+            storage_path: Some(custom.to_str().unwrap().into()),
+            ..Settings::default()
+        };
+        let path = app.join("settings.json");
+        write_settings_at(&path, &saved, |_| Ok(())).unwrap();
+        let original = fs::read(&path).unwrap();
+        let error = load_startup_at(&app, &default, &active).unwrap_err();
+        assert!(!error.contains("private-drive"));
+        assert!(!custom.exists());
+        fs::create_dir_all(custom.join("managed-games")).unwrap();
+        fs::write(custom.join("managed-games/keep"), b"unrelated").unwrap();
+        for marker in [
+            None,
+            Some(b"bad marker".as_slice()),
+            Some(br#"{"schema":1}"#.as_slice()),
+        ] {
+            if let Some(marker) = marker {
+                fs::write(custom.join(".perfectsync-storage.json"), marker).unwrap();
+            }
+            assert!(load_startup_at(&app, &default, &active).is_err());
+            assert!(active.read().unwrap().as_os_str().is_empty());
+            assert!(!default.join("managed-games").exists());
+            assert_eq!(fs::read(&path).unwrap(), original);
+            assert_eq!(fs::read(app.join("profiles/keep")).unwrap(), b"profile");
+            assert_eq!(
+                fs::read(custom.join("managed-games/keep")).unwrap(),
+                b"unrelated"
+            );
+        }
     }
 
     #[test]
@@ -1126,9 +1261,11 @@ mod tests {
 
     #[test]
     fn migrates_the_legacy_single_game() {
-        let text = r#"{"gamePath":"C:/Among Us","arch":"x64","store":"epic","runtime":"native"}"#;
-        let game = migrate_legacy_game(text).unwrap();
-        assert_eq!(game.path, "C:/Among Us");
+        let temp = storage::storage_fixture();
+        let offline = temp.path().join("offline");
+        let text = serde_json::json!({"gamePath":offline, "arch":"x64", "store":"epic", "runtime":"native"}).to_string();
+        let game = migrate_legacy_game(&text).unwrap();
+        assert_eq!(Path::new(&game.path), offline);
         assert_eq!(game.arch, Arch::X64);
         assert_eq!(game.store, Store::Epic);
     }
@@ -1238,8 +1375,38 @@ mod tests {
     }
 
     #[test]
+    fn linked_settings_cannot_import_or_replace_unrelated_data() {
+        let temp = storage::storage_fixture();
+        let app = temp.path().join("app");
+        fs::create_dir(&app).unwrap();
+        let original = temp.path().join("other.json");
+        fs::write(&original, br#"{"setupComplete":true}"#).unwrap();
+        let path = app.join("settings.json");
+        fs::hard_link(&original, &path).unwrap();
+        assert!(matches!(
+            read_settings_at(&path),
+            Err(SettingsError::ManualRecoveryRequired)
+        ));
+        assert_eq!(fs::read(original).unwrap(), br#"{"setupComplete":true}"#);
+        assert_eq!(fs::read(path).unwrap(), br#"{"setupComplete":true}"#);
+    }
+
+    #[test]
+    fn duplicate_storage_pointers_are_preserved_for_manual_recovery() {
+        let temp = storage::storage_fixture();
+        let path = temp.path().join("settings.json");
+        let duplicate = br#"{"storagePath":"first","storagePath":null}"#;
+        fs::write(&path, duplicate).unwrap();
+        assert!(matches!(
+            read_settings_at(&path),
+            Err(SettingsError::ManualRecoveryRequired)
+        ));
+        assert_eq!(fs::read(path).unwrap(), duplicate);
+    }
+
+    #[test]
     fn malformed_parseable_settings_are_sanitized_before_quarantine() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = storage::storage_fixture();
         let path = directory.path().join("settings.json");
         fs::write(
             &path,
@@ -1247,16 +1414,22 @@ mod tests {
         )
         .unwrap();
 
-        let recovered = read_settings_at(&path).unwrap();
-        let ReadSettings::Recovered(warning) = recovered else {
-            panic!("malformed settings should be recovered");
-        };
-        let recovery_name = warning
-            .split_whitespace()
-            .last()
+        let active = RwLock::new(PathBuf::new());
+        for _ in 0..2 {
+            let error = load_startup_at(directory.path(), directory.path(), &active).unwrap_err();
+            assert!(!error.contains("secret-value"));
+            assert!(active.read().unwrap().as_os_str().is_empty());
+        }
+        let entry = fs::read_dir(directory.path())
             .unwrap()
-            .trim_end_matches('.');
-        let recovery = fs::read(directory.path().join(recovery_name)).unwrap();
+            .next()
+            .unwrap()
+            .unwrap();
+        assert!(entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with("settings.corrupt-"));
+        let recovery = fs::read(entry.path()).unwrap();
 
         assert!(!path.exists());
         assert!(!recovery
@@ -1265,8 +1438,10 @@ mod tests {
         assert!(!recovery
             .windows(b"secret-value".len())
             .any(|window| window == b"secret-value"));
-        assert!(warning.contains("sanitized copy"));
-        assert!(!warning.contains("original bytes"));
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&recovery).unwrap()["gameInstances"],
+            "invalid"
+        );
     }
 
     #[test]

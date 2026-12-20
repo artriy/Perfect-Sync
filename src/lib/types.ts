@@ -1,5 +1,3 @@
-// Mirrors the spec data model (UI-facing subset). The Tauri/Rust core will
-// supply these via commands; for now they are populated from mock data.
 
 export type Arch = "x86" | "x64";
 export type Store = "steam" | "epic" | "itch" | "msstore" | "manual";
@@ -33,6 +31,8 @@ export interface ProfileMod {
   managed?: boolean;
   /** a newer release exists; value is the newer version */
   update?: string;
+  updateAsset?: string;
+  personal?: boolean;
   /** installed plugin file name (backend-tracked) */
   file?: string;
   /** exact release asset selected for this installed mod */
@@ -49,7 +49,7 @@ export interface Profile {
   gameInstanceId?: string;
   mods: ProfileMod[];
   /** exact LevelImposter maps installed for this profile */
-  levelImposterMaps?: string[];
+  levelimposterMaps?: string[];
 }
 
 export interface CatalogItem {
@@ -74,6 +74,7 @@ export interface CatalogItem {
 }
 
 export interface ModInstallOption {
+  preferred?: boolean;
   tag: string;
   assetName: string;
   size: number;
@@ -118,11 +119,7 @@ export interface DiffItem {
   trust?: Trust;
 }
 
-export interface GameStatus {
-  store: Store;
-  arch: Arch;
-  running: boolean;
-}
+export type GameStatus = "checking" | "unknown" | "starting" | "running" | "stopping" | "stopped";
 
 /** A detected Among Us install (from the backend `detect_games`). */
 export interface GameInstall {
@@ -157,6 +154,7 @@ export interface UnmanagedPlugin {
   path: string;
   name: string;
   size: number;
+  sha256: string;
   /** whether the bare DLL can be copied into this profile as a local mod */
   importable: boolean;
 }

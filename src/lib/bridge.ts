@@ -21,7 +21,6 @@ import type {
   Runtime,
   Store,
   Settings,
-  Trust,
   UnmanagedPlugin,
 } from "./types";
 
@@ -32,12 +31,8 @@ import {
   recordSupportEvent,
 } from "./supportLog";
 
-const TOWN_OF_US_ID = "au-avengers/tou-mira";
-const TOWN_OF_US_BUNDLED_IDS: Record<string, true> = {
-  "all-of-us-mods/miraapi": true,
-  "nuclearpowered/reactor": true,
-  "miniduikboot/mini.regioninstall": true,
-};
+import { fileTrust, isTou, isTouProvider, satisfiesRequirement, touAssetMatches } from "./bundles";
+import { gamePathKey } from "./gamePath";
 
 /** True when running inside the Tauri shell (vs a plain browser via `pnpm dev`). */
 export const inTauri = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -59,7 +54,10 @@ async function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<T
       `command failed; name=${cmd}; durationMs=${Math.round(performance.now() - started)}; error=${formatSupportError(reason)}`,
     );
     if (/^HTTP status 403$/i.test(message.trim())) {
-      throw "HTTP 403: GitHub's API limit is exhausted. Add a GitHub token in Settings, or retry after the rate-limit reset.";
+      throw new Error("HTTP 403: The server refused access. Check that the release is public and reachable. Retry later if the service is limiting requests.");
+    }
+    if (/^HTTP status 429$/i.test(message.trim())) {
+      throw new Error("HTTP 429: Too many requests. Wait for the service’s rate limit to reset before retrying.");
     }
     throw reason;
   }
@@ -106,6 +104,7 @@ export interface Preview {
   items: DiffItem[];
   gameBuild?: string;
   levelImposterMaps: string[];
+  warnings: string[];
 }
 
 export interface SaveBackupInfo {
@@ -191,7 +190,7 @@ export interface GhRelease {
 function fixtureVersions(repo: string): string[] {
   const versions = new Set<string>();
   const catalogVersion = browserCatalog.find((item) => item.repo === repo || item.id === repo)?.latest;
-  if (catalogVersion) versions.add(catalogVersion);
+  if (catalogVersion && catalogVersion !== "latest") versions.add(catalogVersion);
   for (const profile of browserProfiles) {
     const mod = profile.mods.find((item) => item.repo === repo || item.packageId === repo);
     if (!mod) continue;
@@ -212,8 +211,8 @@ export async function listReleases(repo: string): Promise<GhRelease[]> {
   if (!parsed) throw new Error("Enter a valid GitHub repository or URL.");
   const normalized = `${parsed[1]}/${parsed[2]}`;
   const assetStem = parsed[2].replace(/\.git$/i, "") || "mod";
-  const assetNames = normalized.toLowerCase() === "au-avengers/tou-mira"
-    ? ["TownOfUsMira.dll", "MiraAPI.dll"]
+  const assetNames = isTou(normalized)
+    ? ["TownOfUsMira.dll"]
     : normalized.toLowerCase() === "theotherrolesau/theotherroles"
       ? ["TheOtherRoles.zip"]
       : [`${assetStem}.dll`];
@@ -238,7 +237,7 @@ export async function listInstallOptions(
     profileId,
     limit,
   });
-  if (repo.toLowerCase() === TOWN_OF_US_ID) {
+  if (isTou(repo)) {
     const profile = browserProfiles.find((candidate) => candidate.id === profileId);
     const instance = browserSettings.gameInstances.find(
       (candidate) => candidate.id === profile?.gameInstanceId,
@@ -252,7 +251,8 @@ export async function listInstallOptions(
   return (await listReleases(repo))
     .slice(0, limit)
     .flatMap((release) =>
-      release.assets.map((asset) => ({
+      release.assets.map((asset, index) => ({
+        preferred: index === 0,
         tag: release.tag_name,
         assetName: asset.name,
         size: asset.size,
@@ -267,17 +267,14 @@ export async function listTouSetupOptions(
   if (inTauri) {
     return invoke<ModInstallOption[]>("list_tou_setup_options", { arch, store, runtime });
   }
-  const assetName =
-    arch === "x64"
-      ? "TouMirav1.6.3b2-x64-epic-msstore.zip"
-      : runtime !== "native"
-        ? "TouMirav1.6.3b2-x86-macOS-linux.zip"
-        : "TouMirav1.6.3b2-x86-steam-itch.zip";
+  const platform = arch === "x64" ? "x64-steam-epic-msstore"
+    : runtime !== "native" ? "x86-macOS-linux" : "x86-steam-itch";
   return fixtureVersions("AU-Avengers/TOU-Mira").map((tag) => ({
     tag,
-    assetName,
+    assetName: `TouMira${tag}-${platform}.zip`,
+    preferred: true,
     size: 52 * 1024 * 1024,
-  }));
+  })).filter(({ assetName }) => touAssetMatches(assetName, arch, store, runtime));
 }
 
 function replaceBrowserProfile(profile: Profile): Profile {
@@ -403,7 +400,6 @@ export async function installLocalMod(profile: Profile): Promise<Profile | null>
 }
 
 
-const browserInstalledMaps = new Map<string, Set<string>>();
 
 interface BrowserLevelImposterCallback {
   v: number;
@@ -474,7 +470,7 @@ export async function searchLevelImposterMaps(query: string): Promise<LevelImpos
 export async function listLevelImposterMaps(profileId: string): Promise<string[]> {
   if (inTauri) return invoke<string[]>("list_levelimposter_maps", { profileId });
   const profile = browserProfiles.find((candidate) => candidate.id === profileId);
-  return [...(profile?.levelImposterMaps ?? browserInstalledMaps.get(profileId) ?? [])];
+  return [...(profile?.levelimposterMaps ?? [])];
 }
 
 export async function installLevelImposterMaps(
@@ -513,11 +509,9 @@ export async function installLevelImposterMaps(
       true,
     );
   }
-  const current = new Set(installed.levelImposterMaps ?? browserInstalledMaps.get(profile.id) ?? []);
+  const current = new Set(installed.levelimposterMaps);
   for (const id of mapIds) current.add(id);
-  const levelImposterMaps = [...current].sort();
-  browserInstalledMaps.set(profile.id, new Set(levelImposterMaps));
-  return replaceBrowserProfile({ ...installed, levelImposterMaps });
+  return replaceBrowserProfile({ ...installed, levelimposterMaps: [...current].sort() });
 }
 
 export async function removeLevelImposterMaps(
@@ -530,11 +524,9 @@ export async function removeLevelImposterMaps(
       mapIds,
     });
   }
-  const current = new Set(profile.levelImposterMaps ?? browserInstalledMaps.get(profile.id) ?? []);
+  const current = new Set(profile.levelimposterMaps);
   for (const id of mapIds) current.delete(id);
-  const levelImposterMaps = [...current].sort();
-  browserInstalledMaps.set(profile.id, new Set(levelImposterMaps));
-  return replaceBrowserProfile({ ...profile, levelImposterMaps });
+  return replaceBrowserProfile({ ...profile, levelimposterMaps: [...current].sort() });
 }
 
 /** Native folder picker (Tauri only). Returns the chosen path or null. */
@@ -567,11 +559,7 @@ export async function inspectGame(gamePath: string): Promise<GameInstall> {
   if (inTauri) return invoke<GameInstall>("inspect_game", { gamePath });
   const path = gamePath.trim();
   if (!path) throw new Error("Choose an Among Us folder.");
-  const existing = browserSettings.gameInstances.find(
-    (instance) =>
-      instance.path.trim().replaceAll("\\", "/").replace(/\/+$/u, "").toLocaleLowerCase() ===
-      path.replaceAll("\\", "/").replace(/\/+$/u, "").toLocaleLowerCase(),
-  );
+  const existing = browserSettings.gameInstances.find((instance) => gamePathKey(instance.path) === gamePathKey(path));
   return {
     path: existing?.path ?? path,
     store: existing?.store ?? "manual",
@@ -755,14 +743,23 @@ export async function selectActiveProfile(profileId: string): Promise<void> {
 export async function moveStorage(
   storagePath?: string,
   onProgress?: (progress: OperationProgress) => void,
+  pendingGamePath?: string,
 ): Promise<Settings> {
   if (inTauri) {
     return invoke<Settings>("move_storage", {
       storagePath: storagePath?.trim() || null,
+      pendingGamePath: pendingGamePath ?? null,
       onProgress: progressChannel(onProgress),
     });
   }
   const target = storagePath?.trim() || browserSettings.defaultStoragePath;
+  if (pendingGamePath && target) {
+    const source = gamePathKey(pendingGamePath);
+    const destination = gamePathKey(target);
+    if (source === destination || source.startsWith(`${destination}/`) || destination.startsWith(`${source}/`)) {
+      throw new Error("Storage must be separate from your original game.");
+    }
+  }
   onProgress?.({ phase: "preparing", message: "Validating the new storage location" });
   await delay(120);
   onProgress?.({
@@ -889,9 +886,11 @@ export async function exportSupportBundle(profileId?: string): Promise<string | 
 
 const browserRunning = new Set<string>();
 
-export async function gameRunning(profileId: string): Promise<boolean> {
-  if (inTauri) return invoke<boolean>("game_running", { profileId });
-  return browserRunning.has(profileId);
+export type GameSession = "starting" | "running" | "stopped";
+
+export async function gameRunning(profileId: string): Promise<GameSession> {
+  if (inTauri) return invoke<GameSession>("game_running", { profileId });
+  return browserRunning.has(profileId) ? "running" : "stopped";
 }
 
 export async function stopGame(profileId: string): Promise<boolean> {
@@ -915,7 +914,7 @@ export async function saveProfile(profile: Profile): Promise<Profile> {
     if (!browserSettings.gameInstances.some((instance) => instance.id === saved.gameInstanceId)) {
       throw new Error("Profile refers to an unknown original Among Us source.");
     }
-  } else if (browserSettings.gameInstances.length > 0) {
+  } else if (saved.mods.length && browserSettings.gameInstances.length > 0) {
     throw new Error("Choose and save an original Among Us source for this profile.");
   }
   return replaceBrowserProfile(saved);
@@ -974,17 +973,22 @@ export async function addMod(
   return replaceBrowserProfile({ ...profile, mods: [browserMod, ...profile.mods] });
 }
 
-export async function checkModUpdates(profileId: string, arch: string): Promise<Profile> {
-  if (inTauri) return invoke<Profile>("check_mod_updates", { profileId, arch });
+interface UpdateReport {
+  profile: Profile;
+  failures: string[];
+}
+
+export async function checkModUpdates(profileId: string, arch: string): Promise<UpdateReport> {
+  if (inTauri) return invoke<UpdateReport>("check_mod_updates", { profileId, arch });
   const profile = browserProfiles.find((candidate) => candidate.id === profileId);
   if (!profile) throw new Error("Profile not found.");
-  return replaceBrowserProfile({
-    ...profile,
-    mods: profile.mods.map((mod) => {
-      const latest = browserCatalog.find((item) => item.id === mod.packageId || item.repo === mod.repo)?.latest;
-      return { ...mod, update: latest && latest !== mod.version ? latest : undefined };
-    }),
-  });
+  const mods = await Promise.all(profile.mods.map(async (mod) => {
+    if (!mod.repo || mod.managed || mod.source === "file") return mod;
+    const [latest] = await listInstallOptions(mod.repo, profileId);
+    const update = latest && latest.tag !== mod.version ? latest : undefined;
+    return { ...mod, update: update?.tag, updateAsset: update?.assetName };
+  }));
+  return { profile: { ...profile, mods }, failures: [] };
 }
 
 export async function applyModUpdates(
@@ -993,22 +997,27 @@ export async function applyModUpdates(
   arch: string,
   onProgress?: ProgressHandler,
 ): Promise<Profile> {
+  if (packageIds.length === 0) throw new Error("Choose at least one reviewed mod update.");
+  const updates = packageIds.map((packageId) => {
+    const mod = profile.mods.find((row) => row.packageId === packageId);
+    if (!mod?.update || !mod.updateAsset) throw new Error("This update changed. Review the version and file again.");
+    return { packageId, repo: mod.repo ?? packageId, from: mod.version, tag: mod.update, asset: mod.updateAsset };
+  });
   if (inTauri) {
     return invoke<Profile>("apply_mod_updates", {
       profileId: profile.id,
-      packageIds,
+      updates,
       arch,
       onProgress: progressChannel(onProgress),
     });
   }
-  if (packageIds.length === 0) throw new Error("Choose at least one reviewed mod update.");
-  onProgress?.({ phase: "resolving", message: "Resolving reviewed mod updates" });
+  await simulateBrowserTransfers(updates.map(({ asset }) => asset), onProgress);
   const selected = new Set(packageIds);
   const updated = replaceBrowserProfile({
     ...profile,
     mods: profile.mods.map((mod) =>
       selected.has(mod.packageId) && mod.update
-        ? { ...mod, version: mod.update, update: undefined }
+        ? { ...mod, version: mod.update, asset: mod.updateAsset, update: undefined, updateAsset: undefined }
         : mod,
     ),
   });
@@ -1170,7 +1179,7 @@ function validateManifest(value: unknown): BrowserManifest {
       !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/u.test(mod.id) ||
       mod.id.length > 140 ||
       typeof mod.v !== "string" ||
-      !mod.v.trim() ||
+      !mod.v.trim() || mod.v.trim() !== mod.v || /[\u0000-\u001f\u007f]/u.test(mod.v) ||
       mod.v.length > 128 ||
       (mod.a != null &&
         (typeof mod.a !== "string" ||
@@ -1211,55 +1220,42 @@ async function decodeBrowserCode(code: string): Promise<BrowserManifest> {
 }
 
 export async function encodeLobbyCode(profile: Profile): Promise<string> {
+  if (inTauri) return invoke<string>("encode_lobby_code", { profile });
   requireCodecApi();
-  const levelImposterEnabled = profile.mods.some((mod) =>
-    mod.enabled && (mod.packageId.toLowerCase() === "digiworm0/levelimposter"
-      || mod.repo?.toLowerCase() === "digiworm0/levelimposter"),
-  );
-  const townOfUsEnabled = profile.mods.some(
-    (mod) =>
-      mod.enabled &&
-      (mod.packageId.toLowerCase() === TOWN_OF_US_ID ||
-        mod.repo?.toLowerCase() === TOWN_OF_US_ID),
-  );
-  const manifest: BrowserManifest = {
+  const shared = profile.mods.filter((mod) => mod.enabled && !mod.personal && mod.source !== "file" && !mod.tags.includes("loader"));
+  const townOfUs = shared.some((mod) => isTou(mod.packageId));
+  const levelImposter = shared.some((mod) => mod.packageId.toLowerCase() === "digiworm0/levelimposter");
+  const manifest = validateManifest({
     v: 1,
     name: profile.name,
-    mods: profile.mods
-      .filter(
-        (mod) =>
-          mod.enabled &&
-          mod.source !== "file" &&
-          !(
-            townOfUsEnabled &&
-            (TOWN_OF_US_BUNDLED_IDS[mod.packageId.toLowerCase()] === true ||
-              (mod.repo
-                ? TOWN_OF_US_BUNDLED_IDS[mod.repo.toLowerCase()] === true
-                : false))
-          ),
-      )
-      .map((mod) => ({ id: mod.repo ?? mod.packageId, v: mod.version, ...(mod.asset ? { a: mod.asset } : {}) })),
-    ...(levelImposterEnabled && profile.levelImposterMaps?.length ? { maps: profile.levelImposterMaps } : {}),
-  };
-  const body = bytesToBase64Url(await gzip(new TextEncoder().encode(JSON.stringify(manifest))));
-  return `PERFECT-${body}.${(crc32Ascii(body) & 0xffff).toString(16).padStart(4, "0")}`;
+    mods: shared.filter((mod) => !townOfUs || !isTouProvider(mod.packageId))
+      .map((mod) => ({ id: mod.repo ?? mod.packageId, v: mod.version, a: mod.asset })),
+    ...(levelImposter && profile.levelimposterMaps?.length ? { maps: profile.levelimposterMaps } : {}),
+  });
+  const json = new TextEncoder().encode(JSON.stringify(manifest));
+  if (json.length > MAX_MANIFEST_LENGTH) throw new Error("Lobby manifest is too large.");
+  const body = bytesToBase64Url(await gzip(json));
+  const code = `PERFECT-${body}.${(crc32Ascii(body) & 0xffff).toString(16).padStart(4, "0")}`;
+  if (code.length > MAX_CODE_LENGTH) throw new Error("Lobby code exceeds 64 KiB. Share fewer maps or mods.");
+  return code;
 }
 
-function resolvedPreviewTrust(repo: string | undefined, name: string, trust: Trust | undefined): Trust {
-  const identity = (repo ?? name).toLowerCase();
-  return identity === "bepinex/bepinex" ? "trusted" : (trust ?? "flagged");
+function dependencyWarnings(manifest: BrowserManifest): string[] {
+  const warnings: string[] = [];
+  for (const required of manifest.mods) {
+    const catalog = CATALOG.find((row) => row.id.toLowerCase() === required.id.toLowerCase() || row.repo.toLowerCase() === required.id.toLowerCase());
+    for (const [id, requirement] of Object.entries(catalog?.dependencyVersions ?? {})) {
+      const pinned = manifest.mods.find((mod) => mod.id.toLowerCase() === id.toLowerCase());
+      if (pinned && !satisfiesRequirement(pinned.v, requirement)) warnings.push(`${id} ${pinned.v} is pinned outside the required range ${requirement}. The game may fail to load.`);
+    }
+  }
+  return warnings;
 }
 
 export async function previewCode(code: string, installed: [string, string][]): Promise<Preview> {
   if (inTauri) {
-    const preview = await invoke<Preview>("preview_code", { code, installed });
-    return {
-      ...preview,
-      items: preview.items.map((item) => ({
-        ...item,
-        trust: resolvedPreviewTrust(item.repo, item.name, item.trust),
-      })),
-    };
+    const { levelimposterMaps, ...preview } = await invoke<Omit<Preview, "levelImposterMaps"> & { levelimposterMaps: string[] }>("preview_code", { code, installed });
+    return { ...preview, levelImposterMaps: levelimposterMaps ?? [] };
   }
   const manifest = await decodeBrowserCode(code);
   const installedVersions = new Map(installed.map(([id, version]) => [id.toLowerCase(), version]));
@@ -1286,9 +1282,10 @@ export async function previewCode(code: string, installed: [string, string][]): 
             : action === "ok"
               ? `${requested.v}, already installed`
               : `you have ${current}, lobby needs ${requested.v}`,
-        trust: resolvedPreviewTrust(requested.id, catalog?.name ?? requested.id, catalog?.trust),
+        trust: fileTrust(requested.id, requested.a),
       };
     }),
+    warnings: dependencyWarnings(manifest),
     levelImposterMaps: manifest.maps ?? [],
   };
 }
@@ -1298,6 +1295,7 @@ export async function applyLobbyCode(
   code: string,
   arch: string,
   gameInstanceId: string | undefined,
+  confirmed: boolean,
   onProgress?: ProgressHandler,
 ): Promise<Profile> {
   if (inTauri) {
@@ -1305,11 +1303,27 @@ export async function applyLobbyCode(
       code,
       arch,
       gameInstanceId,
+      confirmed,
       onProgress: progressChannel(onProgress),
     });
   }
-  if (!gameInstanceId) throw new Error("Choose an original Among Us source before applying a lobby.");
+  const instance = browserSettings.gameInstances.find((row) => row.id === gameInstanceId);
+  if (!instance || instance.arch !== arch) throw new Error("Choose the original Among Us source for this lobby again.");
   const manifest = await decodeBrowserCode(code);
+  const includesTou = manifest.mods.some((mod) => isTou(mod.id));
+  const pinsProvider = manifest.mods.some((mod) => isTouProvider(mod.id));
+  if (includesTou && pinsProvider) throw new Error("This code pins both Town of Us and a DLL it supplies. Ask the host for a code with one version of each DLL.");
+  const additions = browserSettings.personalMods.filter((mod) => mod.enabled !== false &&
+    !manifest.mods.some((shared) => shared.id.toLowerCase() === mod.repo.toLowerCase()) &&
+    !(includesTou && isTouProvider(mod.repo)) && !(pinsProvider && isTou(mod.repo)));
+  const locals = browserSettings.personalLocalMods?.filter((mod) => mod.enabled !== false) ?? [];
+  if (!confirmed && (dependencyWarnings(manifest).length || manifest.mods.some((mod) => fileTrust(mod.id, mod.a) === "flagged") ||
+      additions.some((mod) => fileTrust(mod.repo, mod.asset) === "flagged") || locals.length)) {
+    throw new Error("Review unknown releases and local DLLs before applying this lobby.");
+  }
+  if (manifest.mods.some((mod) => isTou(mod.id) && mod.a && !touAssetMatches(mod.a, instance.arch, instance.store, instance.runtime))) {
+    throw new Error("The pinned Town of Us file is for another game target. Choose a matching source.");
+  }
   await simulateBrowserTransfers(
     [
       ...manifest.mods.map((requested) => requested.a ?? `${requested.id.split("/").at(-1) ?? "mod"}.dll`),
@@ -1322,9 +1336,11 @@ export async function applyLobbyCode(
     .replace(/[^a-z0-9]+/gu, "-")
     .replace(/^-|-$/gu, "")
     .slice(0, 16) || "imported-lobby";
-  const body = code.slice("PERFECT-".length, code.lastIndexOf("."));
+  const bytes = new TextEncoder().encode(`${code}\0${gameInstanceId}`);
+  const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  const identity = Array.from(digest.subarray(0, 20), (byte) => byte.toString(16).padStart(2, "0")).join("");
   const profile: Profile = {
-    id: `lobby-${slug}-${body.slice(0, 16).toLowerCase()}`,
+    id: `lobby-${slug}-${identity}`,
     name: manifest.name ?? "Imported lobby",
     crewColor: "#ffd23f",
     gameBuild: undefined,
@@ -1347,17 +1363,10 @@ export async function applyLobbyCode(
         asset: requested.a,
       };
     }),
-    levelImposterMaps: manifest.maps ?? [],
+    levelimposterMaps: manifest.maps ?? [],
   };
-  for (const personal of browserSettings.personalMods.filter((candidate) => candidate.enabled !== false)) {
+  for (const personal of additions) {
     const identity = personal.repo.toLowerCase();
-    const existing = profile.mods.find(
-      (mod) => mod.packageId.toLowerCase() === identity || mod.repo?.toLowerCase() === identity,
-    );
-    if (existing) {
-      existing.managed = false;
-      continue;
-    }
     const catalog = browserCatalog.find(
       (item) => item.id.toLowerCase() === identity || item.repo.toLowerCase() === identity,
     );
@@ -1373,9 +1382,12 @@ export async function applyLobbyCode(
       tags: catalog?.tags ?? [],
       managed: false,
       asset: personal.asset,
+      personal: true,
     });
   }
-  browserInstalledMaps.set(profile.id, new Set(profile.levelImposterMaps));
+  for (const local of locals) {
+    profile.mods.push({ packageId: `local/${local.name}`, name: local.name, source: "file", version: "local", versions: [], enabled: true, personal: true, tags: [] });
+  }
   return replaceBrowserProfile(profile);
 }
 
@@ -1394,7 +1406,7 @@ export async function listUnmanagedPlugins(
 export async function quarantineUnmanagedPlugins(
   gamePath: string,
   profileId: string,
-  paths: string[],
+  paths: Pick<UnmanagedPlugin, "path" | "sha256">[],
 ): Promise<UnmanagedPlugin[]> {
   if (inTauri) {
     return invoke<UnmanagedPlugin[]>("quarantine_unmanaged_plugins", { gamePath, profileId, paths });
@@ -1407,7 +1419,7 @@ export async function quarantineUnmanagedPlugins(
 export async function deleteUnmanagedPlugins(
   gamePath: string,
   profileId: string,
-  paths: string[],
+  paths: Pick<UnmanagedPlugin, "path" | "sha256">[],
 ): Promise<UnmanagedPlugin[]> {
   if (inTauri) {
     return invoke<UnmanagedPlugin[]>("delete_unmanaged_plugins", { gamePath, profileId, paths });
@@ -1420,7 +1432,7 @@ export async function deleteUnmanagedPlugins(
 export async function importUnmanagedPlugins(
   gamePath: string,
   profileId: string,
-  paths: string[],
+  paths: Pick<UnmanagedPlugin, "path" | "sha256">[],
 ): Promise<Profile> {
   if (inTauri) {
     return invoke<Profile>("import_unmanaged_plugins", { gamePath, profileId, paths });
@@ -1515,9 +1527,6 @@ export async function reinstallLoader(
 function beginBrowserLaunch(profileId: string): void {
   if (browserRunning.has(profileId)) throw new Error("This profile is already running.");
   browserRunning.add(profileId);
-  window.setTimeout(() => {
-    browserRunning.delete(profileId);
-  }, 2800);
 }
 
 export async function launchProfile(
@@ -1614,16 +1623,17 @@ export async function checkUpdate(): Promise<UpdateInfo | null> {
 
 /** Download, verify, install, and restart into the pending application update. */
 export async function installUpdate(
+  version: string,
   onProgress?: (progress: OperationProgress) => void,
 ): Promise<void> {
   if (!inTauri) throw new Error("Application updates require the installed desktop app.");
-  const update = pendingAppUpdate ?? await checkForAppUpdate({ timeout: 30_000 });
-  if (!update) throw new Error("Perfect Sync is already up to date.");
-  pendingAppUpdate = update;
+  const update = pendingAppUpdate;
+  if (!update || update.version !== version) throw new Error("The available update changed. Check again to review the new version.");
+  await invoke<void>("check_update_ready");
   let bytesReceived = 0;
   let bytesTotal: number | undefined;
   try {
-    await update.downloadAndInstall((event) => {
+    await update.download((event) => {
       if (event.event === "Started") {
         bytesTotal = event.data.contentLength;
         onProgress?.({
@@ -1643,10 +1653,13 @@ export async function installUpdate(
       } else {
         onProgress?.({
           phase: "finalizing",
-          message: "Installing the verified application update",
+          message: "Checking game sessions before installation",
         });
       }
     });
+    await invoke<void>("check_update_ready");
+    onProgress?.({ phase: "finalizing", message: "Installing the verified update and restarting Perfect Sync" });
+    await update.install();
   } catch (error) {
     pendingAppUpdate = null;
     await update.close().catch(() => undefined);
@@ -1684,8 +1697,19 @@ export function discordShare(name: string, code: string): string {
 
 /** Pull a PERFECT- code out of a raw code, a deep link, or a markdown link. */
 export function extractLobbyCode(input: string): string | null {
-  const match = input.match(/PERFECT-[A-Za-z0-9_-]+\.[0-9a-fA-F]{4}/u);
-  return match ? match[0] : null;
+  if (input.length > MAX_CODE_LENGTH + 4096) return null;
+  const value = input.trim();
+  const url = value.match(/^\[(?:\\.|[^\\\]])*\]\(([^()\s]+)\)$/u)?.[1] ?? value;
+  let code = url;
+  if (url.startsWith(`${LOBBY_SCHEME}://lobby/`)) {
+    code = url.slice(`${LOBBY_SCHEME}://lobby/`.length);
+  } else if (url.startsWith(`${LOBBY_WEB_BASE}#`) || (!inTauri && url.startsWith(`${location.origin}${location.pathname}#`))) {
+    const params = new URLSearchParams(url.slice(url.indexOf("#") + 1));
+    const codes = params.getAll("code");
+    if (codes.length !== 1 || params.getAll("lobby").length > 1 || [...params.keys()].some((key) => key !== "code" && key !== "lobby")) return null;
+    code = codes[0];
+  }
+  return code.length <= MAX_CODE_LENGTH && /^PERFECT-[A-Za-z0-9_-]+\.[0-9a-fA-F]{4}$/u.test(code) ? code : null;
 }
 
 /** Subscribe to incoming perfectsync:// links (cold start + while running). */
@@ -1693,8 +1717,9 @@ export async function onLobbyLink(cb: (code: string) => void): Promise<(() => vo
   const DUPLICATE_EVENT_WINDOW_MS = 1_000;
   let lastDelivery: { code: string; at: number } | null = null;
   const deliver = (urls: string[]) => {
-    const code = urls.map(extractLobbyCode).find((candidate): candidate is string => !!candidate);
-    if (!code) return;
+    const codes = new Set(urls.map(extractLobbyCode).filter((candidate): candidate is string => !!candidate));
+    if (codes.size !== 1) return;
+    const [code] = codes;
     const now = Date.now();
     if (lastDelivery?.code === code && now - lastDelivery.at < DUPLICATE_EVENT_WINDOW_MS) return;
     lastDelivery = { code, at: now };

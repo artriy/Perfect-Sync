@@ -27,6 +27,11 @@ pnpm tauri dev    # native window with Vite hot reload
 pnpm dev          # browser-only mock-data UI at http://localhost:1420
 ```
 
+For the renderer regression checks, run `pnpm dev` and open
+`http://localhost:1420/tests/renderer.html` in a browser. The page mounts the app
+against a disposable IPC fixture. It reports pass or failure in the page title and
+browser console. It does not launch games or access native settings.
+
 ## Local packaged builds
 
 The Windows-only quick path builds the frontend and Rust application, creates an
@@ -95,20 +100,15 @@ dependency install, production npm and RustSec advisory audits, frontend type-ch
 production build, Rust formatting and Clippy checks, and the full all-features workspace
 test suite using Rust 1.88.0.
 
-Only after validation succeeds does the workflow create a **draft prerelease**. An
-existing release may be reused only while it is still a draft; all of its old assets
-are deleted before any build starts. Four build jobs package Windows x64, Linux x64,
-macOS x64, and macOS arm64. Every build host runs the locked all-features workspace
-tests before Tauri bundles with locked Cargo resolution. The jobs validate the expected
-installers/bundles (including package/container shape, nonempty content, hashes, and the
-macOS bundle's ad-hoc signature) before uploading only those packages to the draft.
+After validation the workflow creates a draft release, not a prerelease. The build
+matrix packages Windows x64, Linux x64, macOS x64 and macOS arm64 at the same commit.
+Every build host runs the locked all-features workspace tests before bundling.
 
-The publish job runs only after every matrix build succeeds. It requires exactly seven
-assets—one MSI, one NSIS setup EXE, one DEB, one RPM, one AppImage, and two DMGs—then
-force-fetches the tag and confirms it still peels to the validated commit immediately
-before making the draft visible as a GitHub **prerelease**. Push and manual runs for the
-same effective tag share one concurrency group. A validation, build, asset-shape, or
-stale/moved-tag failure leaves the release non-public.
+The publish job requires an MSI, an NSIS setup EXE, a DEB, an RPM, an AppImage and two
+DMGs. It also checks for the Windows and Linux updater signatures, both signed macOS
+update archives and `latest.json`. For all four platforms the manifest must list a
+signature, the expected version and a download URL referring to an uploaded asset.
+The job fetches the tag again and checks its commit before publishing the release.
 
 ## Signing, runtime downloads, and updates
 
@@ -127,6 +127,8 @@ stale/moved-tag failure leaves the release non-public.
 - **BepInEx:** setup downloads a bounded loader package at runtime, caches it per build
   and game architecture under the application-data directory, and retains a previously
   verified working cache if an online refresh fails.
-- **Application updates:** v0.1.0 only checks the canonical GitHub Releases page and
-  notifies the user. The user opens that page and manually downloads/installs the new
-  package. There is no signed automatic updater.
+- **Application updates:** the installed app checks the configured release feed.
+  The user chooses when to install and restart. The updater checks the signature
+  using the configured public key. This is separate from OS code signing. The app
+  checks for active managed game sessions before downloading and before installing.
+  A local build without a release signing key is not a signed updater artifact.

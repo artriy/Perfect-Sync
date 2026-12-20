@@ -43,22 +43,26 @@ pub fn arch_for_store(store: Store) -> Arch {
     }
 }
 
-/// Read a PE's COFF machine field to tell x86 from x64. Works for any Windows
-/// build regardless of host OS (the game is always a Windows exe). `None` when
-/// the file is missing or not a PE, so callers fall back to the store's arch.
 pub fn exe_arch(exe: &Path) -> Option<Arch> {
-    use std::io::Read;
-    let mut buf = [0u8; 4096];
-    let n = fs::File::open(exe).ok()?.read(&mut buf).ok()?;
-    let b = &buf[..n];
-    if b.len() < 0x40 || &b[0..2] != b"MZ" {
+    use std::io::{Read, Seek, SeekFrom};
+    crate::profile::reject_reparse(exe).ok()?;
+    if !exe.is_file() {
         return None;
     }
-    let e = u32::from_le_bytes(b[0x3C..0x40].try_into().ok()?) as usize;
-    if b.len() < e + 6 || &b[e..e + 4] != b"PE\0\0" {
+    let mut file = fs::File::open(exe).ok()?;
+    let mut dos = [0; 64];
+    file.read_exact(&mut dos).ok()?;
+    let offset = u32::from_le_bytes(dos[60..64].try_into().ok()?);
+    if &dos[..2] != b"MZ" || offset < 64 {
         return None;
     }
-    match u16::from_le_bytes(b[e + 4..e + 6].try_into().ok()?) {
+    file.seek(SeekFrom::Start(u64::from(offset))).ok()?;
+    let mut header = [0; 6];
+    file.read_exact(&mut header).ok()?;
+    if &header[..4] != b"PE\0\0" {
+        return None;
+    }
+    match u16::from_le_bytes([header[4], header[5]]) {
         0x014c => Some(Arch::X86),
         0x8664 => Some(Arch::X64),
         _ => None,
@@ -98,9 +102,15 @@ pub fn detect_build(game_dir: &Path) -> Option<String> {
         .map(|(_, version)| version)
 }
 
-/// Verify actual directory write access instead of trusting a read-only bit,
-/// which does not reflect WindowsApps/Game Pass ACLs.
 pub fn is_writable_game_dir(game_dir: &Path) -> bool {
+    fs::symlink_metadata(game_dir)
+        .is_ok_and(|metadata| metadata.is_dir() && !metadata.permissions().readonly())
+}
+
+pub fn probe_managed_workspace(game_dir: &Path) -> bool {
+    if crate::profile::reject_reparse(game_dir).is_err() {
+        return false;
+    }
     let probe = game_dir.join(format!(".perfectsync-write-test-{}", std::process::id()));
     match fs::OpenOptions::new()
         .write(true)
@@ -115,21 +125,20 @@ pub fn is_writable_game_dir(game_dir: &Path) -> bool {
     }
 }
 
-/// Build a GameInstall, reading the real exe's bitness when present and falling
-/// back to the store's known arch.
-fn make_install(path: PathBuf, store: Store, runtime: Runtime) -> GameInstall {
-    let arch =
-        exe_arch(&path.join(crate::process::GAME_EXE)).unwrap_or_else(|| arch_for_store(store));
+fn make_install(path: PathBuf, store: Store, runtime: Runtime) -> Option<GameInstall> {
+    path.to_str()?;
+    crate::profile::reject_reparse(&path).ok()?;
+    let arch = exe_arch(&path.join(crate::process::GAME_EXE))?;
     let build = detect_build(&path);
     let writable = is_writable_game_dir(&path);
-    GameInstall {
+    Some(GameInstall {
         path,
         store,
         arch,
         runtime,
         build,
         writable,
-    }
+    })
 }
 
 /// Native on Windows, Proton on Linux, and Wine on other hosts.
@@ -158,7 +167,15 @@ pub fn parse_libraryfolders(vdf: &str) -> Vec<PathBuf> {
 /// Extract the `installdir` from a Steam `appmanifest_*.acf`.
 pub fn parse_acf_installdir(acf: &str) -> Option<String> {
     let re = regex::Regex::new(r#""installdir"\s*"([^"]*)""#).unwrap();
-    re.captures(acf).map(|c| unescape_vdf(&c[1]))
+    let name = unescape_vdf(&re.captures(acf)?[1]);
+    if name.is_empty()
+        || name.ends_with(['.', ' '])
+        || name.contains(['/', '\\', ':'])
+        || name.chars().any(char::is_control)
+    {
+        return None;
+    }
+    Some(name)
 }
 
 fn same_path(left: &Path, right: &Path) -> bool {
@@ -180,10 +197,21 @@ fn push_unique_path(paths: &mut Vec<PathBuf>, candidate: PathBuf) {
 }
 
 fn steam_library_roots(steam_root: &Path) -> Option<Vec<PathBuf>> {
-    let vdf = fs::read_to_string(steam_root.join("steamapps").join("libraryfolders.vdf")).ok()?;
-    let mut libraries = vec![steam_root.to_path_buf()];
+    let root = if cfg!(unix)
+        && (steam_root.ends_with(".steam/steam") || steam_root.ends_with(".steam/root"))
+    {
+        fs::canonicalize(steam_root).ok()?
+    } else {
+        steam_root.to_path_buf()
+    };
+    let steamapps = root.join("steamapps");
+    crate::profile::reject_reparse(&steamapps).ok()?;
+    let vdf = fs::read_to_string(steamapps.join("libraryfolders.vdf")).ok()?;
+    let mut libraries = vec![root];
     for library in parse_libraryfolders(&vdf) {
-        push_unique_path(&mut libraries, library);
+        if library.is_absolute() {
+            push_unique_path(&mut libraries, library);
+        }
     }
     Some(libraries)
 }
@@ -196,6 +224,13 @@ pub fn locate_steam_all(steam_root: &Path) -> Vec<GameInstall> {
     let mut found = Vec::new();
     for library in libraries {
         let steamapps = library.join("steamapps");
+        let common = steamapps.join("common");
+        if crate::profile::reject_reparse(&library).is_err()
+            || crate::profile::reject_reparse(&steamapps).is_err()
+            || crate::profile::reject_reparse(&common).is_err()
+        {
+            continue;
+        }
         let acf = steamapps.join(format!("appmanifest_{STEAM_APP_ID}.acf"));
         let Ok(acf_text) = fs::read_to_string(&acf) else {
             continue;
@@ -203,13 +238,15 @@ pub fn locate_steam_all(steam_root: &Path) -> Vec<GameInstall> {
         let Some(installdir) = parse_acf_installdir(&acf_text) else {
             continue;
         };
-        let game = steamapps.join("common").join(installdir);
+        let game = common.join(installdir);
         if game.join(crate::process::GAME_EXE).is_file()
             && !found
                 .iter()
                 .any(|install: &GameInstall| same_path(&install.path, &game))
         {
-            found.push(make_install(game, Store::Steam, steam_runtime()));
+            if let Some(install) = make_install(game, Store::Steam, steam_runtime()) {
+                found.push(install);
+            }
         }
     }
     found
@@ -247,8 +284,10 @@ pub fn locate_epic(manifests_dir: &Path) -> Option<GameInstall> {
         }
         if let Ok(text) = fs::read_to_string(entry.path()) {
             if let Some(loc) = parse_epic_manifest(&text) {
-                if loc.join(crate::process::GAME_EXE).is_file() {
-                    return Some(make_install(loc, Store::Epic, Runtime::Native));
+                if loc.is_absolute() {
+                    if let Some(install) = make_install(loc, Store::Epic, Runtime::Native) {
+                        return Some(install);
+                    }
                 }
             }
         }
@@ -291,10 +330,9 @@ fn locate_msstore_all() -> Vec<GameInstall> {
         let Some(game_dir) = find_exe_dir(&registered, 3) else {
             continue;
         };
-        push_unique_install(
-            &mut found,
-            make_install(game_dir, Store::Msstore, Runtime::Native),
-        );
+        if let Some(install) = make_install(game_dir, Store::Msstore, Runtime::Native) {
+            push_unique_install(&mut found, install);
+        }
     }
     found
 }
@@ -434,6 +472,7 @@ fn home_dir() -> Option<PathBuf> {
 /// Depth-limited search for the dir holding `Among Us.exe`, skipping noisy
 /// system trees so scanning a Wine `drive_c` stays cheap.
 fn find_exe_dir(root: &Path, depth: usize) -> Option<PathBuf> {
+    crate::profile::reject_reparse(root).ok()?;
     if root.join(crate::process::GAME_EXE).is_file() {
         return Some(root.to_path_buf());
     }
@@ -506,14 +545,13 @@ fn locate_in_prefix(prefix: &Path, fallback_store: Store, runtime: Runtime) -> O
     ] {
         let dir = drive_c.join(c);
         if dir.join(crate::process::GAME_EXE).is_file() {
-            return Some(make_install(
-                dir.clone(),
-                store_for_path(&dir, fallback_store),
-                runtime,
-            ));
+            let store = store_for_path(&dir, fallback_store);
+            if let Some(install) = make_install(dir, store, runtime) {
+                return Some(install);
+            }
         }
     }
-    find_exe_dir(&drive_c, 5).map(|dir| {
+    find_exe_dir(&drive_c, 5).and_then(|dir| {
         let store = store_for_path(&dir, fallback_store);
         make_install(dir, store, runtime)
     })
@@ -673,6 +711,99 @@ mod tests {
     use super::*;
     use std::fs;
 
+    fn pe(machine: u16, offset: usize) -> Vec<u8> {
+        let mut bytes = vec![0; offset + 24];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[60..64].copy_from_slice(&(offset as u32).to_le_bytes());
+        bytes[offset..offset + 4].copy_from_slice(b"PE\0\0");
+        bytes[offset + 4..offset + 6].copy_from_slice(&machine.to_le_bytes());
+        bytes
+    }
+
+    #[test]
+    fn reads_late_pe_headers_and_rejects_invalid_offsets_and_machines() {
+        let tmp = tempfile::tempdir().unwrap();
+        let exe = tmp.path().join("Among Us.exe");
+        fs::write(&exe, pe(0x8664, 8192)).unwrap();
+        assert_eq!(exe_arch(&exe), Some(Arch::X64));
+        fs::write(&exe, pe(0xaa64, 64)).unwrap();
+        assert_eq!(exe_arch(&exe), None);
+        let mut invalid = pe(0x014c, 64);
+        invalid.copy_within(64..70, 8);
+        for offset in [8_u32, 84, u32::MAX] {
+            invalid[60..64].copy_from_slice(&offset.to_le_bytes());
+            fs::write(&exe, &invalid).unwrap();
+            assert_eq!(exe_arch(&exe), None);
+        }
+    }
+
+    #[test]
+    fn steam_discovery_rejects_escaping_install_names_and_unsupported_pe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        let game = write_steam_registration(root, root, "Among Us");
+        fs::write(game.join(crate::process::GAME_EXE), pe(0xaa64, 64)).unwrap();
+        assert!(locate_steam_all(root).is_empty());
+        for name in ["", "..", "../game", "/game", r"..\game", "C:game", "game."] {
+            assert_eq!(
+                parse_acf_installdir(&format!(r#""installdir" "{name}""#)),
+                None
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn known_steam_root_aliases_yield_one_real_game_path_without_following_game_links() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = fs::canonicalize(tmp.path()).unwrap();
+        let root = home.join(".local/share/Steam");
+        let game = write_steam_registration(&root, &root, "Among Us");
+        fs::create_dir(home.join(".steam")).unwrap();
+        let mut roots = Vec::new();
+        for relative in [".steam/steam", ".steam/root"] {
+            let path = home.join(relative);
+            std::os::unix::fs::symlink(&root, &path).unwrap();
+            assert_eq!(locate_steam(&path).unwrap().path, game);
+            roots.push(SteamRoot {
+                path,
+                client: SteamClient::Native,
+            });
+        }
+        let installs = steam_installs_from_roots(&roots);
+        assert_eq!(installs.len(), 1);
+        assert_eq!(installs[0].0.path, game);
+        let common = root.join("steamapps/common");
+        let moved = home.join("other");
+        fs::rename(&common, &moved).unwrap();
+        std::os::unix::fs::symlink(moved, common).unwrap();
+        assert!(steam_installs_from_roots(&roots).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn game_discovery_does_not_follow_redirected_install_folders() {
+        let tmp = tempfile::tempdir().unwrap();
+        let game = write_steam_registration(tmp.path(), tmp.path(), "Among Us");
+        let moved = tmp.path().join("outside");
+        fs::rename(&game, &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, &game).unwrap();
+        assert!(locate_steam_all(tmp.path()).is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_unicode_install_is_not_rebound_to_a_lossy_lookalike() {
+        use std::os::unix::ffi::OsStringExt;
+        let tmp = tempfile::tempdir().unwrap();
+        let game = tmp
+            .path()
+            .join(std::ffi::OsString::from_vec(b"game-\xff".to_vec()));
+        fs::create_dir(&game).unwrap();
+        fs::write(game.join(crate::process::GAME_EXE), pe(0x014c, 64)).unwrap();
+        assert!(make_install(game, Store::Manual, Runtime::Wine).is_none());
+    }
+
     fn write_steam_registration(root: &Path, library: &Path, install_dir: &str) -> PathBuf {
         let root_steamapps = root.join("steamapps");
         fs::create_dir_all(&root_steamapps).unwrap();
@@ -684,7 +815,7 @@ mod tests {
         let steamapps = library.join("steamapps");
         let game = steamapps.join("common").join(install_dir);
         fs::create_dir_all(&game).unwrap();
-        fs::write(game.join(crate::process::GAME_EXE), b"MZ").unwrap();
+        fs::write(game.join(crate::process::GAME_EXE), pe(0x014c, 64)).unwrap();
         fs::write(
             steamapps.join(format!("appmanifest_{STEAM_APP_ID}.acf")),
             format!(r#""AppState" {{ "installdir" "{install_dir}" }}"#),
@@ -775,13 +906,18 @@ HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\GamingServices\PackageRepository\Root\two
     }
 
     #[test]
-    fn write_probe_cleans_up_after_itself() {
+    fn source_inspection_does_not_probe_and_managed_probe_cleans_up() {
         let temp = tempfile::tempdir().unwrap();
-        assert!(is_writable_game_dir(temp.path()));
-        assert!(!temp
+        let probe = temp
             .path()
-            .join(format!(".perfectsync-write-test-{}", std::process::id()))
-            .exists());
+            .join(format!(".perfectsync-write-test-{}", std::process::id()));
+        fs::write(&probe, b"unrelated").unwrap();
+        assert!(is_writable_game_dir(temp.path()));
+        assert!(!probe_managed_workspace(temp.path()));
+        assert_eq!(fs::read(&probe).unwrap(), b"unrelated");
+        fs::remove_file(&probe).unwrap();
+        assert!(probe_managed_workspace(temp.path()));
+        assert!(!probe.exists());
     }
 
     #[test]
@@ -795,7 +931,7 @@ HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\GamingServices\PackageRepository\Root\two
                 .join("common")
                 .join("Among Us")
                 .join(crate::process::GAME_EXE),
-            b"MZ",
+            pe(0x014c, 64),
         )
         .unwrap();
         // libraryfolders.vdf points at this same root as library "0"
@@ -962,7 +1098,7 @@ HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\GamingServices\PackageRepository\Root\two
         ] {
             let game = prefix.join("drive_c/Games").join(name);
             fs::create_dir_all(&game).unwrap();
-            fs::write(game.join(crate::process::GAME_EXE), b"MZ").unwrap();
+            fs::write(game.join(crate::process::GAME_EXE), pe(0x014c, 64)).unwrap();
         }
 
         let mut found = Vec::new();

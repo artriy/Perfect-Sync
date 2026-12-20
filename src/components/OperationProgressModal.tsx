@@ -1,6 +1,6 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import { Check, CircleNotch, Clock, DownloadSimple, ShieldCheck } from "@phosphor-icons/react";
+import { CircleNotch, Clock, DownloadSimple } from "@phosphor-icons/react";
 import type { OperationProgress } from "../lib/types";
 import { useModalFocus } from "../lib/useModalFocus";
 
@@ -17,13 +17,12 @@ interface OperationProgressModalProps {
   activity: OperationActivity | null;
 }
 
-const PHASES: OperationProgress["phase"][] = ["preparing", "resolving", "downloading", "copying", "finalizing"];
 const PHASE_LABELS: Record<OperationProgress["phase"], string> = {
-  preparing: "Prepare",
-  resolving: "Resolve",
-  downloading: "Download",
-  copying: "Copy",
-  finalizing: "Finish",
+  preparing: "Preparing",
+  resolving: "Finding releases",
+  downloading: "Downloading",
+  copying: "Copying files",
+  finalizing: "Finishing",
 };
 
 function formatBytes(bytes: number): string {
@@ -41,8 +40,7 @@ export function OperationProgressModal({ activity }: OperationProgressModalProps
   const reduce = useReducedMotion();
   const modalRef = useRef<HTMLElement>(null);
   const [now, setNow] = useState(Date.now());
-  const keepOpen = useCallback(() => {}, []);
-  useModalFocus(activity !== null, modalRef, keepOpen);
+  useModalFocus(activity !== null, modalRef);
 
   useEffect(() => {
     if (!activity) return;
@@ -51,7 +49,6 @@ export function OperationProgressModal({ activity }: OperationProgressModalProps
     return () => window.clearInterval(timer);
   }, [activity?.id]);
 
-  const phaseIndex = activity ? PHASES.indexOf(activity.phase) : 0;
   const bytesReceived = activity?.bytesReceived ?? 0;
   const bytesTotal = activity?.bytesTotal ?? 0;
   const hasByteTotal = bytesTotal > 0;
@@ -65,7 +62,6 @@ export function OperationProgressModal({ activity }: OperationProgressModalProps
     <AnimatePresence>
       {activity && (
         <motion.div
-          data-modal-exempt
           className="fixed inset-0 z-[90] grid place-items-center p-4 sm:p-6"
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
@@ -75,7 +71,6 @@ export function OperationProgressModal({ activity }: OperationProgressModalProps
           <div
             aria-hidden="true"
             className="absolute inset-0 bg-[rgba(6,4,18,0.64)]"
-            style={{ backdropFilter: "blur(5px) saturate(115%)" }}
           />
           <motion.section
             ref={modalRef}
@@ -88,7 +83,7 @@ export function OperationProgressModal({ activity }: OperationProgressModalProps
             animate={{ opacity: 1, y: 0, scale: 1, filter: "blur(0px)" }}
             exit={reduce ? { opacity: 0 } : { opacity: 0, y: 10, scale: 0.985, filter: "blur(5px)" }}
             transition={{ duration: reduce ? 0.01 : 0.34, ease: [0.16, 1, 0.3, 1] }}
-            className="glass-strong relative w-full max-w-[520px] overflow-hidden rounded-3xl px-5 py-5 sm:px-7 sm:py-6"
+            className="glass-strong scroll-region relative max-h-[calc(100dvh-3rem)] w-full max-w-[510px] overflow-y-auto rounded-2xl p-6"
           >
             <div aria-hidden="true" className="accent-grad absolute inset-x-0 top-0 h-px opacity-90" />
 
@@ -99,14 +94,11 @@ export function OperationProgressModal({ activity }: OperationProgressModalProps
                 ) : (
                   <CircleNotch size={23} weight="bold" className={reduce ? "" : "animate-spin"} aria-hidden="true" />
                 )}
-                <span className={`absolute -top-1 -right-1 h-2.5 w-2.5 rounded-full bg-[#5be3b0] ring-4 ring-[#17102d] ${reduce ? "" : "animate-pulse"}`} aria-hidden="true" />
               </div>
 
               <div className="min-w-0 flex-1">
                 <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1">
-                  <span className="flex items-center gap-1.5 text-[11px] font-bold tracking-[0.12em] text-[#83efc7] uppercase">
-                    <span className="h-1.5 w-1.5 rounded-full bg-current" aria-hidden="true" /> Live progress
-                  </span>
+                  <span className="text-[13px] font-medium text-accent">{PHASE_LABELS[activity.phase]}</span>
                   <span className="flex shrink-0 items-center gap-1.5 font-mono text-[11.5px] text-ink-faint" aria-label={`${formatElapsed(now - activity.startedAt)} elapsed`}>
                     <Clock size={13} aria-hidden="true" /> {formatElapsed(now - activity.startedAt)}
                   </span>
@@ -118,7 +110,6 @@ export function OperationProgressModal({ activity }: OperationProgressModalProps
             </header>
 
             <div className="mt-6 min-w-0">
-              <p className="text-[12px] font-semibold text-[#b9dfff]">{PHASE_LABELS[activity.phase]} in progress</p>
               <p id="operation-progress-message" aria-live="polite" aria-atomic="true" className="mt-1 min-h-6 break-words text-[15px] leading-6 text-ink-dim [overflow-wrap:anywhere]">
                 {activity.message}
               </p>
@@ -130,7 +121,7 @@ export function OperationProgressModal({ activity }: OperationProgressModalProps
                 aria-valuemin={0}
                 aria-valuemax={hasByteTotal ? 100 : undefined}
                 aria-valuenow={percentage ?? undefined}
-                aria-valuetext={percentage === null ? `${PHASE_LABELS[activity.phase]} in progress` : `${percentage}% complete`}
+                aria-valuetext={percentage === null ? PHASE_LABELS[activity.phase] : `${percentage}% of this transfer`}
               >
                 {percentage === null ? (
                   <motion.div
@@ -155,38 +146,16 @@ export function OperationProgressModal({ activity }: OperationProgressModalProps
                     {formatBytes(activity.bytesReceived)}{activity.bytesTotal ? ` / ${formatBytes(activity.bytesTotal)}` : " received"}
                   </span>
                 ) : (
-                  <span>Working transactionally</span>
+                  <span>{PHASE_LABELS[activity.phase]}</span>
                 )}
                 <span>{percentage === null ? "Still working" : `${percentage}%`}</span>
               </div>
             </div>
 
-            <ol className="mt-6 grid grid-cols-5" aria-label="Installation stages">
-              {PHASES.map((phase, index) => {
-                const complete = index < phaseIndex;
-                const current = index === phaseIndex;
-                return (
-                  <li key={phase} className="relative min-w-0 text-center">
-                    {index > 0 && (
-                      <span aria-hidden="true" className={`absolute top-[6px] right-1/2 h-px w-full ${index <= phaseIndex ? "bg-[#7aa2ff]" : "bg-white/14"}`} />
-                    )}
-                    <span
-                      aria-hidden="true"
-                      className={`relative mx-auto grid h-3.5 w-3.5 place-items-center rounded-full border ${complete ? "border-[#5be3b0] bg-[#5be3b0] text-[#061c16]" : current ? "border-[#8fcaff] bg-[#233d78] shadow-[0_3px_12px_rgba(91,192,255,0.35)]" : "border-white/20 bg-[#17112d]"}`}
-                    >
-                      {complete && <Check size={9} weight="bold" />}
-                    </span>
-                    <span className={`mt-2 block truncate px-1 text-[10.5px] ${current ? "font-semibold text-ink" : complete ? "text-ink-dim" : "text-ink-faint"}`}>
-                      {PHASE_LABELS[phase]}
-                    </span>
-                  </li>
-                );
-              })}
-            </ol>
-
-            <p id="operation-progress-safety" className="mt-6 flex items-start gap-2 border-t border-white/10 pt-4 text-[12.5px] leading-5 text-ink-faint">
-              <ShieldCheck size={16} weight="fill" className="mt-0.5 shrink-0 text-[#79e6bd]" aria-hidden="true" />
-              Changes stay staged until every download is verified. Perfect Sync replaces live files only when the whole operation is ready.
+            <p id="operation-progress-safety" className="mt-5 border-t border-white/10 pt-4 text-[13px] text-ink-muted">
+              {activity.scope === "launch" ? "Keep this window open. Check your game store for a sign-in prompt. First launch may take several minutes."
+                : activity.scope === "storage" ? "Keep both drives connected until the move finishes."
+                : "Keep Perfect Sync open until this operation finishes."}
             </p>
           </motion.section>
         </motion.div>

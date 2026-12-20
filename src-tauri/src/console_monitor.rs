@@ -1,6 +1,9 @@
+use perfect_sync_core::process::ConsoleProcess;
 #[cfg(windows)]
 use std::ffi::OsStr;
 use std::io;
+#[cfg(windows)]
+use std::os::windows::io::{AsRawHandle, RawHandle};
 use std::path::Path;
 use std::time::Duration;
 #[cfg(windows)]
@@ -8,96 +11,107 @@ use std::time::Instant;
 
 #[cfg(windows)]
 pub fn wait_for_game_and_submit_enter(
+    helper: &mut ConsoleProcess,
+    game_dir: &Path,
+    timeout: Duration,
+) -> io::Result<()> {
+    monitor_console(helper, helper.id(), game_dir, timeout)
+}
+
+#[cfg(windows)]
+fn process_exited(process: &impl AsRawHandle, wait_ms: u32) -> io::Result<bool> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn WaitForSingleObject(handle: RawHandle, milliseconds: u32) -> u32;
+    }
+
+    match unsafe { WaitForSingleObject(process.as_raw_handle(), wait_ms) } {
+        0 => Ok(true),
+        0x102 => Ok(false),
+        _ => Err(io::Error::last_os_error()),
+    }
+}
+
+#[cfg(windows)]
+fn monitor_console(
+    helper: &impl AsRawHandle,
     helper_pid: u32,
     game_dir: &Path,
     timeout: Duration,
 ) -> io::Result<()> {
-    type Handle = *mut std::ffi::c_void;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> Handle;
-        fn WaitForSingleObject(handle: Handle, milliseconds: u32) -> u32;
-        fn CloseHandle(object: Handle) -> i32;
-    }
-
-    const SYNCHRONIZE: u32 = 0x0010_0000;
-    const WAIT_OBJECT_0: u32 = 0;
-    const WAIT_TIMEOUT: u32 = 0x0000_0102;
-    const WAIT_FAILED: u32 = u32::MAX;
-
-    // SAFETY: OpenProcess receives a process id returned by CreateProcessW and
-    // requests only wait access. The returned handle is closed on every path.
-    let helper = unsafe { OpenProcess(SYNCHRONIZE, 0, helper_pid) };
-    if helper.is_null() {
-        return Err(io::Error::last_os_error());
-    }
-
     let deadline = Instant::now() + timeout;
-    let mut game_seen_at = None;
-    let result = loop {
-        match perfect_sync_core::process::try_is_game_dir_running(game_dir) {
-            Ok(true) => {
-                let seen_at = game_seen_at.get_or_insert_with(Instant::now);
-                if seen_at.elapsed() >= Duration::from_secs(3) {
-                    // Process.Start reaches the final helper prompt before this
-                    // stability window elapses. Queue Enter only after this
-                    // workspace's game remains alive; another profile or a
-                    // crash during BepInEx startup must not satisfy launch.
-                    break submit_enter_with_retry(helper_pid);
-                }
-            }
-            Ok(false) if game_seen_at.is_some() => {
-                let _ = submit_enter_with_retry(helper_pid);
-                break Err(io::Error::other(
-                    "The managed Among Us process exited during startup. Check BepInEx/LogOutput.log and BepInEx/ErrorLog.log for the loader failure.",
-                ));
-            }
-            Ok(false) => {}
-            Err(error) => {
-                break Err(io::Error::other(format!(
-                    "couldn't verify the Epic Among Us process: {error}"
-                )))
-            }
+    let mut game = None;
+    let mut wait_ms = 0;
+    loop {
+        if process_exited(helper, wait_ms)? {
+            return Err(io::Error::other(
+                "EpicGamesStarter closed before the managed Among Us game started. Retry and follow any sign-in or error shown in its console.",
+            ));
         }
-
-        if Instant::now() >= deadline {
-            break Err(io::Error::new(
+        if game.is_none() {
+            game = perfect_sync_core::process::running_game_handle(game_dir)
+                .map_err(|error| {
+                    io::Error::other(format!(
+                        "couldn't verify the Epic Among Us process: {error}"
+                    ))
+                })?
+                .map(|handle| (handle, Instant::now()));
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 "Epic authentication did not start the managed Among Us game. Complete any sign-in shown by EpicGamesStarter, then retry.",
             ));
         }
-
-        // Waiting avoids a busy loop while still noticing helper exit.
-        let wait = unsafe { WaitForSingleObject(helper, 250) };
-        match wait {
-            WAIT_OBJECT_0 => {
-                break Err(io::Error::other(
-                    "EpicGamesStarter closed before the managed Among Us game started. Retry and follow any sign-in or error shown in its console.",
-                ))
+        if let Some((handle, seen_at)) = &game {
+            if process_exited(handle, 0)? {
+                let _ = submit_enter_with_retry(helper, helper_pid, deadline);
+                return Err(io::Error::other(
+                    "The managed Among Us process exited during startup. Check BepInEx/LogOutput.log and BepInEx/ErrorLog.log for the loader failure.",
+                ));
             }
-            WAIT_FAILED => break Err(io::Error::last_os_error()),
-            WAIT_TIMEOUT => {}
-            status => {
-                break Err(io::Error::other(format!(
-                    "unexpected process wait status {status}"
-                )))
+            if now.duration_since(*seen_at) >= Duration::from_secs(3) {
+                submit_enter_with_retry(helper, helper_pid, deadline)?;
+                if process_exited(handle, 0)? {
+                    return Err(io::Error::other(
+                        "The managed Among Us process exited during startup.",
+                    ));
+                }
+                return Ok(());
             }
         }
-    };
-
-    // SAFETY: helper is a live handle returned by OpenProcess above.
-    unsafe {
-        CloseHandle(helper);
+        wait_ms = (deadline - now).as_millis().clamp(1, 250) as u32;
     }
-    result
 }
 
 #[cfg(windows)]
-fn submit_enter_with_retry(helper_pid: u32) -> io::Result<()> {
+fn submit_enter_with_retry(
+    helper: &impl AsRawHandle,
+    helper_pid: u32,
+    deadline: Instant,
+) -> io::Result<()> {
+    static CONSOLE_ATTACHMENT: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let mut last_error = None;
     for _ in 0..20 {
-        match submit_enter(helper_pid) {
+        let attempt = {
+            let _attachment = CONSOLE_ATTACHMENT
+                .lock()
+                .map_err(|_| io::Error::other("The Epic console lock is poisoned"))?;
+            if Instant::now() >= deadline {
+                return Err(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "Epic console input timed out",
+                ));
+            }
+            if process_exited(helper, 0)? {
+                return Err(io::Error::other(
+                    "EpicGamesStarter closed before receiving Enter",
+                ));
+            }
+            submit_enter(helper_pid)
+        };
+        match attempt {
             Ok(()) => return Ok(()),
             Err(error) => {
                 last_error = Some(error);
@@ -110,7 +124,7 @@ fn submit_enter_with_retry(helper_pid: u32) -> io::Result<()> {
 
 #[cfg(not(windows))]
 pub fn wait_for_game_and_submit_enter(
-    _helper_pid: u32,
+    _helper: &mut ConsoleProcess,
     _game_dir: &Path,
     _timeout: Duration,
 ) -> io::Result<()> {
@@ -266,6 +280,41 @@ mod tests {
     const TRANSIENT_GAME: &str = "PERFECT_SYNC_TRANSIENT_GAME";
     const FAILURE_MONITOR: &str = "PERFECT_SYNC_FAILURE_MONITOR";
 
+    fn monitor_test_console(pid: u32, game_dir: &Path, timeout: Duration) -> io::Result<()> {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, pid: u32) -> RawHandle;
+        }
+
+        let handle = unsafe { OpenProcess(0x0010_0000, 0, pid) };
+        if handle.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        let helper = unsafe { OwnedHandle::from_raw_handle(handle) };
+        monitor_console(&helper, pid, game_dir, timeout)
+    }
+
+    #[test]
+    fn helper_exit_before_game_is_not_success() {
+        let directory = tempfile::tempdir().unwrap();
+        let mut helper = perfect_sync_core::process::command(std::env::current_exe().unwrap())
+            .arg("--list")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        helper.wait().unwrap();
+        let error = monitor_console(
+            &helper,
+            helper.id(),
+            directory.path(),
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("EpicGamesStarter closed"));
+    }
+
     fn read_console_enter(ready: &std::path::Path) {
         type Handle = *mut std::ffi::c_void;
 
@@ -346,7 +395,7 @@ mod tests {
             .and_then(|value| value.parse().ok())
         {
             let game_dir = PathBuf::from(std::env::var_os(CONSOLE_GAME_DIR).unwrap());
-            wait_for_game_and_submit_enter(pid, &game_dir, Duration::from_secs(15)).unwrap();
+            monitor_test_console(pid, &game_dir, Duration::from_secs(15)).unwrap();
             return;
         }
 
@@ -480,8 +529,7 @@ mod tests {
             .and_then(|value| value.parse().ok())
         {
             let game_dir = PathBuf::from(std::env::var_os(CONSOLE_GAME_DIR).unwrap());
-            let error =
-                wait_for_game_and_submit_enter(pid, &game_dir, Duration::from_secs(5)).unwrap_err();
+            let error = monitor_test_console(pid, &game_dir, Duration::from_secs(5)).unwrap_err();
             assert!(error.to_string().contains("exited during startup"));
             return;
         }

@@ -1,18 +1,15 @@
 @import "tailwindcss";
 
-/* ----- Aurora Glass design tokens ----- */
 @theme {
   --font-sans: "Outfit Variable", ui-sans-serif, system-ui, sans-serif;
   --font-mono: "JetBrains Mono Variable", ui-monospace, "Cascadia Code", monospace;
 
-  --color-ink: #f1ecff;
-  --color-ink-dim: #eae4f8;
-  --color-ink-faint: #ded7f3;
-
-  --color-accent: #9b7bff;
-  --color-accent-2: #5bc0ff;
-
-  /* crew spectrum (functional identity colors) */
+  --color-ink: #f6f6ff;
+  --color-ink-dim: #d8dbea;
+  --color-ink-muted: #b5bcd2;
+  --color-ink-faint: #a6aec8;
+  --color-accent: #c4b5ff;
+  --color-accent-2: #80d8ff;
   --color-crew-violet: #9b7bff;
   --color-crew-cyan: #5bc0ff;
   --color-crew-mint: #5be3b0;
@@ -38,59 +35,113 @@ body {
   color: var(--color-ink);
   -webkit-font-smoothing: antialiased;
   text-rendering: optimizeLegibility;
-  /* layered aurora, fixed so panels float over a stable field */
-  background:
-    radial-gradient(55% 70% at 12% 6%, #2c1955 0%, transparent 58%),
-    radial-gradient(60% 80% at 98% 102%, #123b6a 0%, transparent 52%),
-    radial-gradient(42% 52% at 82% -2%, #472377 0%, transparent 55%),
-    linear-gradient(135deg, #120b27, #09142c);
-  background-attachment: fixed;
-  overflow: hidden; /* desktop-app shell: inner regions scroll, not the page */
+  background: #101321;
+  overflow: hidden;
 }
 
-/* ----- glass surfaces (real refraction, not just blur) ----- */
-.glass {
-  background: rgba(255, 255, 255, 0.045);
-  backdrop-filter: blur(14px) saturate(125%);
-  -webkit-backdrop-filter: blur(14px) saturate(125%);
-  border: 1px solid rgba(255, 255, 255, 0.09);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.05);
+button:not(:disabled), select:not(:disabled), summary {
+  cursor: pointer;
 }
 
-.glass-2 {
-  background: rgba(255, 255, 255, 0.055);
-  backdrop-filter: blur(14px) saturate(125%);
-  -webkit-backdrop-filter: blur(14px) saturate(125%);
-  border: 1px solid rgba(255, 255, 255, 0.1);
+button:disabled, select:disabled {
+  cursor: not-allowed;
+}
+
+option {
+  color: #f6f6ff;
+  background: #191c2f;
+}
+
+.title-bar {
+  background: #10121f;
+  user-select: none;
+}
+
+.profile-rail {
+  background: #131626;
+}
+
+.profile-link {
+  color: var(--color-ink-dim);
+  transition: background-color 120ms;
+}
+
+.profile-link:hover, .mod-list .surface-row:hover {
+  background-color: #ffffff09;
+}
+
+.profile-link[aria-current] {
+  color: var(--color-ink);
+  background: #282a46;
+  border-color: #48496f;
+}
+
+.profile-link[aria-current] .text-ink-faint {
+  color: #cbcee4;
+}
+
+.active-profile {
+  --gutter: clamp(16px, 2.5vw, 42px);
+  background: #171a2b;
+}
+
+.profile-header {
+  background: linear-gradient(100deg, #252540, #1b2035 76%);
+}
+
+.mod-list {
+  background-color: #1c2034;
+}
+
+.mod-list .surface-row {
+  border: 0;
+  background-color: transparent;
+}
+
+.mod-list .surface-row + .surface-row {
+  border-top: 1px solid #ffffff14;
+}
+
+.launch-bar {
+  background: #1e2238;
+}
+
+.glass, .glass-2 {
+  border: 1px solid #ffffff20;
+  background-color: #ffffff0a;
+}
+
+button.glass:not(:disabled):hover, button.glass-2:not(:disabled):hover {
+  border-color: #ffffff42;
+  background-color: #ffffff12;
 }
 
 .surface-row {
-  background: rgba(255, 255, 255, 0.025);
-  border: 1px solid rgba(255, 255, 255, 0.065);
+  background: #ffffff05;
+  border: 1px solid #ffffff14;
 }
 
 .glass-strong {
-  background: rgba(19, 13, 42, 0.9);
-  backdrop-filter: blur(22px) saturate(135%);
-  -webkit-backdrop-filter: blur(22px) saturate(135%);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.1),
-    0 24px 70px rgba(0, 0, 0, 0.46);
+  background: #1c2035;
+  border: 1px solid #ffffff26;
+  box-shadow: 0 18px 52px #06091566;
 }
 
 .accent-grad {
-  background-image: linear-gradient(90deg, var(--color-accent), var(--color-accent-2));
+  background-image: linear-gradient(105deg, #b4a1ff, #89cfff);
 }
 
 .hairline {
   border-color: rgba(255, 255, 255, 0.1);
 }
 
-/* focus ring consistent across interactive elements */
-.ring-focus:focus-visible {
+html :is(button, summary, input, a, select, textarea, [tabindex], .ring-focus):focus-visible {
   outline: 2px solid var(--color-accent-2);
   outline-offset: 2px;
+}
+
+[role="dialog"]:focus, [role="alertdialog"]:focus {
+  outline: none;
 }
 
 html[data-input-modality="pointer"] .ring-focus:focus {
@@ -169,20 +220,6 @@ html[data-input-modality="pointer"] .ring-focus:focus {
   }
 }
 
-/* ----- accessibility fallbacks ----- */
-@media (prefers-reduced-transparency: reduce) {
-  .glass,
-  .glass-2 {
-    background: rgba(20, 14, 42, 0.94);
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
-  }
-  .glass-strong {
-    background: rgba(24, 16, 50, 0.97);
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
-  }
-}
 
 @media (prefers-reduced-motion: reduce) {
   *,
@@ -202,7 +239,12 @@ html[data-input-modality="pointer"] .ring-focus:focus {
 
   .glass,
   .glass-2,
-  .glass-strong {
+  .glass-strong,
+  .profile-link[aria-current],
+  .profile-header,
+  .profile-rail,
+  .title-bar,
+  .launch-bar {
     color: CanvasText;
     background: Canvas;
     border-color: CanvasText;

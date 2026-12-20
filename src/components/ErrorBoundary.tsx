@@ -54,13 +54,16 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, State> {
             className="glass-strong max-h-[calc(100dvh-2rem)] w-full min-w-0 max-w-lg overflow-y-auto rounded-2xl p-6"
           >
             <h1 id="fatal-error-title" className="text-[18px] font-semibold text-ink">
-              Something went wrong
+              Could not display this view
             </h1>
             <p
               id="fatal-error-details"
               className="mt-2 min-w-0 break-words font-mono text-[12.5px] text-ink-dim [overflow-wrap:anywhere]"
             >
               {formatThrownValue(this.state.error)}
+            </p>
+            <p className="mt-3 text-[14px] text-ink-dim">
+              Reload to reopen your saved profiles. Unsaved changes in this window will be lost.
             </p>
             <button
               type="button"

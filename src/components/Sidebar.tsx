@@ -1,68 +1,63 @@
-import { Plus } from "@phosphor-icons/react";
+import { ArrowUp, Plus } from "@phosphor-icons/react";
+import { isTou, isTouProvider } from "../lib/bundles";
 import type { Profile } from "../lib/types";
+import { ProfileMark } from "./ProfileMark";
 
 interface SidebarProps {
   profiles: Profile[];
   activeId: string;
   busy: boolean;
+  selectionBlocked: boolean;
   onSelect: (id: string) => void;
   onNewProfile: () => void;
 }
 
-export function Sidebar({ profiles, activeId, busy, onSelect, onNewProfile }: SidebarProps) {
+export function Sidebar({ profiles, activeId, busy, selectionBlocked, onSelect, onNewProfile }: SidebarProps) {
   return (
-    <aside className="glass-2 flex min-h-0 w-[244px] shrink-0 flex-col gap-2 overflow-hidden p-3.5 max-[720px]:w-full max-[720px]:flex-row max-[720px]:items-center max-[720px]:p-2.5">
-      <div className="flex items-center justify-between px-1 pb-1 max-[720px]:shrink-0 max-[720px]:gap-2 max-[720px]:pb-0">
-        <span className="text-[11px] font-medium tracking-[0.14em] text-ink-faint uppercase">
-          Profiles
-        </span>
-        <button
-          type="button"
-          disabled={busy}
-          onClick={onNewProfile}
-          className="ring-focus flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[12px] font-semibold text-ink-dim hover:text-ink disabled:cursor-not-allowed disabled:opacity-50"
-        >
-          <Plus size={13} weight="bold" /> New
+    <aside className="profile-rail flex min-h-0 w-[clamp(210px,21vw,272px)] shrink-0 flex-col gap-3 border-r border-white/10 p-3 max-[720px]:w-full max-[720px]:flex-row max-[720px]:items-center max-[720px]:border-r-0 max-[720px]:border-b max-[720px]:py-2">
+      <div className="flex items-center justify-between gap-2 px-2 pt-1 max-[720px]:shrink-0 max-[720px]:px-0 max-[720px]:pt-0">
+        <h2 className="text-[14px] font-semibold text-ink-dim max-[720px]:sr-only">Profiles <span className="ml-1 text-[12px] font-normal text-ink-faint">{profiles.length}</span></h2>
+        <button type="button" disabled={busy} onClick={onNewProfile} aria-label="New profile" className="ring-focus flex h-8 items-center gap-1 rounded-lg px-2 text-[13px] font-medium text-accent hover:bg-white/8 disabled:opacity-50">
+          <Plus size={14} weight="bold" aria-hidden="true" /> New
         </button>
       </div>
-
-      <nav aria-label="Profiles" className="scroll-region flex min-h-0 flex-1 flex-col gap-1.5 overflow-y-auto pr-1 max-[720px]:flex-row max-[720px]:overflow-x-auto max-[720px]:overflow-y-hidden max-[720px]:pr-0">
-        {profiles.map((p) => {
-          const active = p.id === activeId;
-          const updates = p.mods.filter((mod) => mod.update && !mod.managed).length;
-          const mods = p.mods.filter((mod) => !mod.managed).length;
+      <nav aria-label="Profiles" className="scroll-region -mx-1 flex flex-1 flex-col gap-1 overflow-y-auto px-1 py-1 max-[720px]:flex-row max-[720px]:overflow-x-auto max-[720px]:overflow-y-hidden">
+        {profiles.map((profile) => {
+          const selected = activeId === profile.id;
+          const bundle = profile.mods.some((mod) => mod.enabled && isTou(mod.packageId));
+          let enabled = 0;
+          let updates = 0;
+          for (const mod of profile.mods) {
+            if (mod.managed || (bundle && isTouProvider(mod.packageId))) continue;
+            if (mod.enabled) enabled++;
+            if (mod.update) updates++;
+          }
           return (
             <button
-              key={p.id}
+              key={profile.id}
               type="button"
-              onClick={() => onSelect(p.id)}
-              aria-current={active}
-              title={p.name}
-              className={`ring-focus flex shrink-0 items-center gap-2.5 rounded-xl px-2.5 py-2.5 text-left text-[14px] transition-colors disabled:cursor-not-allowed disabled:opacity-50 max-[720px]:min-w-[10rem] ${
-                active
-                  ? "border border-white/[0.18] bg-white/[0.13] text-ink"
-                  : "text-ink-dim hover:bg-white/[0.06]"
-              }`}
+              aria-current={selected ? "page" : undefined}
+              disabled={selectionBlocked}
+              onClick={() => onSelect(profile.id)}
+              title={profile.name}
+              className="profile-link ring-focus flex min-w-0 shrink-0 items-center gap-2.5 rounded-xl border border-transparent px-2.5 py-3 text-left max-[720px]:w-48 max-[720px]:py-1.5"
             >
-              <span className="h-2.5 w-2.5 shrink-0 rounded-full" style={{ background: p.crewColor }} aria-hidden="true" />
-              <span className="min-w-0 flex-1 truncate">{p.name}</span>
+              <ProfileMark color={profile.crewColor} size={34} />
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-[14.5px] leading-5 font-medium">{profile.name}</span>
+                <span className="mt-0.5 block truncate text-[12.5px] leading-4 text-ink-faint">
+                  {!profile.gameInstanceId ? "Choose a game" : enabled ? `${enabled} enabled` : "No mods enabled"}
+                </span>
+              </span>
               {updates > 0 && (
-                <span
-                  className="rounded-md bg-[rgba(255,210,63,0.14)] px-1.5 py-0.5 text-[11px] font-semibold text-[#ffe49a]"
-                  title={`${updates} ${updates === 1 ? "update" : "updates"} available`}
-                  aria-label={`${updates} ${updates === 1 ? "update" : "updates"} available`}
-                >
-                  ↑{updates}
+                <span className="flex items-center gap-0.5 rounded-md bg-[#a18afa]/15 px-1.5 py-1 text-[12px] leading-none font-medium text-[#d3c7ff]" aria-label={`${updates} updates available`}>
+                  <ArrowUp size={11} weight="bold" aria-hidden="true" />{updates}
                 </span>
               )}
-              <span className="text-[12.5px] text-ink-faint" aria-label={`${mods} ${mods === 1 ? "mod" : "mods"}`}>
-                {mods}
-              </span>
             </button>
           );
         })}
       </nav>
-
     </aside>
   );
 }

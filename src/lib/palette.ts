@@ -10,13 +10,12 @@ export const CREW = {
   purple: "#b66bff",
 } as const;
 
-/** tag -> {fg, bg} used by the Pill component. Locked to the Aurora accent family. */
 export const TAG_STYLE: Record<ModTag, { label: string; fg: string; bg: string }> = {
-  "all-client": { label: "all-client", fg: "#e2dafe", bg: "#30234f" },
-  role: { label: "role", fg: "#e2dafe", bg: "#30234f" },
-  "host-only": { label: "host-only", fg: "#ffe7a8", bg: "#4a3509" },
-  map: { label: "map", fg: "#bdf7df", bg: "#123f35" },
-  cosmetic: { label: "cosmetic", fg: "#c7d7ff", bg: "#1c315c" },
-  library: { label: "library", fg: "#e3ddf4", bg: "#302b3e" },
-  loader: { label: "loader", fg: "#e3ddf4", bg: "#302b3e" },
+  "all-client": { label: "Everyone installs", fg: "#d8cfff", bg: "#3b335a" },
+  role: { label: "Roles", fg: "#d8cfff", bg: "#3b335a" },
+  "host-only": { label: "Host only", fg: "#ffe3aa", bg: "#493d2b" },
+  map: { label: "Map", fg: "#86edd1", bg: "#1c4041" },
+  cosmetic: { label: "Cosmetics", fg: "#a6dfff", bg: "#1a3958" },
+  library: { label: "Library", fg: "#c6cde4", bg: "#2e334c" },
+  loader: { label: "Loader", fg: "#c6cde4", bg: "#2e334c" },
 };

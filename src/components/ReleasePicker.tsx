@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { AnimatePresence, motion, useReducedMotion } from "motion/react";
-import { ArrowRight, CaretDown, DownloadSimple, FileArrowDown, Warning, X } from "@phosphor-icons/react";
+import { useEffect, useRef, useState } from "react";
+import { motion, useReducedMotion } from "motion/react";
+import { ArrowRight, FileArrowDown, Warning, X } from "@phosphor-icons/react";
 import { listInstallOptions } from "../lib/bridge";
-import type { ModInstallOption, Trust } from "../lib/types";
+import { touBundleFiles } from "../lib/bundles";
+import type { CatalogItem, GameInstall, ModInstallOption, Trust } from "../lib/types";
 import { useModalFocus } from "../lib/useModalFocus";
 import { TrustBadge } from "./TrustBadge";
 
@@ -13,432 +14,243 @@ interface ReleasePickerProps {
   trust: Trust;
   busy: boolean;
   profileId: string;
+  profileName?: string;
+  instance?: GameInstall | null;
+  catalog?: CatalogItem[];
+  personal?: boolean;
   currentVersion?: string;
   recommendedVersion?: string;
+  requestedTag?: string;
+  requestedAsset?: string;
   onClose: () => void;
   onPick: (repo: string, tag: string, assetName: string) => void | Promise<void>;
 }
 
-interface InstallOptionsResult {
-  repo: string;
-  profileId: string;
-  options: ModInstallOption[];
-}
-
-interface AssetChoice {
-  repo: string;
-  tag: string;
-  assetName: string;
-}
-
 function formatSize(bytes: number): string {
-  if (bytes <= 0) return "size unknown";
-  if (bytes < 1048576) return `${Math.max(1, Math.round(bytes / 1024))} KB`;
-  return `${(bytes / 1048576).toFixed(1)} MB`;
+  if (bytes <= 0) return "Size unknown";
+  if (bytes < 1048576) return `${Math.max(1, Math.round(bytes / 1024))} KiB`;
+  return `${(bytes / 1048576).toFixed(1)} MiB`;
 }
-
-function assetKind(name: string): "DLL" | "ZIP" {
-  return name.toLowerCase().endsWith(".zip") ? "ZIP" : "DLL";
-}
-
 
 const trustDescription: Record<Trust, string> = {
-  trusted: "Trusted catalog repository",
-  community: "Community-listed repository",
-  flagged: "Unverified repository. Confirm the exact asset before installing.",
+  trusted: "The catalog recognizes this repository. It does not authenticate the publisher’s code.",
+  community: "This community listing does not authenticate the publisher’s code.",
+  flagged: "This repository is unverified. Check the owner, release tag and file name before continuing.",
 };
 
-export function ReleasePicker({
-  open,
+export function ReleasePicker(props: ReleasePickerProps) {
+  if (!props.open) return null;
+  const { profileId, repo, instance, requestedTag, requestedAsset, personal, currentVersion, trust } = props;
+  const key = JSON.stringify([profileId, repo, instance?.path, instance?.arch, instance?.store, instance?.runtime, requestedTag, requestedAsset, personal, currentVersion, trust]);
+  return <ReleaseFiles key={key} {...props} />;
+}
+
+function ReleaseFiles({
   repo,
   modName,
-  trust,
+  trust = "flagged",
   busy,
   profileId,
+  profileName,
+  instance,
+  catalog,
+  personal,
   currentVersion,
   recommendedVersion,
+  requestedTag,
+  requestedAsset,
   onClose,
   onPick,
 }: ReleasePickerProps) {
   const reduce = useReducedMotion();
   const modalRef = useRef<HTMLDivElement>(null);
-  const openRef = useRef(open);
-  const currentRepoRef = useRef(repo);
-  const sessionRef = useRef(0);
-  const requestRef = useRef(0);
-  const pickingRef = useRef<string | null>(null);
-  const [result, setResult] = useState<InstallOptionsResult | null>(null);
-  const [loadingKey, setLoadingKey] = useState<string | null>(null);
-  const [error, setError] = useState<{ key: string; message: string } | null>(null);
-  const [confirmation, setConfirmation] = useState<AssetChoice | null>(null);
-  const [picking, setPicking] = useState<string | null>(null);
+  const confirmationRef = useRef<HTMLDivElement>(null);
+  const pickingRef = useRef(false);
+  const pinned = !!requestedTag || !!requestedAsset;
+  const [limit, setLimit] = useState(pinned ? 50 : 10);
+  const [attempt, setAttempt] = useState(0);
+  const [options, setOptions] = useState<ModInstallOption[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+  const [choice, setChoice] = useState<ModInstallOption | null>(null);
+  const [picking, setPicking] = useState(false);
   const [pickError, setPickError] = useState<string | null>(null);
-  const confirmChoice = confirmation?.repo === repo ? confirmation : null;
-
-  openRef.current = open;
-  currentRepoRef.current = repo;
-
-  const closePicker = useCallback(() => {
-    if (pickingRef.current !== null) return;
-    sessionRef.current += 1;
-    requestRef.current += 1;
-    setConfirmation(null);
-    onClose();
-  }, [onClose]);
-
-  useModalFocus(open && confirmChoice === null, modalRef, closePicker);
+  const controlsBusy = busy || picking;
+  const close = () => {
+    if (!busy && !pickingRef.current) onClose();
+  };
+  const cancelChoice = () => {
+    if (!busy && !pickingRef.current) setChoice(null);
+  };
+  useModalFocus(true, modalRef, close);
+  useModalFocus(!!choice, confirmationRef, cancelChoice);
 
   useEffect(() => {
-    sessionRef.current += 1;
-    requestRef.current += 1;
-    setConfirmation(null);
-    setPickError(null);
-    setResult(null);
-    setError(null);
-
-    pickingRef.current = null;
-    setPicking(null);
-    if (!open) {
-      setLoadingKey(null);
-      return;
-    }
-
-    const session = sessionRef.current;
-    const request = ++requestRef.current;
-    const requestedRepo = repo;
-    const requestedProfileId = profileId;
-    const requestKey = `${requestedRepo}\n${requestedProfileId}`;
-    setLoadingKey(requestKey);
-
-    listInstallOptions(requestedRepo, requestedProfileId)
-      .then((options) => {
-        if (
-          !openRef.current ||
-          currentRepoRef.current !== requestedRepo ||
-          sessionRef.current !== session ||
-          requestRef.current !== request
-        ) return;
-        setResult({ repo: requestedRepo, profileId: requestedProfileId, options });
+    let active = true;
+    setLoading(true);
+    setLoadError(null);
+    void listInstallOptions(repo, profileId, limit)
+      .then((files) => {
+        if (!active) return;
+        setOptions(files.filter((file) =>
+          (!requestedTag || file.tag === requestedTag) && (!requestedAsset || file.assetName === requestedAsset),
+        ));
       })
       .catch((reason: unknown) => {
-        if (
-          !openRef.current ||
-          currentRepoRef.current !== requestedRepo ||
-          sessionRef.current !== session ||
-          requestRef.current !== request
-        ) return;
-        setError({
-          key: requestKey,
-          message: reason instanceof Error ? reason.message : String(reason),
-        });
+        if (active) setLoadError(reason instanceof Error ? reason.message : String(reason));
       })
       .finally(() => {
-        if (
-          !openRef.current ||
-          currentRepoRef.current !== requestedRepo ||
-          sessionRef.current !== session ||
-          requestRef.current !== request
-        ) return;
-        setLoadingKey(null);
+        if (active) setLoading(false);
       });
-  }, [open, profileId, repo]);
+    return () => { active = false; };
+  }, [repo, profileId, requestedTag, requestedAsset, limit, attempt]);
 
-  const resultMatches = result?.repo === repo && result.profileId === profileId;
-  const options = resultMatches ? result.options : [];
-  const requestKey = `${repo}\n${profileId}`;
-  const loading = loadingKey === requestKey;
-  const currentError = error?.key === requestKey ? error.message : null;
-  const hasOptions = options.length > 0;
-  const controlsBusy = busy || picking !== null;
-  const updateVersion =
-    recommendedVersion && recommendedVersion !== currentVersion
-      ? recommendedVersion
-      : undefined;
-  const recommendedOption = updateVersion
-    ? options.find((option) => option.tag === updateVersion)
-    : undefined;
-  const latestVersion = recommendedVersion ?? options[0]?.tag;
-  const optionGroups = options.reduce<Array<{ tag: string; options: ModInstallOption[] }>>(
-    (groups, option) => {
-      const current = groups.at(-1);
-      if (current?.tag === option.tag) current.options.push(option);
-      else groups.push({ tag: option.tag, options: [option] });
-      return groups;
-    },
-    [],
-  );
-
-  const install = async (choice: AssetChoice) => {
-    if (choice.repo !== currentRepoRef.current || pickingRef.current !== null || busy) return;
-    const key = `${choice.repo}\n${choice.tag}\n${choice.assetName}`;
-    const session = sessionRef.current;
-    pickingRef.current = key;
-    setPicking(key);
+  const confirm = async () => {
+    if (!choice || controlsBusy || pickingRef.current) return;
+    pickingRef.current = true;
+    setPicking(true);
     setPickError(null);
-    setConfirmation(null);
     try {
-      await onPick(choice.repo, choice.tag, choice.assetName);
-    } catch (reason: unknown) {
-      if (openRef.current && currentRepoRef.current === choice.repo && sessionRef.current === session) {
-        setPickError(reason instanceof Error ? reason.message : String(reason));
-      }
+      await onPick(repo, choice.tag, choice.assetName);
+      setChoice(null);
+    } catch (reason) {
+      setPickError(reason instanceof Error ? reason.message : String(reason));
     } finally {
-      if (pickingRef.current === key) pickingRef.current = null;
-      if (openRef.current && sessionRef.current === session) setPicking(null);
+      pickingRef.current = false;
+      setPicking(false);
     }
   };
 
-  const choose = (choice: AssetChoice) => {
-    if (controlsBusy || choice.repo !== repo) return;
-    setConfirmation(choice);
-  };
-
-  const chooseRecommended = () => {
-    if (!recommendedOption || controlsBusy) return;
-    const choice = {
-      repo,
-      tag: recommendedOption.tag,
-      assetName: recommendedOption.assetName,
-    };
-    choose(choice);
-  };
+  const target = personal ? "Personal mods on this device" : profileName || profileId;
+  const update = !pinned && recommendedVersion && recommendedVersion !== currentVersion ? recommendedVersion : undefined;
+  const recommended = update && options.find((option) => option.tag === update && option.preferred !== false);
+  const entry = catalog?.find((item) => item.repo.toLowerCase() === repo.toLowerCase());
+  const bundle = choice && repo.toLowerCase() === "au-avengers/tou-mira" && /\.zip$/i.test(choice.assetName)
+    ? touBundleFiles(choice.tag) : null;
+  const secondary = "ring-focus glass rounded-lg px-3.5 py-2 text-[13px] font-semibold text-ink hover:bg-white/10 disabled:opacity-45";
 
   return (
-    <AnimatePresence>
-      {open && (
-        <motion.div
-          className="fixed inset-0 z-50 grid place-items-center p-4 sm:p-6 max-[600px]:p-0"
-          initial={{ opacity: 0 }}
-          animate={{ opacity: 1 }}
-          exit={{ opacity: 0 }}
-          transition={{ duration: 0.18 }}
-          onClick={(event) => {
-            if (event.target === event.currentTarget && confirmChoice === null && !controlsBusy) closePicker();
-          }}
-        >
-          <div
-            aria-hidden="true"
-            className="pointer-events-none absolute inset-0 bg-[rgba(6,4,18,0.5)]"
-            style={{ backdropFilter: "blur(2px)" }}
-          />
-          <motion.div
-            ref={modalRef}
-            role="dialog"
-            aria-modal="true"
-            aria-label={`${recommendedOption ? "Update" : "Choose a release file for"} ${modName}`}
-            aria-hidden={confirmChoice !== null}
-            inert={confirmChoice !== null}
-            tabIndex={-1}
-            initial={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.96, y: 12 }}
-            animate={{ opacity: 1, scale: 1, y: 0 }}
-            exit={reduce ? { opacity: 0 } : { opacity: 0, scale: 0.97, y: 8 }}
-            transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-            className="glass-strong relative flex max-h-[88vh] w-[600px] max-w-full flex-col rounded-3xl p-5 sm:p-6 max-[600px]:h-[100dvh] max-[600px]:max-h-none max-[600px]:w-full max-[600px]:rounded-none max-[600px]:p-4"
-          >
-            <button
-              type="button"
-              onClick={closePicker}
-              disabled={controlsBusy}
-              aria-label="Close release picker"
-              className="ring-focus absolute top-4 right-4 grid h-9 w-9 place-items-center rounded-lg text-ink-faint hover:bg-white/10 hover:text-ink disabled:opacity-40"
-            >
-              <X size={16} weight="bold" />
-            </button>
-
-            <h2 className="pr-12 text-[20px] font-semibold text-ink">
-              {recommendedOption ? `Update ${modName}` : "Choose a version"}
-            </h2>
-            <div className="mt-0.5 flex min-w-0 flex-wrap items-center gap-2 text-[13px] text-ink-dim">
-              <span className="max-w-full truncate" title={modName} aria-label={`Mod ${modName}`}>
-                {modName}
-              </span>
-              <span aria-hidden="true">·</span>
-              <span className="max-w-full truncate font-mono" title={repo} aria-label={`Repository ${repo}`}>
-                {repo}
-              </span>
-              <TrustBadge trust={trust} compact />
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/55 p-4" onClick={(event) => {
+      if (!choice && event.target === event.currentTarget) close();
+    }}>
+      <motion.div
+        ref={modalRef}
+        role="dialog"
+        aria-modal="true"
+        aria-label={`Choose a release file for ${modName}`}
+        tabIndex={-1}
+        initial={reduce ? false : { opacity: 0, y: 6 }}
+        animate={{ opacity: 1, y: 0 }}
+        transition={{ duration: 0.14 }}
+        className="glass-strong flex max-h-full w-[660px] min-w-0 max-w-full flex-col overflow-hidden rounded-2xl text-sm text-ink"
+      >
+        <header className="shrink-0 border-b border-white/10 px-5 py-4">
+          <div className="flex min-w-0 items-center gap-3">
+            <h2 className="min-w-0 flex-1 truncate text-[21px] font-semibold" title={modName}>{update ? "Update" : "Choose release for"} <bdi>{modName}</bdi></h2>
+            <button type="button" onClick={close} disabled={controlsBusy} aria-label="Close release picker" className="ring-focus grid size-8 shrink-0 place-items-center rounded-lg text-ink-muted hover:bg-white/10 hover:text-ink disabled:opacity-45"><X size={17} weight="bold" /></button>
+          </div>
+          <div className="mt-1 flex min-w-0 items-center gap-2">
+            <bdi className="truncate font-mono text-[13px] text-ink-muted" title={repo}>{repo}</bdi>
+            <TrustBadge trust={trust} />
+          </div>
+          <div className="mt-2 flex min-w-0 items-center gap-2 text-[13px] text-ink-muted">
+            <span className="truncate font-semibold text-accent" title={target}>{target}</span>
+            {instance && <span className="shrink-0">{instance.store} · {instance.arch} · {instance.runtime ?? "native"}</span>}
+          </div>
+        </header>
+        <div className="scroll-region overflow-y-auto px-5" aria-busy={loading}>
+          <p className={`py-3 text-[13px] ${trust === "flagged" ? "text-amber-200" : "text-ink-muted"}`}>{trustDescription[trust]}</p>
+          {pinned && (
+            <div className="mb-3 text-[13px] wrap-anywhere text-ink-muted">
+              Requested in link: <bdi className="font-mono text-ink">{requestedTag}</bdi>{requestedAsset && <> / <bdi className="font-mono text-ink">{requestedAsset}</bdi></>}
             </div>
-            <p
-              className={`mt-2 rounded-lg px-3 py-2 text-[12.5px] ${
-                trust === "flagged"
-                  ? "bg-[rgba(255,170,60,0.12)] text-[#ffd9a8]"
-                  : "bg-white/[0.05] text-ink-dim"
-              }`}
-              role="status"
-              aria-live="polite"
-            >
-              {trustDescription[trust]}
-            </p>
-
-            {pickError && (
-              <p className="mt-3 rounded-xl bg-[rgba(226,59,59,0.12)] px-3.5 py-2.5 text-[13px] break-words text-[#ff8a8a]" role="alert">
-                Update failed: {pickError}
-              </p>
-            )}
-
-            {loading && (
-              <p className="py-8 text-center text-[13px] text-ink-faint" role="status">
-                Finding compatible versions…
-              </p>
-            )}
-            {currentError && (
-              <p className="py-8 text-center text-[13px] break-words text-[#ff8a8a]" role="alert">
-                Could not load versions: {currentError}
-              </p>
-            )}
-            {!loading && !currentError && !hasOptions && (
-              <p className="py-8 text-center text-[13px] text-ink-faint">
-                No compatible mod files were found in this repository&apos;s releases.
-              </p>
-            )}
-
-            {!loading && !currentError && recommendedOption && (
-              <section className="mt-4 rounded-2xl border border-accent/30 bg-accent/10 p-4">
-                <span className="text-[12px] font-semibold text-accent-2">Recommended update</span>
-                <div className="mt-2 flex min-w-0 items-center gap-3">
-                  <span className="truncate font-mono text-[15px] text-ink-dim">{currentVersion}</span>
-                  <ArrowRight size={16} className="shrink-0 text-ink-faint" aria-hidden="true" />
-                  <span className="truncate font-mono text-[17px] font-semibold text-ink">{recommendedOption.tag}</span>
+          )}
+          {update && (
+            <div className="mb-3 flex flex-wrap items-center gap-2 text-[13px] wrap-anywhere text-ink-muted">
+              {currentVersion && <><bdi className="font-mono">{currentVersion}</bdi><ArrowRight size={15} /></>}
+              <span>Suggested <bdi className="font-mono text-accent">{update}</bdi></span>
+              {!loading && !loadError && !recommended && <span className="text-amber-200">No automatic file choice for this tag in these releases.</span>}
+            </div>
+          )}
+          {loading && <p role="status" className="py-5 text-center text-ink-muted">{limit > 10 ? "Checking up to 50 releases…" : "Finding release files…"}</p>}
+          {loadError && (
+            <div className="mb-3 border-y border-white/10 py-4">
+              <p role="alert" className="wrap-anywhere text-red-200">{options.length ? "Could not load older files" : "Could not load release files"}: {loadError}</p>
+              <p className="mt-1 text-[13px] text-ink-muted">{options.length > 0 && "Previously loaded files are still listed. "}Check your connection and repository access, then retry.</p>
+              <button type="button" className={`${secondary} mt-3`} disabled={controlsBusy} onClick={() => setAttempt((value) => value + 1)}>Retry</button>
+            </div>
+          )}
+          {!loading && !loadError && !options.length && <p role="status" className="pb-5 text-ink-muted">{pinned ? "The requested release or file was not found for this profile in the last 50 releases. Check the link. No other file was substituted." : "No installable DLL or ZIP files were found for this profile in these releases."}</p>}
+          {options.map((file, index) => (
+            <div key={`${file.tag}\n${file.assetName}`}>
+              {options[index - 1]?.tag !== file.tag && (
+                <div className="flex flex-wrap items-center gap-2 border-t border-white/10 pt-3 text-[13px] font-semibold">
+                  <bdi className="font-mono wrap-anywhere text-ink">{file.tag}</bdi>
+                  {file.tag === currentVersion && <span className="text-ink-muted">{personal ? "Selected tag" : "Installed tag"}</span>}
+                  {recommended && file.tag === update && <span className="text-accent">Suggested update</span>}
                 </div>
-                <p className="mt-1.5 truncate font-mono text-[12.5px] text-ink-faint" title={recommendedOption.assetName}>
-                  Uses {recommendedOption.assetName}
-                </p>
-                <button
-                  data-autofocus
-                  type="button"
-                  disabled={controlsBusy}
-                  onClick={chooseRecommended}
-                  className="ring-focus accent-grad mt-4 flex w-full items-center justify-center gap-2 rounded-xl px-5 py-3 text-[14px] font-bold text-[#0d0820] disabled:opacity-50"
-                >
-                  <DownloadSimple size={16} weight="bold" aria-hidden="true" />
-                  {picking ? "Updating…" : `Update to ${recommendedOption.tag}`}
-                </button>
-              </section>
-            )}
-
-            {!loading && !currentError && hasOptions && (
-              <details className="mt-4 flex min-h-0 flex-col" open={!recommendedOption}>
-                <summary className="ring-focus flex cursor-pointer list-none items-center justify-between rounded-xl px-3 py-2.5 text-[13px] font-semibold text-ink-dim hover:bg-white/[0.06] hover:text-ink">
-                  <span>{recommendedOption ? "Choose another version or file" : "Available versions and files"}</span>
-                  <CaretDown size={14} weight="bold" aria-hidden="true" />
-                </summary>
-                <div className="scroll-region mt-2 min-h-0 flex-1 overflow-y-auto pr-1">
-                  {optionGroups.map((group) => (
-                    <div key={`${repo}-${group.tag}`} className="mb-3 min-w-0">
-                      <div className="mb-1.5 flex min-w-0 items-center gap-2 px-1">
-                        <span className="max-w-[70%] truncate font-mono text-[12.5px] text-ink" title={group.tag}>
-                          {group.tag}
-                        </span>
-                        {group.tag === latestVersion && (
-                          <span className="rounded-md bg-accent/15 px-1.5 py-0.5 text-[10.5px] font-semibold text-accent-2">
-                            Latest
-                          </span>
-                        )}
-                        {group.tag === currentVersion && (
-                          <span className="rounded-md bg-white/[0.07] px-1.5 py-0.5 text-[10.5px] font-semibold text-ink-dim">
-                            Current
-                          </span>
-                        )}
-                        <div className="h-px flex-1 bg-white/10" />
-                      </div>
-                      <div className="flex flex-col gap-1.5">
-                        {group.options.map((option) => {
-                          const choice = { repo, tag: option.tag, assetName: option.assetName };
-                          const key = `${repo}\n${option.tag}\n${option.assetName}`;
-                          return (
-                            <button
-                              key={`${option.tag}-${option.assetName}`}
-                              type="button"
-                              disabled={controlsBusy}
-                              onClick={() => choose(choice)}
-                              aria-label={`Install ${option.assetName}, ${assetKind(option.assetName)} file, ${formatSize(option.size)}, from ${repo} release ${option.tag}`}
-                              title={`${option.assetName} · ${assetKind(option.assetName)} · ${formatSize(option.size)}`}
-                              className="ring-focus surface-row flex min-w-0 items-center gap-2.5 rounded-xl px-3 py-2.5 text-left hover:bg-white/[0.075] disabled:opacity-50"
-                            >
-                              <FileArrowDown size={16} className="shrink-0 text-ink-dim" aria-hidden="true" />
-                              <span className="min-w-0 flex-1 truncate font-mono text-[12.5px] text-ink">
-                                {option.assetName}
-                              </span>
-                              <span className="shrink-0 rounded bg-white/[0.07] px-1.5 py-0.5 text-[10.5px] font-semibold text-ink-dim">
-                                {assetKind(option.assetName)}
-                              </span>
-                              <span className="shrink-0 text-[12px] text-ink-faint">
-                                {formatSize(option.size)}
-                              </span>
-                              {picking === key ? (
-                                <span className="shrink-0 text-[12px] text-ink-dim">Installing…</span>
-                              ) : (
-                                <DownloadSimple size={14} className="shrink-0 text-accent" aria-hidden="true" />
-                              )}
-                            </button>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </details>
-            )}
-          </motion.div>
-
-          <AssetConfirmation
-            choice={confirmChoice}
-            trust={trust}
-            pending={controlsBusy}
-            onCancel={() => setConfirmation(null)}
-            onConfirm={() => confirmChoice && void install(confirmChoice)}
-          />
-        </motion.div>
+              )}
+              <button
+                type="button"
+                aria-label={`Review ${file.preferred === false ? "unverified file " : ""}${file.assetName}, ${formatSize(file.size)}, from ${repo} release ${file.tag}`}
+                disabled={controlsBusy || loading}
+                onClick={() => { setPickError(null); setChoice(file); }}
+                className="ring-focus my-1 flex w-full min-w-0 items-center gap-3 rounded-lg px-2 py-2.5 text-left hover:bg-white/[0.06] disabled:opacity-50"
+              >
+                <FileArrowDown size={18} className="shrink-0 text-accent" />
+                <span className="min-w-0 flex-1 wrap-anywhere">
+                  <bdi className="font-mono text-[13px]">{file.assetName}</bdi>
+                  {file.preferred === false && <span className="block text-[13px] text-amber-200">Unverified file · Not the automatic choice</span>}
+                </span>
+                <span className="shrink-0 text-xs text-ink-muted">{formatSize(file.size)}</span>
+                <span className="text-[13px] font-semibold text-accent">Review</span><ArrowRight size={14} className="shrink-0 text-accent" />
+              </button>
+            </div>
+          ))}
+        </div>
+        <footer className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-white/10 px-5 py-3">
+          {limit < 50 && !loadError && !loading && <button type="button" disabled={controlsBusy} onClick={() => setLimit(50)} className="ring-focus mr-auto rounded-lg px-2 py-2 text-[13px] font-semibold text-accent hover:bg-white/10 disabled:opacity-45">Check older releases</button>}
+          <button type="button" onClick={close} className={secondary} disabled={controlsBusy}>Cancel</button>
+        </footer>
+      </motion.div>
+      {choice && (
+        <div className="absolute inset-0 flex items-center justify-center bg-black/65 p-4" onClick={(event) => {
+          if (event.target === event.currentTarget) cancelChoice();
+        }}>
+          <div ref={confirmationRef} role="alertdialog" aria-modal="true" aria-labelledby="asset-confirm-title" aria-describedby="asset-confirm-risk" tabIndex={-1} className="glass-strong flex max-h-full w-[580px] min-w-0 max-w-full flex-col overflow-hidden rounded-2xl text-sm text-ink">
+            <h3 id="asset-confirm-title" className="shrink-0 border-b border-white/10 px-5 py-4 text-[21px] font-semibold">{personal ? "Choose this personal mod?" : currentVersion ? "Change the installed file?" : "Install this file?"}</h3>
+            <div className="scroll-region overflow-y-auto px-5 py-4">
+              <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-4 gap-y-2 text-[13px] wrap-anywhere">
+                <dt className="text-ink-muted">{personal ? "Destination" : "Profile"}</dt><dd className="font-semibold text-accent"><bdi>{target}</bdi></dd>
+                <dt className="text-ink-muted">Repository</dt><dd className="font-mono"><bdi>{repo}</bdi></dd>
+                {currentVersion && <><dt className="text-ink-muted">Current tag</dt><dd className="font-mono"><bdi>{currentVersion}</bdi></dd></>}
+                <dt className="text-ink-muted">Release tag</dt><dd className="font-mono"><bdi>{choice.tag}</bdi></dd>
+                <dt className="text-ink-muted">File</dt><dd className="font-mono"><bdi>{choice.assetName}</bdi> <span className="text-ink-muted">({formatSize(choice.size)})</span></dd>
+              </dl>
+              {bundle && (
+                <section className="mt-3 border-t border-white/10 pt-3">
+                  <h4 className="font-semibold">Town of Us files installed together</h4>
+                  <ul className="mt-1 grid gap-x-3 gap-y-1 font-mono text-xs wrap-anywhere text-ink-muted sm:grid-cols-2">{bundle.map((file) => <li key={file}>{file}</li>)}</ul>
+                  <p className="mt-2 text-[13px] text-ink-muted">The bundle supplies MiraAPI, Reactor and Mini.RegionInstall instead of loading separate copies.</p>
+                </section>
+              )}
+              {!!entry?.dependencies?.length && <p className="mt-3 text-[13px] wrap-anywhere text-ink-muted">Catalog dependencies: {entry.dependencies.map((id) => `${id}${entry.dependencyVersions?.[id] ? ` ${entry.dependencyVersions[id]}` : ""}`).join(", ")}. Dependency files are resolved at install time.</p>}
+              {personal && <p className="mt-3 text-ink-muted">This updates the Settings draft only. Save Settings to keep this choice on this device. It is not shared in lobby codes.</p>}
+              <div className="mt-4 flex items-start gap-2 border-t border-white/10 pt-3 text-amber-200">
+                <Warning size={18} weight="fill" className="mt-0.5 shrink-0" />
+                <p id="asset-confirm-risk">{choice.preferred === false && <strong>This file is unverified and not the automatic choice for this profile. </strong>}{trustDescription[trust]} Mods run code on your computer. Continue only if you trust the source.</p>
+              </div>
+              {pickError && <p className="mt-3 wrap-anywhere text-red-200" role="alert">{personal ? "Could not choose file" : "Install failed"}: {pickError}</p>}
+            </div>
+            <footer className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-white/10 px-5 py-3">
+              <button data-autofocus type="button" disabled={controlsBusy} onClick={cancelChoice} className={secondary}>Cancel</button>
+              <button type="button" disabled={controlsBusy} onClick={() => void confirm()} className="ring-focus accent-grad rounded-lg px-4 py-2.5 text-sm font-semibold text-[#0d0820] disabled:opacity-45">
+                {picking ? (personal ? "Choosing…" : "Installing…") : `${personal ? "Choose" : "Install"} this ${choice.preferred === false || trust === "flagged" ? "unverified" : "exact"} file`}
+              </button>
+            </footer>
+          </div>
+        </div>
       )}
-    </AnimatePresence>
-  );
-}
-
-function AssetConfirmation({
-  choice,
-  trust,
-  pending,
-  onCancel,
-  onConfirm,
-}: {
-  choice: AssetChoice | null;
-  trust: Trust;
-  pending: boolean;
-  onCancel: () => void;
-  onConfirm: () => void;
-}) {
-  const ref = useRef<HTMLDivElement>(null);
-  useModalFocus(choice !== null, ref, onCancel);
-
-  if (!choice) return null;
-  const title = trust === "flagged"
-    ? "Install this unverified asset?"
-    : trust === "community"
-      ? "Install this community-listed asset?"
-      : "Install this catalog-selected asset?";
-  const description = trust === "flagged"
-    ? "This repository is not in the trusted catalog. Confirm the exact repository, release, and file before installing."
-    : trust === "community"
-      ? "This repository's metadata is community-listed, not publisher-authenticated. Confirm the exact repository, release, and file before installing."
-      : "This repository's metadata is in the trusted catalog, but publisher code is not authenticated. Confirm the exact repository, release, and file before installing.";
-  return (
-    <div className="absolute inset-0 z-20 grid place-items-center bg-[rgba(6,4,18,0.74)] p-4 sm:p-6" style={{ backdropFilter: "blur(2px)" }} onMouseDown={(event) => event.target === event.currentTarget && !pending && onCancel()}>
-      <div ref={ref} role="alertdialog" aria-modal="true" aria-labelledby="asset-confirm-title" aria-describedby="asset-confirm-description" tabIndex={-1} className="glass-strong w-[440px] max-w-full rounded-2xl p-5">
-        <div className="flex items-center gap-2.5">
-          <Warning size={20} weight="fill" className="shrink-0 text-[#ffd9a8]" />
-          <h3 id="asset-confirm-title" className="text-[16px] font-semibold text-ink">{title}</h3>
-        </div>
-        <p id="asset-confirm-description" className="mt-2 text-[13px] text-ink-dim">{description}</p>
-        <dl className="mt-3 grid min-w-0 grid-cols-[auto_1fr] gap-x-3 gap-y-1 rounded-xl bg-white/[0.05] p-3 text-[12px]">
-          <dt className="text-ink-faint">Repository</dt><dd className="min-w-0 truncate font-mono text-ink" title={choice.repo}>{choice.repo}</dd>
-          <dt className="text-ink-faint">Release</dt><dd className="min-w-0 truncate font-mono text-ink" title={choice.tag}>{choice.tag}</dd>
-          <dt className="text-ink-faint">Asset</dt><dd className="min-w-0 truncate font-mono text-ink" title={choice.assetName}>{choice.assetName}</dd>
-        </dl>
-        <div className="mt-4 flex flex-wrap justify-end gap-2.5">
-          <button data-autofocus type="button" disabled={pending} onClick={onCancel} className="ring-focus glass rounded-xl px-4 py-2.5 text-[13.5px] text-ink disabled:opacity-50">Cancel</button>
-          <button type="button" disabled={pending} onClick={onConfirm} className="ring-focus rounded-xl bg-[#ffb45e] px-4 py-2.5 text-[13.5px] font-bold text-[#201006] disabled:opacity-50">Install this exact asset</button>
-        </div>
-      </div>
     </div>
   );
 }
