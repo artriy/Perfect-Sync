@@ -2,77 +2,25 @@
 
 ## v0.1.8 (experimental)
 
-Perfect Sync now uses the same charcoal interface and segmented controls as Perfect Comms. Pick a profile on the left, choose a game and mod versions on the right, and launch from the bottom bar.
+**New**
 
-- Watch downloads, game copies and file verification progress during setup and mod installs. When there is no total, the activity bar keeps moving without inventing a percentage.
-- Browse older compatible releases beyond GitHub’s ten-entry feed. Release lists reuse cached results, and AUnlocker now points to its new GitHub owner.
-- Refresh Windows desktop and Start menu shortcuts with the new Perfect Sync icon.
-- Find mods by who needs them, category, trust or profile status. Sort by name, release date or downloads. Install trusted recommendations and dependencies in one click, or review exact versions and files together.
-- Review shared lobby files and personal additions separately. A new logo, installer artwork and illustrated setup guide match the redesigned desktop app.
-- Improve CrossOver startup and process tracking, support the revised Town of Us archive, and add optional diagnostic logs under **Settings > Support**.
-- Update dependencies and remove the optional UnityDoorstop patch. Previously patched profiles use their selected pack’s bootstrap the next time you prepare them.
+- Install trusted mods and their required dependencies in one click.
+- Filter mods by who needs them, category, trust, and installation status. Sort by name, release date, or downloads.
+- Stop the selected profile’s game without closing other running games.
+- Enable diagnostic logging and open the logs folder from **Settings > Support**.
 
-**Already on 0.1.8?** Download the refreshed installer manually. The updater won’t offer the same version again. Close the game, back up your profiles and install in place. Do not uninstall first: a full Windows NSIS uninstall removes local app data.
+**Changed**
 
-**Downloads:** Choose the x64 setup EXE or MSI on Windows, AppImage, DEB or RPM on Linux, and the aarch64 (Apple Silicon) or x64 (Intel) DMG on macOS. Windows is the primary target. Linux and macOS game launches remain experimental. The Windows installers are unsigned and the Mac app is not notarized. Updater packages carry separate signatures.
+- Redesigned the launcher, setup, and settings to match Perfect Comms. Updated the app, installer, and Windows shortcut icons.
+- Lobby reviews now show shared mods separately from personal additions.
+- Removed the optional UnityDoorstop patch. Profiles now use the loader included with their selected pack.
 
-### Details
+**Improved**
 
-- Combine catalog search with who needs the mod, category, trust and profile
-  filters. Sort by name, release date or downloads.
-- Install a trusted recommended release and required dependencies directly from
-  search results. Use Versions for exact files or check multiple mods for review.
-  Going back from review keeps the search, filters and selections.
-- Remove the optional UnityDoorstop 4.5.1 patch. Previously patched profiles rebuild
-  with the bootstrap from their selected BepInEx pack the next time you prepare them.
-  Town of Us still uses its own bundled loader.
-- Launch CrossOver bottles on macOS through CrossOver's bundled `wine` wrapper instead
-  of the removed `cxrun` command; discover system, user, versioned, and `CX_ROOT`
-  installations, preserve the selected bottle, and report a missing installation before
-  attempting an unavailable command.
-- Launch managed CrossOver games and Epic helpers through the bundled `wine` command
-  with the selected bottle in the child environment. Preserve the `winhttp` loader hook
-  without proprietary wait, update, environment-list, renderer, or DLL wrapper arguments.
-- Watch CrossOver's wrapper and exact managed game process under one five-minute
-  startup deadline, then require a visible, nonzero game window owned by that exact
-  process to remain present for three seconds before reporting success. Headless,
-  transient-process, dispatcher, and real-timeout failures clear pending state and
-  stop the managed attempt so repeat launch can retry. CrossOver Epic launches use
-  the same watchdog, retain the starter's input pipe, and submit Enter after stable
-  readiness or cleanup.
-- Before direct Steam launches on macOS, start `steam.exe -silent` in the same bottle
-  when its exact process is absent, require ten seconds of continuous Steam readiness,
-  retain the managed `steam_appid.txt`, and never redirect to the original with
-  `-applaunch`.
-- Disable the BepInEx splash helper before macOS CrossOver launches, including the
-  first launch before its config exists and launches from cached workspaces. Preserve
-  unrelated splash settings, do not create splash artifacts when the helper is absent,
-  and leave native Windows behavior unchanged.
-- Let CrossOver select the complete graphics backend from its bottle and per-game
-  settings. Do not combine that selection with an empty DLL search path, legacy
-  D3DMetal toggles, forced D3D DLLs, or Unity renderer arguments that can disrupt
-  CrossOver's Rosetta and graphics setup.
-- Recognize CrossOver's default `Y:` home mapping, custom drive letters, NT Unix paths,
-  and macOS `winetemp` loader links without falling back to a global process-name match.
-  Ambiguous processes and opaque Cocoa window owners must hold the selected managed
-  executable according to `lsof`.
-- Continuously drain CrossOver output into bounded 8 KiB tails. Keep each capture
-  through its wrapper's lifetime, record the final exit status, and include redacted
-  wrapper status, stdout, and stderr when stable startup fails.
-- Add opt-in diagnostic logging in Settings. When enabled, persist frontend command
-  lifecycles, backend operation and launch stages, bounded CrossOver output, failures,
-  runtime details, and process readiness while excluding command arguments and redacting
-  user paths and token-shaped strings from app events. Start a fresh `perfect-sync.log`
-  on every app start and whenever diagnostic logging is enabled or disabled.
-- Add an Open logs action that refreshes `diagnostics.json`, redacted settings, the
-  selected profile definition, and its BepInEx `LogOutput.log`, then opens the native log
-  directory. Limit the active app log to 5 MiB; logging is off by default.
-- Turn the running-state launch control into a scoped Stop button that terminates only
-  that profile's process tree, and refresh status after a rejected launch so the Stop
-  action appears immediately for a late-starting process.
-- Remove harmless macOS `.DS_Store` metadata from the managed workspace root during
-  recovery; unexpected files and links now report their exact path and removal action.
-- Verify both x86 Steam and x64 Epic Town of Us workspaces against the exact release ZIP,
+- Setup and mod installs now show download, copy, and verification progress, even when the total is unknown.
+- Fixed missing older mod releases and AUnlocker downloads. Cached release lists reduce repeated GitHub requests.
+- Added support for the new Town of Us Mira archive format.
+- Fixed CrossOver startup on macOS so failed launches no longer leave profiles marked as running.
 
 ## v0.1.7 (experimental)
 
@@ -103,6 +51,7 @@ Perfect Sync now uses the same charcoal interface and segmented controls as Perf
   CrossOver, Whisky, and Bottles; track running processes by exact workspace path so
   Steam, Epic, and other profiles can run concurrently without locking the rest of the
   app, while file-changing actions remain blocked only for the affected profile.
+- Verify both x86 Steam and x64 Epic Town of Us workspaces against the exact release ZIP,
   including `MiraAPI.dll`, `touhats.bundle`, and `touhats.catalog`.
 - Repair relocated Epic source metadata from durable folder evidence, expose an explicit
   storefront picker during setup, and fall back to the current x64 Epic architecture.
