@@ -1423,6 +1423,29 @@ mod query_tests {
 
     #[cfg(unix)]
     #[test]
+    fn process_snapshot_finds_the_running_executable() {
+        let executable = std::env::current_exe().unwrap();
+        let snapshot = unix_process_output("pid=,state=,command=").unwrap();
+        assert!(unix_game_candidates(&snapshot, &executable).contains(&std::process::id()));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_ownership_distinguishes_running_code_from_an_open_file() {
+        let executable = std::env::current_exe().unwrap();
+        let owners = [std::process::id()];
+        assert_eq!(
+            macos_processes_with_exact_file(&executable, &owners).unwrap(),
+            owners
+        );
+        let open = tempfile::NamedTempFile::new().unwrap();
+        assert!(macos_processes_with_exact_file(open.path(), &owners)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn blocked_query_is_not_an_empty_snapshot() {
         let mut blocked = command("/bin/sleep");
         blocked.arg("5");

@@ -39,13 +39,6 @@ jobs:
         with:
           workspaces: '. -> target'
 
-      - name: Audit Rust dependencies (ignore inactive rust_decimal rkyv feature)
-        if: runner.os == 'Linux'
-        uses: rustsec/audit-check@v2.0.0
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          ignore: RUSTSEC-2026-0235
-
       - name: Install Linux Tauri libraries
         if: runner.os == 'Linux'
         run: |
@@ -73,7 +66,25 @@ jobs:
       - name: Test Rust workspace
         shell: bash
         run: |
-          cargo test --workspace --all-targets --all-features --locked --no-fail-fast | awk '
+          cargo test --workspace --all-targets --all-features --locked --no-fail-fast | LC_ALL=C awk '
             { print }
-            /^test [[:alnum:]_:]+ \.\.\. FAILED\r?$/ { print "::error title=Rust test failed::" $2 }
+            /^test [[:alnum:]_:]+ \.\.\. FAILED\r?$/ { failed[$2] = 1 }
+            /^thread .* panicked at / {
+              name = substr($2, 2, length($2) - 2)
+              gsub(/\\/, "/", $NF)
+              if ($NF ~ /^(core|src-tauri)\/[[:alnum:]_\/.-]+\.rs:[0-9]+:[0-9]+:\r?$/ && !location[name]) {
+                split($NF, src, ":")
+                location[name] = "file=" src[1] ",line=" src[2] ","
+              }
+            }
+            END {
+              for (name in failed) print "::error " location[name] "title=Rust test failed::" name
+            }
           '
+
+      - name: Audit Rust dependencies (ignore inactive rust_decimal rkyv feature)
+        if: runner.os == 'Linux' && !cancelled()
+        uses: rustsec/audit-check@v2.0.0
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          ignore: RUSTSEC-2026-0235
