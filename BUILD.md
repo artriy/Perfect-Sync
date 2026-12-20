@@ -5,14 +5,19 @@ native Tauri application; end users do not need Node.js or Rust.
 
 ## Build prerequisites
 
-- **All hosts:** Rust 1.90.0 (the workspace MSRV and release toolchain), Node.js
+- **All hosts:** Rust 1.94.0 (the workspace MSRV and release toolchain), Node.js
   20.19+ or 22.12+, and pnpm 9.15.9.
 - **Windows:** Microsoft C++ Build Tools and WebView2 (included with current
   Windows).
-- **Linux:** `libwebkit2gtk-4.1-dev`, `libappindicator3-dev`, `librsvg2-dev`, and
-  `patchelf`; RPM packaging also needs `rpm`. The exact Ubuntu packages are in
-  `.github/workflows/release.yml`.
+- **Linux:** `libwebkit2gtk-4.1-dev`, `libappindicator3-dev`, `libdbus-1-dev`,
+  `librsvg2-dev` and `patchelf`; RPM packaging also needs `rpm`. The exact Ubuntu
+  packages are in `.github/workflows/release.yml`.
 - **macOS:** Xcode command-line tools.
+
+Cargo fetches the single-instance and deep-link plugins from the same pinned
+[Tauri revision](https://github.com/tauri-apps/plugins-workspace/pull/3759).
+The published single-instance 2.5.5 still uses zbus 5. Keep both plugins on one
+source so that forwarded links reach the same deep-link plugin as startup links.
 
 Install the locked frontend dependencies:
 
@@ -98,7 +103,7 @@ the checked-in lockfile. The validation job resolves the tag's peeled commit onc
 all four build jobs check out that immutable SHA. It also performs a frozen frontend
 dependency install, production npm and RustSec advisory audits, frontend type-check and
 production build, Rust formatting and Clippy checks, and the full all-features workspace
-test suite using Rust 1.90.0.
+test suite using Rust 1.94.0.
 
 After validation the workflow creates a draft release, not a prerelease. The build
 matrix packages Windows x64, Linux x64, macOS x64 and macOS arm64 at the same commit.

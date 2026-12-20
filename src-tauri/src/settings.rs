@@ -137,7 +137,7 @@ pub enum SettingsError {
         source: io::Error,
     },
     Json(serde_json::Error),
-    Keyring(keyring::Error),
+    Keyring(keyring_core::Error),
     ManualRecoveryRequired,
     UnsafeSource(String),
     SettingsTooLarge,
@@ -569,14 +569,24 @@ fn read_settings_unlocked() -> Result<ReadSettings, SettingsError> {
     read_settings_at(&settings_path()?)
 }
 
-fn keyring_entry() -> Result<keyring::Entry, SettingsError> {
-    keyring::Entry::new(KEYRING_SERVICE, KEYRING_USER).map_err(SettingsError::Keyring)
+fn keyring_entry() -> Result<keyring_core::Entry, SettingsError> {
+    #[cfg(target_os = "macos")]
+    use apple_native_keyring_store::keychain::Store;
+    #[cfg(target_os = "linux")]
+    use dbus_secret_service_keyring_store::Store;
+    use keyring_core::api::CredentialStoreApi;
+    #[cfg(target_os = "windows")]
+    use windows_native_keyring_store::Store;
+
+    Store::new()
+        .and_then(|store| store.build(KEYRING_SERVICE, KEYRING_USER, None))
+        .map_err(SettingsError::Keyring)
 }
 
 fn github_token_unlocked() -> Result<Option<SecretString>, SettingsError> {
     match keyring_entry()?.get_password() {
         Ok(token) => Ok(Some(SecretString::new(token))),
-        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(keyring_core::Error::NoEntry) => Ok(None),
         Err(error) => Err(SettingsError::Keyring(error)),
     }
 }
@@ -716,8 +726,8 @@ pub fn load_startup() -> Result<Settings, String> {
 fn replace_github_token_unlocked(token: Option<&SecretString>) -> Result<(), SettingsError> {
     match token {
         Some(token) => set_github_token_unlocked(token.clone()),
-        None => match keyring_entry()?.delete_password() {
-            Ok(()) | Err(keyring::Error::NoEntry) => {
+        None => match keyring_entry()?.delete_credential() {
+            Ok(()) | Err(keyring_core::Error::NoEntry) => {
                 log::info!("GitHub credential was cleared from the OS keyring");
                 Ok(())
             }
