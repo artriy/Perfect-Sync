@@ -1,4 +1,12 @@
-![Perfect Sync: Your Among Us mods, in one lobby code.](docs/assets/perfect-sync.png)
+<div align="center">
+
+<img src="docs/assets/logo-mark.svg" width="96" alt="">
+
+# Perfect Sync
+
+**Set up modded Among Us once. Share the exact mod versions with your lobby.**
+
+</div>
 
 <p align="center">
   <a href="https://github.com/artriy/Perfect-Sync/releases/latest"><img src="docs/assets/download.png" width="260" alt="Download Perfect Sync"></a>
