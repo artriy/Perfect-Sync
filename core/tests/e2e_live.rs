@@ -9,6 +9,7 @@
 use perfect_sync_core::resolver::Http;
 use perfect_sync_core::types::{Runtime, Store};
 use perfect_sync_core::{catalog, deps, loader, profile, resolver, tou_cosmetics, version};
+use std::io::{Cursor, Read};
 use std::path::Path;
 
 const BUNDLED_CATALOG: &str = include_str!("../../catalog/catalog.json");
@@ -190,9 +191,39 @@ fn check_x64_tou_bundle(http: &dyn Http, release: &resolver::Release) {
             } else {
                 game.join("CorsacCosmetics/Bundles/Bundles")
             };
-            for name in ["TownOfUs.15Streamers.ccb", "TownOfUs.Tori.ccb"] {
-                assert!(std::fs::metadata(bundles.join(name)).unwrap().len() > 0);
+            assert!(bundles.join("TownOfUs.Tori.ccb").is_file());
+            if !current {
+                assert!(bundles.join("TownOfUs.15Streamers.ccb").is_file());
             }
+            let mut archive = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+            let mut expected = [0u8; 16 * 1024];
+            let mut actual = [0u8; 16 * 1024];
+            let mut count = 0;
+            for index in 0..archive.len() {
+                let mut entry = archive.by_index(index).unwrap();
+                if !entry.name().ends_with(".ccb") {
+                    continue;
+                }
+                let name = Path::new(entry.name()).file_name().unwrap();
+                let mut installed = std::fs::File::open(bundles.join(name)).unwrap();
+                assert!(entry.size() > 0);
+                assert_eq!(entry.size(), installed.metadata().unwrap().len());
+                loop {
+                    let n = entry.read(&mut expected).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    installed.read_exact(&mut actual[..n]).unwrap();
+                    assert!(
+                        expected[..n] == actual[..n],
+                        "cosmetic differs: {}",
+                        entry.name()
+                    );
+                }
+                assert_eq!(installed.read(&mut actual).unwrap(), 0);
+                count += 1;
+            }
+            assert_eq!(std::fs::read_dir(bundles).unwrap().count(), count);
         }
     } else {
         let cosmetics =

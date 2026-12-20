@@ -1276,7 +1276,10 @@ fn corsac_bundle(name: &str) -> bool {
 
 fn tou_release_file(relative: &str) -> bool {
     match relative.rsplit_once('/') {
-        None => BOOTSTRAP_FILES.contains(&relative) || relative == "steam_appid.txt",
+        None => {
+            BOOTSTRAP_FILES.contains(&relative)
+                || matches!(relative, "steam_appid.txt" | "changelog.txt")
+        }
         Some(("dotnet", file)) => {
             file == ".version" || file.ends_with(".dll") || file.ends_with(".json")
         }
@@ -1506,7 +1509,9 @@ fn extract_archive_to_empty(
         let Some((relative, is_dir)) = layout.entry_path(&file)? else {
             continue;
         };
-        if matches!(layout, ZipLayout::TouRelease) && relative == Path::new(THETA_SPLASH_LOG) {
+        if matches!(layout, ZipLayout::TouRelease)
+            && (relative == Path::new(THETA_SPLASH_LOG) || relative == Path::new("changelog.txt"))
+        {
             continue;
         }
         let output_path = dest.join(relative);
@@ -4206,6 +4211,23 @@ mod tests {
     }
 
     #[test]
+    fn current_tou_release_metadata_does_not_claim_a_game_changelog() {
+        let tmp = tempfile::tempdir().unwrap();
+        let game = tmp.path().join("game");
+        fs::create_dir(&game).unwrap();
+        let changelog = game.join("changelog.txt");
+        fs::write(&changelog, b"original game notes").unwrap();
+        let zip = current_tou_zip("", "TouMira-x64-Release /changelog.txt");
+        crate::profile::install_tou_bundle_zip_bytes(tmp.path(), "crew", &zip).unwrap();
+        assert!(crate::profile::tou_bundle_matches_archive(tmp.path(), "crew", &zip).unwrap());
+        install_tou_package(&zip, &game, "a1", "be.999", Runtime::Native).unwrap();
+        assert!(tou_package_is_current(&game, "a1").unwrap());
+        assert_eq!(fs::read(&changelog).unwrap(), b"original game notes");
+        remove_tou_package(&game).unwrap();
+        assert_eq!(fs::read(changelog).unwrap(), b"original game notes");
+    }
+
+    #[test]
     fn legacy_tou_marker_cannot_claim_untracked_corsac_bundles() {
         let tmp = tempfile::tempdir().unwrap();
         let game = tmp.path();
@@ -4238,6 +4260,8 @@ mod tests {
             "BepInEx/plugins/TownOfUsMira.dll",
             "TouMira-x64-Release/BepInEx/plugins/Reactor.dll",
             "TouMira-x64-Release /../escape.dll",
+            "TouMira-x64-Release /other.txt",
+            "TouMira-x64-Release /changelog.txt.dll",
             "TouMira-x64-Release /BepInEx/config/CON.cfg",
             "TouMira-x64-Release /BepInEx/config /test.cfg",
             "TouMira-x64-Release /BepInEx/plugins/Other.dll",
