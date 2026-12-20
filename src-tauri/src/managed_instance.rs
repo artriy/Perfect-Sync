@@ -180,14 +180,14 @@ struct LegacyWorkspaceMarker {
     managed_files: Vec<ManifestFile>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct LoaderPreference {
-    pub schema: u32,
-    #[serde(default)]
-    pub apply_doorstop_fix: bool,
+struct LoaderPreference {
+    schema: u32,
+    #[serde(default, rename = "applyDoorstopFix", skip_serializing)]
+    _retired_patch: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub loader_version: Option<String>,
+    loader_version: Option<String>,
 }
 
 #[cfg(windows)]
@@ -2890,28 +2890,21 @@ fn preference_path(profile_root: &Path) -> PathBuf {
     profile_root.join(".perfectsync-loader-preference.json")
 }
 
-pub fn loader_preference(profile_root: &Path) -> Result<LoaderPreference, String> {
+pub fn preferred_loader_version(profile_root: &Path) -> Result<Option<String>, String> {
     let Some(preference) = read_json::<LoaderPreference>(&preference_path(profile_root))? else {
-        return Ok(LoaderPreference {
-            schema: SCHEMA,
-            ..LoaderPreference::default()
-        });
+        return Ok(None);
     };
     if !(1..=SCHEMA).contains(&preference.schema) {
         return Err("profile loader preference has an unsupported schema".into());
     }
-    Ok(preference)
+    Ok(preference.loader_version)
 }
 
-pub fn save_loader_preference(
-    profile_root: &Path,
-    apply_doorstop_fix: bool,
-    loader_version: Option<String>,
-) -> Result<(), String> {
+pub fn save_loader_preference(profile_root: &Path, loader_version: String) -> Result<(), String> {
     let preference = LoaderPreference {
         schema: SCHEMA,
-        apply_doorstop_fix,
-        loader_version,
+        _retired_patch: false,
+        loader_version: Some(loader_version),
     };
     write_json(&preference_path(profile_root), &preference)
 }
@@ -3371,11 +3364,11 @@ mod tests {
                 let preference = settings::profiles_root().join(&profile);
                 write_json(
                     &preference_path(&preference),
-                    &LoaderPreference {
-                        schema,
-                        apply_doorstop_fix: true,
-                        loader_version: Some("be.753".into()),
-                    },
+                    &serde_json::json!({
+                        "schema": schema,
+                        "applyDoorstopFix": true,
+                        "loaderVersion": "be.753",
+                    }),
                 )
                 .unwrap();
                 drop(source);
@@ -3383,10 +3376,43 @@ mod tests {
                 let migrated = active_marker(&profile).unwrap().unwrap();
                 assert_eq!(migrated.source_fingerprint, record.fingerprint);
                 assert_eq!(bound_profile_workspace(&profile).unwrap().unwrap(), active);
-                assert!(loader_preference(&preference).unwrap().apply_doorstop_fix);
+                assert_eq!(
+                    preferred_loader_version(&preference).unwrap().as_deref(),
+                    Some("be.753")
+                );
                 assert!(base.exists());
             }
         });
+    }
+
+    #[test]
+    fn loader_preferences_keep_the_selected_build_and_drop_the_retired_patch() {
+        let profile = tempfile::tempdir().unwrap();
+        let path = preference_path(profile.path());
+        for enabled in [false, true] {
+            write_json(
+                &path,
+                &serde_json::json!({
+                    "schema": SCHEMA,
+                    "applyDoorstopFix": enabled,
+                    "loaderVersion": "be.764",
+                }),
+            )
+            .unwrap();
+            let version = preferred_loader_version(profile.path()).unwrap().unwrap();
+            assert_eq!(version, "be.764");
+            save_loader_preference(profile.path(), version).unwrap();
+            assert_eq!(
+                read_json::<serde_json::Value>(&path).unwrap().unwrap(),
+                serde_json::json!({"schema": SCHEMA, "loaderVersion": "be.764"})
+            );
+        }
+        write_json(
+            &path,
+            &serde_json::json!({"schema": SCHEMA, "unknown": true}),
+        )
+        .unwrap();
+        assert!(preferred_loader_version(profile.path()).is_err());
     }
 
     #[test]

@@ -10,7 +10,7 @@ import { useModalFocus } from "../lib/useModalFocus";
 import type { GameInstall, ModInstallOption, Runtime, Store } from "../lib/types";
 
 export type SetupSelection =
-  | { kind: "bepinex"; applyDoorstopFix: boolean }
+  | { kind: "bepinex" }
   | { kind: "tou"; tag: string; assetName: string };
 
 interface SetupModalProps {
@@ -160,7 +160,6 @@ function SetupSession({
   const [moveOpen, setMoveOpen] = useState(false);
   const [moved, setMoved] = useState(false);
   const [kind, setKind] = useState<SetupKind>(migrationRequired || reconfigure || profileUsesTou ? "source" : "bepinex");
-  const [fix, setFix] = useState(false);
   const [releases, setReleases] = useState<ReleaseList | null>(null);
   const [retry, setRetry] = useState(0);
   const [optionIndex, setOptionIndex] = useState(0);
@@ -227,7 +226,6 @@ function SetupSession({
       }
       const same = game && gamePathKey(game.path) === gamePathKey(source.path) && game.arch === source.arch && game.runtime === source.runtime;
       setStore(source.store !== "manual" ? source.store : same ? store : candidate?.store ?? "manual");
-      if (!same) setFix(false);
       setReleases(null);
       setCandidate(candidate ?? null);
       setGame(source);
@@ -244,7 +242,7 @@ function SetupSession({
     if (!game || !valid || pending.current || moveOpen) return;
     const selection: SetupSelection | undefined = kind === "tou" && asset
       ? { kind: "tou", tag: asset.tag, assetName: asset.assetName }
-      : kind === "bepinex" ? { kind: "bepinex", applyDoorstopFix: fix } : undefined;
+      : kind === "bepinex" ? { kind: "bepinex" } : undefined;
     pending.current = true;
     setBusy("finish");
     setError("");
@@ -352,7 +350,7 @@ function SetupSession({
                   <div className="mt-3 space-y-2">
                     <p className="text-ink-muted">Save a read-only record of this game’s path, build, file count, size and fingerprint. Assign this game to <strong className="text-ink [overflow-wrap:anywhere]">{profileName ?? "the active profile"}</strong>.</p>
                     {kind === "source" && <p>No download or rebuild now. Existing mods stay in place. Preparing a new copy may require an internet connection later.</p>}
-                    {kind === "bepinex" && <p>Prepare this profile’s isolated copy and set up BepInEx for {game.arch}{fix ? " with UnityDoorstop 4.5.1" : " without the optional fix"}. Existing mods stay in the profile.</p>}
+                    {kind === "bepinex" && <p>Prepare this profile’s isolated copy and set up BepInEx for {game.arch}. Existing mods stay in the profile.</p>}
                     {kind === "tou" && asset && (
                       <>
                         <p className="font-semibold [overflow-wrap:anywhere]">Install Town of Us: Mira {asset.tag}</p>
@@ -362,12 +360,6 @@ function SetupSession({
                       </>
                     )}
                   </div>
-                )}
-                {step === 1 && kind === "bepinex" && !profileUsesTou && (
-                  <label className="mt-3 flex items-start gap-2 text-[13px] text-ink-muted">
-                    <input type="checkbox" className="ring-focus mt-0.5 size-4 shrink-0 accent-accent" checked={fix} onChange={(event) => setFix(event.target.checked)} />
-                    Use the UnityDoorstop 4.5.1 fix only if the standard loader fails to start.
-                  </label>
                 )}
                 {step === 1 && kind === "tou" && !incompatible && !stale && (
                   <div className="mt-3">

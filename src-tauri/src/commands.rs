@@ -43,12 +43,6 @@ const DEFAULT_CATALOG_URL: &str =
 const MAX_CATALOG_BYTES: u64 = 8 * 1024 * 1024;
 const MAX_USER_CATALOG_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_CATALOG_ENVELOPE_BYTES: u64 = MAX_CATALOG_BYTES * 2 + MAX_USER_CATALOG_BYTES + 64 * 1024;
-const DOORSTOP_FIX_VERSION: &str = "4.5.1";
-const DOORSTOP_FIX_URL: &str =
-    "https://github.com/Pietrodjaowjao/UnityDoorstop/releases/download/v4.5.1/doorstop_win_release.zip";
-const DOORSTOP_FIX_SIZE: usize = 34_391;
-const DOORSTOP_FIX_SHA256: &str =
-    "c729811c724395d871e97ff2f49be71963951147ed8b878cb0be5d2e439b55b7";
 const PINNED_LOADER_VERSION: &str = "be.753+0d275a4";
 const PINNED_LOADER_X86_URL: &str =
     "https://builds.bepinex.dev/projects/bepinex_be/753/BepInEx-Unity.IL2CPP-win-x86-6.0.0-be.753%2B0d275a4.zip";
@@ -617,13 +611,13 @@ fn crossover_exit_error(status: std::process::ExitStatus, diagnostic: String) ->
 }
 
 fn crossover_timeout_label(timeout: Duration) -> String {
-    if timeout.as_millis() % 60_000 == 0 {
+    if timeout.as_millis().is_multiple_of(60_000) {
         let minutes = timeout.as_secs() / 60;
         format!(
             "{minutes} {}",
             if minutes == 1 { "minute" } else { "minutes" }
         )
-    } else if timeout.as_millis() % 1_000 == 0 {
+    } else if timeout.as_millis().is_multiple_of(1_000) {
         let seconds = timeout.as_secs();
         format!(
             "{seconds} {}",
@@ -2911,26 +2905,6 @@ fn resolve_loader(http: &dyn Http, arch: &str) -> Result<(String, String), Strin
         }
     }
     Err("could not resolve a BepInEx loader source (check your internet)".to_string())
-}
-
-fn download_doorstop_fix(http: &dyn Http) -> Result<Vec<u8>, String> {
-    let bytes = http
-        .get_bytes(DOORSTOP_FIX_URL)
-        .map_err(|error| format!("could not download the BepInEx compatibility fix: {error}"))?;
-    if bytes.len() != DOORSTOP_FIX_SIZE {
-        return Err(format!(
-            "BepInEx compatibility fix size mismatch: expected {DOORSTOP_FIX_SIZE} bytes, received {}",
-            bytes.len()
-        ));
-    }
-    if sha256_hex(&bytes) != DOORSTOP_FIX_SHA256 {
-        return Err("BepInEx compatibility fix failed SHA-256 verification".into());
-    }
-    Ok(bytes)
-}
-
-fn doorstop_fix_is_current(game_dir: &Path, arch: &str) -> bool {
-    loader::has_doorstop_patch(game_dir, DOORSTOP_FIX_VERSION, arch)
 }
 
 // ---------- settings + detection ----------
@@ -6060,10 +6034,10 @@ fn install_levelimposter_maps_impl(
     {
         return Err("LevelImposter catalog metadata is not trusted.".into());
     }
-    let plan =
-        deps::resolve(&catalog, &[levelimposter.id.clone()]).map_err(|error| error.to_string())?;
+    let requested = std::slice::from_ref(&levelimposter.id);
+    let plan = deps::resolve(&catalog, requested).map_err(|error| error.to_string())?;
     let ordered = &plan.ordered;
-    validate_authoritative_dependencies(&catalog, &[levelimposter.id.clone()])?;
+    validate_authoritative_dependencies(&catalog, requested)?;
 
     let root = settings::profiles_root();
     profile_transaction(&root, &profile_id, |stage_root, stage_store| {
@@ -7175,7 +7149,6 @@ pub async fn ensure_loader(
     game_path: String,
     profile_id: String,
     arch: String,
-    apply_doorstop_fix: bool,
     on_progress: Channel<OperationProgress>,
 ) -> Result<Option<String>, String> {
     blocking(move || {
@@ -7193,20 +7166,10 @@ pub async fn ensure_loader(
             return Err("requested loader architecture does not match the game source".into());
         }
         require_profile_source_for_install(&profile_id)?;
-        if profile_uses_tou_mira(&profile) && apply_doorstop_fix {
-            return Err(
-                "Town of Us includes its own UnityDoorstop build; the separate compatibility fix cannot be applied."
-                    .into(),
-            );
-        }
         let profile_root = profile_store
             .profile_dir(&profile_id)
             .map_err(|error| error.to_string())?;
-        managed_instance::save_loader_preference(
-            &profile_root,
-            apply_doorstop_fix,
-            Some(PINNED_LOADER_VERSION.to_string()),
-        )?;
+        managed_instance::save_loader_preference(&profile_root, PINNED_LOADER_VERSION.to_string())?;
         prepare_profile(&game_path, &profile_id, Some(&reporter), false)
     })
     .await
@@ -7217,7 +7180,6 @@ pub async fn reinstall_loader(
     game_path: String,
     profile_id: String,
     arch: String,
-    apply_doorstop_fix: bool,
     use_latest_loader: bool,
 ) -> Result<Option<String>, String> {
     blocking(move || {
@@ -7253,11 +7215,7 @@ pub async fn reinstall_loader(
         let profile_root = profile_store
             .profile_dir(&profile_id)
             .map_err(|error| error.to_string())?;
-        managed_instance::save_loader_preference(
-            &profile_root,
-            apply_doorstop_fix,
-            Some(version),
-        )?;
+        managed_instance::save_loader_preference(&profile_root, version)?;
         prepare_profile(&game_path, &profile_id, None, true)
     })
     .await
@@ -7271,7 +7229,6 @@ pub struct LoaderStatus {
     pub preloader: bool,
     pub current: bool,
     pub installed_version: Option<String>,
-    pub doorstop_fix: bool,
     pub dotnet: bool,
     pub steam_appid: bool,
     pub profile_plugins: usize,
@@ -7327,7 +7284,6 @@ pub async fn loader_status(game_path: String, profile_id: String) -> Result<Load
                 .prefix
                 .as_deref()
                 .is_some_and(compat::has_winhttp_override);
-        let arch = arch_str(instance.arch);
         let (revision, material_revision) = managed_instance::profile_revisions(&profile_root)?;
         let workspace = managed_instance::workspace_game_dir(&profile_id)?;
         let workspace_ready = cached_profile_ready(
@@ -7349,7 +7305,6 @@ pub async fn loader_status(game_path: String, profile_id: String) -> Result<Load
             }),
             current: inspected.is_some_and(loader::has_loader),
             installed_version: inspected.and_then(loader::installed_version),
-            doorstop_fix: inspected.is_some_and(|game| doorstop_fix_is_current(game, &arch)),
             dotnet: inspected.is_some_and(|game| game.join("dotnet").join("coreclr.dll").is_file()),
             steam_appid: inspected.is_some_and(|game| game.join("steam_appid.txt").is_file()),
             profile_plugins: count_dll(profile_plugins)?,
@@ -7485,31 +7440,17 @@ fn cached_profile_ready(
         return loader::tou_package_is_current(&active, &tou_package_key(&tou.version, asset))
             .map_err(|error| error.to_string());
     }
-    let preference = managed_instance::loader_preference(profile_root)?;
-    let desired = preference
-        .loader_version
-        .as_deref()
-        .unwrap_or(PINNED_LOADER_VERSION);
-    let doorstop_current = if preference.apply_doorstop_fix {
-        doorstop_fix_is_current(&active, &arch_str(instance.arch))
-    } else {
-        !loader::has_doorstop_patch_marker(&active)
-    };
+    let preference = managed_instance::preferred_loader_version(profile_root)?;
+    let desired = preference.as_deref().unwrap_or(PINNED_LOADER_VERSION);
     Ok(loader::managed_tou_package_key(&active)
         .map_err(|error| error.to_string())?
         .is_none()
         && loader::has_loader(&active)
-        && loader::installed_version(&active).as_deref() == Some(desired)
-        && doorstop_current)
+        && loader::installed_version(&active).as_deref() == Some(desired))
 }
 
-fn cached_loader_pack(
-    arch: &str,
-    preference: &managed_instance::LoaderPreference,
-) -> Result<(PathBuf, String), String> {
-    let version = preference
-        .loader_version
-        .clone()
+fn cached_loader_pack(arch: &str, profile_root: &Path) -> Result<(PathBuf, String), String> {
+    let version = managed_instance::preferred_loader_version(profile_root)?
         .unwrap_or_else(|| PINNED_LOADER_VERSION.to_string());
     let cache = loader::loader_cache_dir(&settings::cache_dir(), &version, arch)
         .map_err(|error| error.to_string())?;
@@ -7623,7 +7564,6 @@ fn prepare_profile_with_guard(
         })
         .transpose()?;
     let shadowed_plugin_files = tou_shadowed_plugin_files(&profile);
-    let preference = managed_instance::loader_preference(&profile_root)?;
     let tou_package = active_tou
         .map(|installed| {
             load_tou_package_bytes(
@@ -7636,12 +7576,7 @@ fn prepare_profile_with_guard(
         })
         .transpose()?;
     let loader_pack = if active_tou.is_none() {
-        Some(cached_loader_pack(&source_arch, &preference)?)
-    } else {
-        None
-    };
-    let doorstop_fix = if active_tou.is_none() && preference.apply_doorstop_fix {
-        Some(download_doorstop_fix(&http()?)?)
+        Some(cached_loader_pack(&source_arch, &profile_root)?)
     } else {
         None
     };
@@ -7671,15 +7606,6 @@ fn prepare_profile_with_guard(
                 .as_ref()
                 .ok_or("BepInEx loader package is missing")?;
             loader::install_pack(pack_root, &stage, version).map_err(|error| error.to_string())?;
-            if let Some(bytes) = doorstop_fix.as_deref() {
-                loader::install_windows_doorstop_patch(
-                    bytes,
-                    &stage,
-                    DOORSTOP_FIX_VERSION,
-                    &source_arch,
-                )
-                .map_err(|error| error.to_string())?;
-            }
         }
         loader::sync_profile_plugins_shadowing(
             &profiles_root,
@@ -7820,14 +7746,17 @@ fn pinned_epic_download() -> Result<ResolvedDownload, String> {
 fn validated_epic_executable(archive: &[u8]) -> Result<Vec<u8>, String> {
     let mut zip = zip::ZipArchive::new(Cursor::new(archive))
         .map_err(|error| format!("invalid EpicGamesStarter ZIP: {error}"))?;
-    if zip.len() != 1 {
+    if zip.len() != 1 || zip.has_duplicate_names() {
         return Err("EpicGamesStarter ZIP must contain exactly one entry".into());
     }
     let mut entry = zip
         .by_index(0)
         .map_err(|error| format!("invalid EpicGamesStarter ZIP entry: {error}"))?;
+    let name = entry
+        .name()
+        .map_err(|error| format!("invalid EpicGamesStarter ZIP name: {error}"))?;
     if entry.is_dir()
-        || entry.name() != "EpicGamesStarter.exe"
+        || name != "EpicGamesStarter.exe"
         || entry.size() == 0
         || entry.size() > MAX_EPIC_STARTER_BYTES
         || entry
@@ -11296,9 +11225,20 @@ mod tests {
         prepare(false).unwrap();
         assert!(prepare(true).is_err());
         assert!(loader::has_loader(&active));
+        let retired_patch = active.join("BepInEx/.perfectsync_doorstop");
+        fs::write(&retired_patch, b"4.5.1:win:x86").unwrap();
+        assert!(prepare(false).is_err());
+        assert!(retired_patch.is_file());
         fs::rename(&offline, &source).unwrap();
         let config = active.join("BepInEx/config/example.cfg");
         fs::write(&config, b"keep this setting").unwrap();
+        prepare(false).unwrap();
+        assert!(!retired_patch.exists());
+        assert_eq!(fs::read(active.join("winhttp.dll")).unwrap(), b"fixture");
+        assert_eq!(
+            fs::read(active.join("doorstop_config.ini")).unwrap(),
+            b"fixture"
+        );
         prepare(true).unwrap();
         assert_eq!(fs::read(&config).unwrap(), b"keep this setting");
         assert_eq!(
@@ -12139,7 +12079,7 @@ mod tests {
             let mut archive = zip::ZipArchive::new(Cursor::new(package)).unwrap();
             let modern = archive
                 .file_names()
-                .any(|name| name.ends_with("/CorsacCosmetics.dll"));
+                .any(|name| name.unwrap().ends_with("/CorsacCosmetics.dll"));
             let files = if modern {
                 ["MiraAPI.dll", "CorsacCosmetics.dll", "AchievementsAPI.dll"]
             } else {
@@ -12152,6 +12092,7 @@ mod tests {
                     let mut entry = archive.by_index(index).unwrap();
                     if entry
                         .name()
+                        .unwrap()
                         .rsplit('/')
                         .next()
                         .is_some_and(|entry_name| entry_name.eq_ignore_ascii_case(name))

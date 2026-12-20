@@ -153,7 +153,7 @@ pub fn select_release_pack(
 }
 
 fn read_entry(
-    entry: &mut zip::read::ZipFile<'_>,
+    entry: &mut zip::read::ZipFile<'_, impl Read>,
     name: &str,
     limit: u64,
 ) -> Result<Vec<u8>, CosmeticsError> {
@@ -201,16 +201,16 @@ pub fn extract_release_pack(
     asset_name: &str,
 ) -> Result<CosmeticsPayload, CosmeticsError> {
     let mut zip = zip::ZipArchive::new(Cursor::new(archive))?;
-    if zip.is_empty() || zip.len() > MAX_ARCHIVE_ENTRIES {
+    if zip.is_empty() || zip.len() > MAX_ARCHIVE_ENTRIES || zip.has_duplicate_names() {
         return Err(CosmeticsError::InvalidPack(
-            "archive has an invalid entry count".into(),
+            "archive has an invalid entry count or duplicate names".into(),
         ));
     }
     let mut bundle = None;
     let mut catalog = None;
     for index in 0..zip.len() {
         let mut entry = zip.by_index(index)?;
-        let (relative, _) = crate::loader::normalized_zip_path(entry.name())?;
+        let (relative, _) = crate::loader::normalized_zip_path(&entry.name()?)?;
         let basename = relative
             .file_name()
             .and_then(|name| name.to_str())

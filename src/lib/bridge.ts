@@ -1452,7 +1452,6 @@ export interface LoaderStatus {
   preloader: boolean;
   current: boolean;
   installedVersion?: string | null;
-  doorstopFix: boolean;
   dotnet: boolean;
   steamAppid: boolean;
   profilePlugins: number;
@@ -1472,7 +1471,6 @@ export async function loaderStatus(gamePath: string, profileId: string): Promise
     preloader: true,
     current: true,
     installedVersion: "6.0.0-be.735",
-    doorstopFix: true,
     dotnet: true,
     steamAppid: true,
     profilePlugins: browserProfiles.find((profile) => profile.id === profileId)?.mods.length ?? 0,
@@ -1488,7 +1486,6 @@ export async function ensureLoader(
   gamePath: string,
   profileId: string,
   arch: string,
-  applyDoorstopFix = false,
   onProgress?: ProgressHandler,
 ): Promise<string | null> {
   if (inTauri) {
@@ -1496,7 +1493,6 @@ export async function ensureLoader(
       gamePath,
       profileId,
       arch,
-      applyDoorstopFix,
       onProgress: progressChannel(onProgress),
     });
   }
@@ -1510,14 +1506,12 @@ export async function reinstallLoader(
   gamePath: string,
   profileId: string,
   arch: string,
-  applyDoorstopFix = false,
   useLatestLoader = false,
 ): Promise<string | null> {
   if (inTauri) return invoke<string | null>("reinstall_loader", {
     gamePath,
     profileId,
     arch,
-    applyDoorstopFix,
     useLatestLoader,
   });
   if (!gamePath.trim()) throw new Error("Choose an original Among Us source first.");

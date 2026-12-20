@@ -8,6 +8,9 @@
 > published profile instances are preserved. Obsolete immutable-base data is removed
 > only after canonical containment and reparse checks.
 
+- Remove the optional UnityDoorstop 4.5.1 patch. Previously patched profiles rebuild
+  with the bootstrap from their selected BepInEx pack the next time you prepare them.
+  Town of Us still uses its own bundled loader.
 - Record each original Among Us source by its exact canonical path, complete tree
   fingerprint, file count, byte count, and observed build.
 - Keep immutable source records for every canonical path and fingerprint referenced by

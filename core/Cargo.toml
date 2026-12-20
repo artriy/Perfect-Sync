@@ -9,7 +9,7 @@ repository = "https://github.com/artriy/Perfect-Sync"
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
+serde_json = "1.0.157"
 flate2 = "1"
 base64 = "0.22"
 crc32fast = "1"
@@ -17,8 +17,8 @@ regex = "1"
 plist = "1"
 thiserror = "2"
 ureq = { version = "2", features = ["json"] }
-zip = "2"
-url = "2"
+zip = "9.10"
+url = "2.5.9"
 semver = "1"
 percent-encoding = "2"
 sha2 = "0.10"

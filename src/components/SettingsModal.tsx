@@ -114,7 +114,6 @@ function LoaderDetails({ instance, profileId }: { instance: GameInstance; profil
     ["BepInEx core", status.preloader],
     [`Loader${status.installedVersion ? ` ${status.installedVersion}` : ""}`, status.current],
     [".NET runtime", status.dotnet],
-    ["UnityDoorstop fix (optional)", status.doorstopFix, "Off"],
   ];
   if (instance.store === "steam") checks.push(["Steam launch fix", status.steamAppid, "Absent"]);
   if (status.runtime !== "native") checks.push([`${status.runtime} winhttp override`, status.runtimeReady]);
@@ -165,7 +164,6 @@ function SettingsSession({
   const [loggingDraft, setLoggingDraft] = useState<boolean | null>(null);
   const [tokenIntent, setTokenIntent] = useState<GithubTokenAction["kind"]>("unchanged");
   const [token, setToken] = useState("");
-  const [fix, setFix] = useState(false);
   const instances = sourceDraft ?? settings.gameInstances;
   const selected = instances.find((game) => game.id === selectedId) ?? instances[0];
   const assigned = settings.gameInstances.find((game) => game.id === profileGameInstanceId);
@@ -327,7 +325,7 @@ function SettingsSession({
     if (!assigned || sourcesChanged || profileUsesTou) {
       throw new Error("This profile’s game or loader changed. Go back and check the assignment before reinstalling.");
     }
-    const warning = await reinstallLoader(assigned.path, profileId, assigned.arch, fix, confirmation === "experimental");
+    const warning = await reinstallLoader(assigned.path, profileId, assigned.arch, confirmation === "experimental");
     setConfirmation(null);
     if (warning) setError(warning);
     else setNotice("BepInEx reinstalled. Checking the isolated copy.");
@@ -404,7 +402,7 @@ function SettingsSession({
                   </div>
                 ) : reviewingLoader && assigned ? (
                   <div className="space-y-4">
-                    <p>Reinstall {confirmation === "experimental" ? "the latest experimental BepInEx build" : "BepInEx be.753"} for <strong className="text-ink">{profileName ?? profileId}</strong> {fix ? "with" : "without"} the optional UnityDoorstop 4.5.1 fix.</p>
+                    <p>Reinstall {confirmation === "experimental" ? "the latest experimental BepInEx build" : "BepInEx be.753"} for <strong className="text-ink">{profileName ?? profileId}</strong>.</p>
                     <p>{assigned.name} · {assigned.arch} · {assigned.runtime}<span className={PATH}>{displayPath(assigned.path)}</span></p>
                     <p className={WARNING}>Stop the game first. This rebuilds the isolated copy immediately. Canceling settings later won’t undo it. The original game is untouched.</p>
                     {confirmation === "experimental" && <p>Experimental builds can break mods that work with the pinned loader.</p>}
@@ -571,11 +569,7 @@ function SettingsSession({
                           <div className={SECTION}>
                             {profileUsesTou ? <p>Town of Us controls this profile’s BepInEx and UnityDoorstop. Change or reinstall the Town of Us release in the profile.</p> : (
                               <>
-                                <label className="flex items-start gap-2 text-[13px]">
-                                  <input className="ring-focus mt-0.5 size-4 shrink-0 accent-accent" type="checkbox" checked={fix} onChange={(event) => setFix(event.target.checked)} />
-                                  Include the optional UnityDoorstop 4.5.1 fix if the standard loader fails to start.
-                                </label>
-                                <button type="button" className={`${BUTTON} mt-3`} onClick={() => setConfirmation("loader")}><ArrowsClockwise size={16} />Reinstall BepInEx be.753</button>
+                                <button type="button" className={BUTTON} onClick={() => setConfirmation("loader")}><ArrowsClockwise size={16} />Reinstall BepInEx be.753</button>
                                 <details className="mt-3 text-[13px]">
                                   <summary className="ring-focus w-fit cursor-pointer rounded text-accent">Advanced</summary>
                                   <button type="button" className={`${BUTTON} mt-2`} onClick={() => setConfirmation("experimental")}>Install latest experimental build</button>

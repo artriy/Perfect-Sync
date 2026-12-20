@@ -834,7 +834,7 @@ export function App() {
   ): Promise<string | null> => {
     const instance = gameForProfile(profile);
     if (!instance) throw new Error("Add an Among Us folder in Settings before installing BepInEx.");
-    return bridge.ensureLoader(instance.path, profile.id, instance.arch, false, onProgress);
+    return bridge.ensureLoader(instance.path, profile.id, instance.arch, onProgress);
   };
 
   const selectProfile = (id: string): void => {
@@ -1901,7 +1901,6 @@ export function App() {
               selectedInstance.path,
               savedProfile.id,
               selectedInstance.arch,
-              selection.applyDoorstopFix,
               report,
             );
             if (warning) throw new Error(warning);

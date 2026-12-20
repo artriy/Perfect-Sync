@@ -201,10 +201,11 @@ fn check_x64_tou_bundle(http: &dyn Http, release: &resolver::Release) {
             let mut count = 0;
             for index in 0..archive.len() {
                 let mut entry = archive.by_index(index).unwrap();
-                if !entry.name().ends_with(".ccb") {
+                let path = entry.name().unwrap();
+                if !path.ends_with(".ccb") {
                     continue;
                 }
-                let name = Path::new(entry.name()).file_name().unwrap();
+                let name = Path::new(path.as_ref()).file_name().unwrap();
                 let mut installed = std::fs::File::open(bundles.join(name)).unwrap();
                 assert!(entry.size() > 0);
                 assert_eq!(entry.size(), installed.metadata().unwrap().len());
@@ -217,7 +218,7 @@ fn check_x64_tou_bundle(http: &dyn Http, release: &resolver::Release) {
                     assert!(
                         expected[..n] == actual[..n],
                         "cosmetic differs: {}",
-                        entry.name()
+                        entry.name().unwrap()
                     );
                 }
                 assert_eq!(installed.read(&mut actual).unwrap(), 0);

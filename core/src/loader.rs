@@ -32,11 +32,9 @@ pub const IL2CPP_PRELOADER: &str = "BepInEx.Unity.IL2CPP.dll";
 pub const STEAM_APP_ID: &str = "945360";
 
 const LOADER_MARKER: &str = ".perfectsync_loader";
-pub const DOORSTOP_PATCH_MARKER: &str = ".perfectsync_doorstop";
-pub const DOORSTOP_PATCH_TRANSACTION: &str = ".doorstop-fix.perfectsync-txn";
+const LEGACY_PATCH_MARKER: &str = "BepInEx/.perfectsync_doorstop";
 pub const MANAGED_TOU_PACKAGE_MARKER: &str = ".perfectsync-tou-package.json";
-const DOORSTOP_GC_VARIABLE: &str = "GC_DISABLE_INCREMENTAL";
-const MAX_DOORSTOP_CONFIG_BYTES: u64 = 1024 * 1024;
+const MAX_BEPINEX_CONFIG_BYTES: u64 = 1024 * 1024;
 const MANAGED_PLUGINS_MARKER: &str = ".perfectsync-managed.json";
 const PLUGIN_SYNC_TRANSACTION: &str = ".plugins.perfectsync-sync";
 const PLUGIN_SYNC_STAGE: &str = "sync-stage";
@@ -81,56 +79,10 @@ static SYNC_LOCK: Mutex<()> = Mutex::new(());
 /// IL2CPP preloader, and our marker). A foreign/old install lacking the marker
 /// reads false, so the app reinstalls the current build (auto-heals stale loaders).
 pub fn has_loader(game_dir: &Path) -> bool {
-    validate_pack_root(game_dir).is_ok() && installed_version(game_dir).is_some()
-}
-
-fn doorstop_patch_record(version: &str, arch: &str) -> io::Result<String> {
-    cache_component(version)?;
-    if !matches!(arch, "x86" | "x64") {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "unsupported Doorstop architecture",
-        ));
-    }
-    Ok(format!("{version}:win:{arch}"))
-}
-
-/// True when the pinned Windows Doorstop patch was applied for this game architecture.
-///
-/// Among Us remains a Windows executable on every supported host. Linux uses
-/// Proton and macOS uses Wine, so both must load the Windows proxy selected
-/// from the actual PE bitness rather than a host-native Doorstop library.
-pub fn has_doorstop_patch(game_dir: &Path, version: &str, arch: &str) -> bool {
-    let Ok(expected) = doorstop_patch_record(version, arch) else {
-        return false;
-    };
-    loader_record(game_dir, DOORSTOP_PATCH_MARKER).is_some_and(|record| record == expected)
-}
-
-pub fn has_doorstop_patch_marker(game_dir: &Path) -> bool {
-    game_dir
-        .join("BepInEx")
-        .join(DOORSTOP_PATCH_MARKER)
-        .is_file()
-}
-
-/// Remove only Perfect Sync's patch marker after an unchecked full reinstall.
-pub fn clear_doorstop_patch_marker(game_dir: &Path) -> io::Result<()> {
-    let bepinex = game_dir.join("BepInEx");
-    let marker = bepinex.join(DOORSTOP_PATCH_MARKER);
-    crate::profile::reject_reparse(game_dir)?;
-    crate::profile::reject_reparse(&bepinex)?;
-    match fs::symlink_metadata(&marker) {
-        Ok(metadata) if metadata.is_file() && !crate::profile::is_reparse(&metadata) => {
-            fs::remove_file(marker)
-        }
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Doorstop patch marker is not a regular file",
-        )),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-    }
+    validate_pack_root(game_dir).is_ok()
+        && installed_version(game_dir).is_some()
+        && fs::symlink_metadata(game_dir.join(LEGACY_PATCH_MARKER))
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
 }
 
 /// True if the recorded loader build is older than `latest` (so it should be
@@ -151,11 +103,7 @@ pub fn is_outdated(installed: Option<&str>, latest: &str) -> bool {
 
 /// The loader build id this app recorded (e.g. "be.764"), if any.
 pub fn installed_version(game_dir: &Path) -> Option<String> {
-    loader_record(game_dir, LOADER_MARKER)
-}
-
-fn loader_record(game_dir: &Path, name: &str) -> Option<String> {
-    let relative = Path::new("BepInEx").join(name);
+    let relative = Path::new("BepInEx").join(LOADER_MARKER);
     reject_relative_reparse(game_dir, &relative).ok()?;
     let path = game_dir.join(relative);
     let metadata = fs::metadata(&path).ok()?;
@@ -892,6 +840,10 @@ pub fn install_pack(pack_dir: &Path, game_dir: &Path, version: &str) -> io::Resu
             }
         }
         let marker_relative = PathBuf::from("BepInEx").join(LOADER_MARKER);
+        if game_dir.join(LEGACY_PATCH_MARKER).try_exists()? {
+            target_set.insert(PathBuf::from(LEGACY_PATCH_MARKER));
+            target_set.insert(PathBuf::from(".doorstop_version"));
+        }
         target_set.insert(marker_relative.clone());
         let mut targets: Vec<_> = target_set.into_iter().collect();
         targets.sort();
@@ -943,100 +895,6 @@ fn atomic_write(path: &Path, bytes: &[u8]) -> io::Result<()> {
     result
 }
 
-fn configured_doorstop_ini(bytes: &[u8]) -> io::Result<Vec<u8>> {
-    let source = std::str::from_utf8(bytes).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Doorstop configuration is not UTF-8",
-        )
-    })?;
-    let (bom, body) = source
-        .strip_prefix('\u{feff}')
-        .map_or(("", source), |body| ("\u{feff}", body));
-    let lower = body.to_ascii_lowercase();
-    if !lower.contains("target_assembly") || !lower.contains("bepinex") {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Doorstop configuration does not target BepInEx",
-        ));
-    }
-
-    let newline = if body.contains("\r\n") { "\r\n" } else { "\n" };
-    let had_trailing_newline = body.ends_with('\n') || body.ends_with('\r');
-    let mut lines: Vec<String> = body.lines().map(str::to_string).collect();
-    let mut environment_header = None;
-    let mut in_environment = false;
-    let mut variable_lines = Vec::new();
-
-    for (index, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
-        if let Some(section) = trimmed
-            .strip_prefix('[')
-            .and_then(|value| value.strip_suffix(']'))
-        {
-            in_environment = section.trim().eq_ignore_ascii_case("Environment");
-            if in_environment && environment_header.is_none() {
-                environment_header = Some(index);
-            }
-            continue;
-        }
-        if in_environment
-            && !trimmed.starts_with('#')
-            && !trimmed.starts_with(';')
-            && trimmed
-                .split_once('=')
-                .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case(DOORSTOP_GC_VARIABLE))
-        {
-            variable_lines.push(index);
-        }
-    }
-
-    if let Some(first) = variable_lines.first().copied() {
-        lines[first] = format!("{DOORSTOP_GC_VARIABLE}=1");
-        for duplicate in variable_lines.into_iter().skip(1).rev() {
-            lines.remove(duplicate);
-        }
-    } else if let Some(header) = environment_header {
-        lines.insert(header + 1, format!("{DOORSTOP_GC_VARIABLE}=1"));
-    } else {
-        if lines.last().is_some_and(|line| !line.trim().is_empty()) {
-            lines.push(String::new());
-        }
-        lines.push("[Environment]".to_string());
-        lines.push(format!("{DOORSTOP_GC_VARIABLE}=1"));
-    }
-
-    let mut configured = String::with_capacity(source.len() + 64);
-    configured.push_str(bom);
-    configured.push_str(&lines.join(newline));
-    if had_trailing_newline {
-        configured.push_str(newline);
-    }
-    Ok(configured.into_bytes())
-}
-
-fn copy_new_synced(source: &Path, destination: &Path) -> io::Result<()> {
-    if !regular_nonempty(source) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!(
-                "Doorstop patch file is missing or empty: {}",
-                source.display()
-            ),
-        ));
-    }
-    if let Some(parent) = destination.parent() {
-        fs::create_dir_all(parent)?;
-    }
-    let mut input = File::open(source)?;
-    let mut output = OpenOptions::new()
-        .create_new(true)
-        .write(true)
-        .open(destination)?;
-    io::copy(&mut input, &mut output)?;
-    output.sync_all()
-}
-
 fn write_new_synced(destination: &Path, bytes: &[u8]) -> io::Result<()> {
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)?;
@@ -1049,61 +907,13 @@ fn write_new_synced(destination: &Path, bytes: &[u8]) -> io::Result<()> {
     output.sync_all()
 }
 
-fn validate_windows_proxy_arch(path: &Path, arch: &str) -> io::Result<()> {
-    let bytes = fs::read(path)?;
-    let pe_offset = bytes
-        .get(0x3c..0x40)
-        .and_then(|value| value.try_into().ok())
-        .map(u32::from_le_bytes)
-        .map(|value| value as usize)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Doorstop proxy is not a PE file",
-            )
-        })?;
-    if bytes.get(pe_offset..pe_offset + 4) != Some(b"PE\0\0") {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "Doorstop proxy is not a PE file",
-        ));
-    }
-    let machine = bytes
-        .get(pe_offset + 4..pe_offset + 6)
-        .and_then(|value| value.try_into().ok())
-        .map(u16::from_le_bytes)
-        .ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Doorstop proxy has no COFF header",
-            )
-        })?;
-    let expected = match arch {
-        "x86" => 0x014c,
-        "x64" => 0x8664,
-        _ => {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "unsupported Doorstop architecture",
-            ));
-        }
-    };
-    if machine != expected {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("Doorstop proxy architecture does not match {arch} Among Us"),
-        ));
-    }
-    Ok(())
-}
-
 /// Force the BepInEx console window off (keep the on-disk log).
 pub fn write_console_off(game_dir: &Path) -> io::Result<()> {
     let relative = Path::new("BepInEx/config/BepInEx.cfg");
     reject_relative_reparse(game_dir, relative)?;
     let path = game_dir.join(relative);
     let existing = match fs::metadata(&path) {
-        Ok(metadata) if metadata.is_file() && metadata.len() <= MAX_DOORSTOP_CONFIG_BYTES => {
+        Ok(metadata) if metadata.is_file() && metadata.len() <= MAX_BEPINEX_CONFIG_BYTES => {
             fs::read(&path)?
         }
         Ok(_) => {
@@ -1322,22 +1132,28 @@ impl ZipLayout {
                 "ZIP has too many entries",
             ));
         }
-        if !archive
-            .file_names()
-            .any(|name| name.starts_with(TOU_RELEASE_ROOT))
-        {
-            return Ok(Self::Standard);
-        }
+        let mut release_entries = 0;
         let mut preloader = false;
         let mut gc_fix = false;
         let mut cosmetics = false;
         for name in archive.file_names() {
-            let relative = name.strip_prefix(TOU_RELEASE_ROOT).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "mixed Town of Us ZIP roots")
-            })?;
+            let name = name?;
+            let Some(relative) = name.strip_prefix(TOU_RELEASE_ROOT) else {
+                continue;
+            };
+            release_entries += 1;
             preloader |= relative == "BepInEx/core/BepInEx.Unity.IL2CPP.dll";
             gc_fix |= relative == TOU_GC_FIX;
             cosmetics |= corsac_bundle(relative);
+        }
+        if release_entries == 0 {
+            return Ok(Self::Standard);
+        }
+        if release_entries != archive.len() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "mixed Town of Us ZIP roots",
+            ));
         }
         if !preloader || !gc_fix || !cosmetics {
             return Err(io::Error::new(
@@ -1350,7 +1166,7 @@ impl ZipLayout {
 
     pub(crate) fn entry_path(
         self,
-        file: &zip::read::ZipFile<'_>,
+        file: &zip::read::ZipFile<'_, impl Read>,
     ) -> io::Result<Option<(PathBuf, bool)>> {
         if file
             .unix_mode()
@@ -1361,9 +1177,9 @@ impl ZipLayout {
                 "ZIP contains a symbolic link",
             ));
         }
-        let name = file.name();
+        let name = file.name()?;
         if matches!(self, Self::Standard) {
-            return normalized_zip_path(name).map(Some);
+            return normalized_zip_path(&name).map(Some);
         }
         let relative = name.strip_prefix(TOU_RELEASE_ROOT).ok_or_else(|| {
             io::Error::new(io::ErrorKind::InvalidData, "mixed Town of Us ZIP roots")
@@ -1434,10 +1250,10 @@ fn extract_archive_to_empty(
     dest: &Path,
     layout: ZipLayout,
 ) -> io::Result<()> {
-    if archive.len() > MAX_ZIP_ENTRIES {
+    if archive.len() > MAX_ZIP_ENTRIES || archive.has_duplicate_names() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "ZIP has too many entries",
+            "ZIP has too many entries or duplicate names",
         ));
     }
     let mut expanded = 0_u64;
@@ -1839,7 +1655,7 @@ fn publish_tou_package(game_dir: &Path, stage: &Path, installing: bool) -> io::R
     } else if !installing {
         return Ok(());
     }
-    targets.insert(Path::new("BepInEx").join(DOORSTOP_PATCH_MARKER));
+    targets.insert(PathBuf::from(LEGACY_PATCH_MARKER));
     targets.insert(marker.clone());
     let mut directories = Vec::new();
     if installing {
@@ -1995,132 +1811,6 @@ pub fn install_tou_package(
         publish_tou_package(game_dir, &package_root, true)
     })();
     let _ = fs::remove_dir_all(&extraction);
-    result
-}
-
-/// Apply the patched Windows UnityDoorstop proxy without replacing BepInEx's
-/// target assembly configuration. The patch is transactionally installed after
-/// BepInEx, and its marker is committed last.
-pub fn install_windows_doorstop_patch(
-    bytes: &[u8],
-    game_dir: &Path,
-    version: &str,
-    arch: &str,
-) -> io::Result<()> {
-    let marker_record = doorstop_patch_record(version, arch)?;
-    crate::profile::reject_reparse(game_dir)?;
-    crate::profile::reject_reparse(&game_dir.join("BepInEx"))?;
-    if !has_loader(game_dir) {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "BepInEx must be installed by Perfect Sync before applying the Doorstop patch",
-        ));
-    }
-
-    let _guard = LOADER_LOCK
-        .lock()
-        .map_err(|_| io::Error::other("loader install lock is poisoned"))?;
-    let transaction = game_dir.join(DOORSTOP_PATCH_TRANSACTION);
-    fs::create_dir(&transaction)?;
-    let archive = transaction.join("archive");
-    let stage = transaction.join("new");
-    let backup = transaction.join("old");
-    fs::create_dir_all(&stage)?;
-    fs::create_dir_all(&backup)?;
-
-    let result = (|| {
-        extract_zip_to_empty(bytes, &archive)?;
-        let payload = archive.join(arch);
-        crate::profile::reject_reparse(&payload)?;
-        if !payload.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("Doorstop archive does not contain its {arch} payload"),
-            ));
-        }
-
-        let proxy = payload.join("winhttp.dll");
-        let released_version = payload.join(".doorstop_version");
-        let released_config = payload.join("doorstop_config.ini");
-        for required in [&proxy, &released_version, &released_config] {
-            if !regular_nonempty(required) {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "Doorstop archive is missing mandatory file {}",
-                        required
-                            .strip_prefix(&archive)
-                            .unwrap_or(required)
-                            .display()
-                    ),
-                ));
-            }
-        }
-        validate_windows_proxy_arch(&proxy, arch)?;
-        if fs::read_to_string(&released_version)
-            .ok()
-            .is_none_or(|value| value.trim() != version)
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Doorstop archive version does not match the pinned release",
-            ));
-        }
-        let released_config_bytes = fs::read(&released_config)?;
-        if !std::str::from_utf8(&released_config_bytes)
-            .ok()
-            .is_some_and(|value| value.to_ascii_lowercase().contains("[environment]"))
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "Doorstop archive does not support process environment configuration",
-            ));
-        }
-
-        let installed_config = game_dir.join("doorstop_config.ini");
-        crate::profile::reject_reparse(&installed_config)?;
-        let config_metadata = fs::metadata(&installed_config)?;
-        if !config_metadata.is_file()
-            || config_metadata.len() == 0
-            || config_metadata.len() > MAX_DOORSTOP_CONFIG_BYTES
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "installed BepInEx Doorstop configuration is invalid",
-            ));
-        }
-        let configured = configured_doorstop_ini(&fs::read(&installed_config)?)?;
-
-        copy_new_synced(&proxy, &stage.join("winhttp.dll"))?;
-        copy_new_synced(&released_version, &stage.join(".doorstop_version"))?;
-        write_new_synced(&stage.join("doorstop_config.ini"), &configured)?;
-        let marker_relative = PathBuf::from("BepInEx").join(DOORSTOP_PATCH_MARKER);
-        write_new_synced(&stage.join(&marker_relative), marker_record.as_bytes())?;
-
-        let targets = [
-            PathBuf::from("winhttp.dll"),
-            PathBuf::from(".doorstop_version"),
-            PathBuf::from("doorstop_config.ini"),
-            marker_relative.clone(),
-        ];
-        let required_dirs = [PathBuf::new(), PathBuf::from("BepInEx")];
-        commit_staged_files_with_sentinel(
-            &stage,
-            game_dir,
-            &backup,
-            &targets,
-            &required_dirs,
-            Some(&marker_relative),
-            |source, destination| fs::rename(source, destination),
-        )
-    })();
-    remove_any(&archive).ok();
-    let backup_empty = fs::read_dir(&backup)
-        .ok()
-        .is_some_and(|mut entries| entries.next().is_none());
-    if result.is_ok() || matches!(backup.try_exists(), Ok(false)) || backup_empty {
-        remove_any(&transaction).ok();
-    }
     result
 }
 
@@ -4424,130 +4114,28 @@ mod tests {
             .exists());
     }
 
-    fn pe_proxy(machine: u16, identity: u8) -> Vec<u8> {
-        let mut bytes = vec![identity; 72];
-        bytes[0..2].copy_from_slice(b"MZ");
-        bytes[0x3c..0x40].copy_from_slice(&(64_u32).to_le_bytes());
-        bytes[64..68].copy_from_slice(b"PE\0\0");
-        bytes[68..70].copy_from_slice(&machine.to_le_bytes());
-        bytes
-    }
-
-    fn make_doorstop_zip(config: &[u8]) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        {
-            let mut writer = zip::ZipWriter::new(std::io::Cursor::new(&mut bytes));
-            let options: zip::write::FileOptions<()> = zip::write::FileOptions::default();
-            for (path, body) in [
-                ("x86/winhttp.dll", pe_proxy(0x014c, b'3')),
-                ("x64/winhttp.dll", pe_proxy(0x8664, b'6')),
-                ("x86/doorstop_config.ini", config.to_vec()),
-                ("x64/doorstop_config.ini", config.to_vec()),
-                ("x86/.doorstop_version", b"4.5.1".to_vec()),
-                ("x64/.doorstop_version", b"4.5.1".to_vec()),
-            ] {
-                writer.start_file(path, options).unwrap();
-                writer.write_all(&body).unwrap();
-            }
-            writer.finish().unwrap();
-        }
-        bytes
-    }
-
     #[test]
-    fn configures_patch_without_replacing_bepinex_target() {
-        let configured = configured_doorstop_ini(
-            b"[General]\r\nenabled=true\r\ntarget_assembly=BepInEx\\core\\BepInEx.Unity.IL2CPP.dll\r\n\r\n[Environment]\r\nOTHER=value\r\n",
-        )
-        .unwrap();
-        let configured = String::from_utf8(configured).unwrap();
-
-        assert!(configured.contains("target_assembly=BepInEx\\core\\BepInEx.Unity.IL2CPP.dll\r\n"));
-        assert!(configured.contains("OTHER=value\r\n"));
-        assert!(configured.contains("GC_DISABLE_INCREMENTAL=1\r\n"));
-        assert_eq!(configured.matches("GC_DISABLE_INCREMENTAL").count(), 1);
-    }
-
-    #[test]
-    fn rejects_config_that_does_not_target_bepinex() {
-        let error = configured_doorstop_ini(
-            b"[General]\nenabled=true\ntarget_assembly=Another.Loader.dll\n",
-        )
-        .unwrap_err();
-
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-    }
-
-    #[test]
-    fn installs_matching_patch_proxy_for_each_game_architecture() {
-        let archive = make_doorstop_zip(
-            b"[General]\nenabled=true\ntarget_assembly=BepInEx\\core\\BepInEx.Unity.IL2CPP.dll\n\n[Environment]\n",
-        );
-        for (arch, machine, identity) in [("x86", 0x014c_u16, b'3'), ("x64", 0x8664, b'6')] {
-            let tmp = tempfile::tempdir().unwrap();
-            let pack = tmp.path().join("pack");
-            let game = tmp.path().join("game");
-            make_pack(&pack);
-            fs::create_dir_all(&game).unwrap();
-            install_pack(&pack, &game, "be.999").unwrap();
-            fs::write(
-                game.join("doorstop_config.ini"),
-                b"[General]\nenabled=true\ntarget_assembly=BepInEx\\core\\BepInEx.Unity.IL2CPP.dll\n",
-            )
-            .unwrap();
-
-            install_windows_doorstop_patch(&archive, &game, "4.5.1", arch).unwrap();
-
-            let proxy = fs::read(game.join("winhttp.dll")).unwrap();
-            assert_eq!(u16::from_le_bytes([proxy[68], proxy[69]]), machine);
-            assert_eq!(proxy[2], identity);
-            assert!(has_doorstop_patch(&game, "4.5.1", arch));
-            assert!(fs::read_to_string(game.join("doorstop_config.ini"))
-                .unwrap()
-                .contains("GC_DISABLE_INCREMENTAL=1"));
-            assert!(!game.join(DOORSTOP_PATCH_TRANSACTION).exists());
-        }
-    }
-
-    #[test]
-    fn failed_patch_validation_preserves_loader_and_cleans_transaction() {
-        let archive = make_doorstop_zip(
-            b"[General]\nenabled=true\ntarget_assembly=BepInEx\\core\\BepInEx.Unity.IL2CPP.dll\n",
-        );
-        let tmp = tempfile::tempdir().unwrap();
-        let pack = tmp.path().join("pack");
-        let game = tmp.path().join("game");
-        make_pack(&pack);
-        fs::create_dir_all(&game).unwrap();
-        install_pack(&pack, &game, "be.999").unwrap();
-        let proxy_before = fs::read(game.join("winhttp.dll")).unwrap();
-        let config_before = fs::read(game.join("doorstop_config.ini")).unwrap();
-
-        let error = install_windows_doorstop_patch(&archive, &game, "4.5.1", "x64").unwrap_err();
-
-        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
-        assert_eq!(fs::read(game.join("winhttp.dll")).unwrap(), proxy_before);
-        assert_eq!(
-            fs::read(game.join("doorstop_config.ini")).unwrap(),
-            config_before
-        );
-        assert!(!game.join(DOORSTOP_PATCH_TRANSACTION).exists());
-        assert!(!game.join("BepInEx").join(DOORSTOP_PATCH_MARKER).exists());
-    }
-
-    #[test]
-    fn patch_retry_preserves_unresolved_backup() {
+    fn reinstall_replaces_a_retired_patch_with_the_pack_bootstrap() {
         let tmp = tempfile::tempdir().unwrap();
         let game = tmp.path().join("game");
         let pack = tmp.path().join("pack");
         make_pack(&pack);
         fs::create_dir(&game).unwrap();
-        install_pack(&pack, &game, "be.999").unwrap();
-        let old = game.join(DOORSTOP_PATCH_TRANSACTION).join("old");
-        fs::create_dir_all(&old).unwrap();
-        fs::write(old.join("winhttp.dll"), b"saved").unwrap();
-        assert!(install_windows_doorstop_patch(b"invalid", &game, "4.5.1", "x86").is_err());
-        assert_eq!(fs::read(old.join("winhttp.dll")).unwrap(), b"saved");
+        install_pack(&pack, &game, "be.753").unwrap();
+        fs::write(game.join(LEGACY_PATCH_MARKER), b"4.5.1:win:x86").unwrap();
+        fs::write(game.join(".doorstop_version"), b"4.5.1").unwrap();
+        fs::write(game.join("winhttp.dll"), b"patched").unwrap();
+        fs::write(game.join("doorstop_config.ini"), b"patched config").unwrap();
+        assert!(!has_loader(&game));
+        install_pack(&pack, &game, "be.753").unwrap();
+        assert!(has_loader(&game));
+        assert!(!game.join(LEGACY_PATCH_MARKER).exists());
+        assert!(!game.join(".doorstop_version").exists());
+        assert_eq!(fs::read(game.join("winhttp.dll")).unwrap(), b"proxy");
+        assert_eq!(
+            fs::read(game.join("doorstop_config.ini")).unwrap(),
+            b"[General]"
+        );
     }
 
     #[test]

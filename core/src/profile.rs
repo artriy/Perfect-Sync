@@ -704,10 +704,13 @@ pub fn install_plugin_zip_bytes(
     validate_dll_name(dll_name)?;
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    if archive.is_empty() || archive.len() > MAX_PLUGIN_ARCHIVE_ENTRIES {
+    if archive.is_empty()
+        || archive.len() > MAX_PLUGIN_ARCHIVE_ENTRIES
+        || archive.has_duplicate_names()
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "plugin ZIP is empty or has too many entries",
+            "plugin ZIP is empty, too large or has duplicate names",
         ));
     }
 
@@ -716,7 +719,7 @@ pub fn install_plugin_zip_bytes(
         let entry = archive
             .by_index(index)
             .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-        let entry_name = entry.name();
+        let entry_name = entry.name()?;
         if entry_name.len() > MAX_PLUGIN_ARCHIVE_PATH_BYTES {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -727,7 +730,7 @@ pub fn install_plugin_zip_bytes(
         if !basename.eq_ignore_ascii_case(dll_name) {
             continue;
         }
-        crate::loader::normalized_zip_path(entry_name)?;
+        crate::loader::normalized_zip_path(&entry_name)?;
         if entry.is_dir() || entry.enclosed_name().is_none() {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -1033,10 +1036,13 @@ pub fn install_tou_bundle_zip_bytes(
     validate_profile_id(id)?;
     let mut archive = zip::ZipArchive::new(Cursor::new(bytes))
         .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
-    if archive.is_empty() || archive.len() > MAX_PLUGIN_ARCHIVE_ENTRIES {
+    if archive.is_empty()
+        || archive.len() > MAX_PLUGIN_ARCHIVE_ENTRIES
+        || archive.has_duplicate_names()
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "Town of Us ZIP is empty or has too many entries",
+            "Town of Us ZIP is empty, too large or has duplicate names",
         ));
     }
     let layout = crate::loader::ZipLayout::town_of_us(&archive)?;
@@ -1712,9 +1718,14 @@ mod tests {
             .position(|b| b == b"PK\x01\x02")
             .unwrap();
         wrong_size[central + 24] = 1;
+        let mut duplicate = plugin_zip(&[("Mod.dll", b"new"), ("Alt.dll", b"other")]);
+        while let Some(offset) = duplicate.windows(7).position(|name| name == b"Alt.dll") {
+            duplicate[offset..offset + 7].copy_from_slice(b"Mod.dll");
+        }
         for zip in [
             plugin_zip(&[("x/../Mod.dll", b"new")]),
             plugin_zip(&[("Mod.dll", b"new"), ("dir\\Mod.dll", b"other")]),
+            duplicate,
             wrong_size,
         ] {
             assert!(install_plugin_zip_bytes(root, "p1", "Mod.dll", &zip).is_err());
