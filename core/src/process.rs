@@ -725,22 +725,40 @@ fn lsof_process_ids(
     if !matches!(status, Some(0 | 1)) {
         return Err(invalid());
     }
+    let mut fields = std::str::from_utf8(output)
+        .map_err(|_| invalid())?
+        .lines()
+        .peekable();
+    if fields.peek().is_none() && status != Some(1) {
+        return Err(invalid());
+    }
     let mut process_ids = Vec::new();
-    for line in std::str::from_utf8(output).map_err(|_| invalid())?.lines() {
-        if matches!(line, "ftxt" | "fmem") && !process_ids.is_empty() {
-            continue;
-        }
-        let process_id = line
+    while let Some(line) = fields.next() {
+        let pid = line
             .strip_prefix('p')
             .and_then(|value| value.parse::<u32>().ok())
             .filter(|pid| candidates.contains(pid))
             .ok_or_else(invalid)?;
-        if !process_ids.contains(&process_id) {
-            process_ids.push(process_id);
+        let mut mapped = false;
+        let mut seen_file = false;
+        while let Some(field) = fields.next_if(|line| line.starts_with('f')) {
+            seen_file = true;
+            match &field[1..] {
+                "txt" | "mem" => mapped = true,
+                "fp." => {}
+                fd if !fd.is_empty() && fd.bytes().all(|byte| byte.is_ascii_digit()) => {}
+                fd if fd.len() == 4
+                    && fd.starts_with('*')
+                    && fd[1..].bytes().all(|byte| byte.is_ascii_digit()) => {}
+                _ => return Err(invalid()),
+            }
         }
-    }
-    if process_ids.is_empty() && status != Some(1) {
-        return Err(invalid());
+        if !seen_file {
+            return Err(invalid());
+        }
+        if mapped && !process_ids.contains(&pid) {
+            process_ids.push(pid);
+        }
     }
     Ok(process_ids)
 }
@@ -756,7 +774,7 @@ fn macos_processes_with_exact_file(executable: &Path, candidates: &[u32]) -> io:
             .collect::<Vec<_>>()
             .join(",");
         let mut lsof = command("/usr/sbin/lsof");
-        lsof.args(["-a", "-nP", "-d", "txt,mem", "-Fp", "-p", &selected, "--"])
+        lsof.args(["-a", "-nP", "-Fpf", "-p", &selected, "--"])
             .arg(executable);
         let (status, output) = unix_query_output(lsof, Duration::from_secs(3))?;
         process_ids.extend(lsof_process_ids(status.code(), &output, batch)?);
@@ -1359,13 +1377,18 @@ mod query_tests {
         let candidates = unix_game_candidates(output.as_bytes(), game);
         assert!(!candidates.contains(&207));
         assert_eq!(
-            lsof_process_ids(Some(0), b"p201\np203\np204\np205\n", &candidates).unwrap(),
+            lsof_process_ids(
+                Some(0),
+                b"p201\nftxt\np203\nfmem\np204\nftxt\np205\nftxt\n",
+                &candidates
+            )
+            .unwrap(),
             vec![201, 203, 204, 205]
         );
         assert_eq!(
             lsof_process_ids(
                 Some(0),
-                b"p201\np202\np203\np204\np205\np208\n",
+                b"p201\nftxt\np202\nftxt\np203\nfmem\np204\nftxt\np205\nftxt\np208\nftxt\n",
                 &candidates
             )
             .unwrap(),
@@ -1389,26 +1412,43 @@ mod query_tests {
         let candidates = unix_game_candidates(output.as_bytes(), game);
         assert_eq!(candidates, vec![301, 302]);
         assert_eq!(
-            lsof_process_ids(Some(0), b"p301\n", &candidates).unwrap(),
+            lsof_process_ids(Some(0), b"p301\nftxt\np302\nf4\n", &candidates).unwrap(),
             vec![301]
         );
-        assert!(lsof_process_ids(Some(0), b"p304\n", &candidates).is_err());
+        assert!(lsof_process_ids(Some(0), b"p304\nftxt\n", &candidates).is_err());
     }
 
     #[test]
     fn lsof_process_id_fields_are_bounded_to_valid_unique_pids() {
         let pids = &[301, 302];
         assert_eq!(
-            lsof_process_ids(Some(0), b"p301\nftxt\np301\np302\nfmem\n", pids).unwrap(),
+            lsof_process_ids(Some(0), b"p301\nftxt\np301\nftxt\np302\nfmem\n", pids).unwrap(),
             vec![301, 302]
         );
         assert!(lsof_process_ids(Some(1), b"lsof: permission denied\n", pids).is_err());
-        assert!(lsof_process_ids(Some(1), b"p301\nlsof: denied\n", pids).is_err());
-        assert!(lsof_process_ids(Some(0), b"p301\npnot-a-pid\n", pids).is_err());
-        assert!(lsof_process_ids(Some(0), b"p999\n", pids).is_err());
+        assert!(lsof_process_ids(Some(1), b"p301\nftxt\nlsof: denied\n", pids).is_err());
+        assert!(lsof_process_ids(Some(0), b"p301\nftxt\npnot-a-pid\n", pids).is_err());
+        assert!(lsof_process_ids(Some(0), b"p999\nftxt\n", pids).is_err());
         assert!(lsof_process_ids(Some(0), b"", pids).is_err());
-        assert!(lsof_process_ids(None, b"p301\n", pids).is_err());
+        assert!(lsof_process_ids(None, b"p301\nftxt\n", pids).is_err());
         assert!(lsof_process_ids(Some(2), b"", pids).is_err());
+    }
+
+    #[test]
+    fn only_mapped_files_count_as_running_code() {
+        let pids = &[301, 302];
+        assert!(
+            lsof_process_ids(Some(0), b"p301\nf0\nf24\nf*123\nffp.\n", pids)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            lsof_process_ids(Some(1), b"p301\nf3\np302\nf4\nftxt\nfmem\n", pids).unwrap(),
+            vec![302]
+        );
+        for incomplete in ["ftxt\n", "p301\n", "p301\np302\nftxt\n", "p301\nfunknown\n"] {
+            assert!(lsof_process_ids(Some(0), incomplete.as_bytes(), pids).is_err());
+        }
     }
 
     #[test]
@@ -1438,8 +1478,14 @@ mod query_tests {
             macos_processes_with_exact_file(&executable, &owners).unwrap(),
             owners
         );
-        let open = tempfile::NamedTempFile::new().unwrap();
-        assert!(macos_processes_with_exact_file(open.path(), &owners)
+        let dir = tempfile::tempdir().unwrap();
+        let other = dir.path().join("Other 雪.exe");
+        std::fs::write(&other, b"other program").unwrap();
+        assert!(macos_processes_with_exact_file(&other, &owners)
+            .unwrap()
+            .is_empty());
+        let _open = std::fs::File::open(&other).unwrap();
+        assert!(macos_processes_with_exact_file(&other, &owners)
             .unwrap()
             .is_empty());
     }
@@ -1491,7 +1537,7 @@ mod query_tests {
         let candidates = unix_game_candidates(output.as_bytes(), steam);
         assert_eq!(candidates, vec![401, 402, 404]);
         assert_eq!(
-            lsof_process_ids(Some(0), b"p401\np404\n", &candidates).unwrap(),
+            lsof_process_ids(Some(0), b"p401\nftxt\np402\nf7\np404\nfmem\n", &candidates).unwrap(),
             vec![401, 404]
         );
     }
