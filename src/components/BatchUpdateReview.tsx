@@ -84,10 +84,10 @@ function UpdateReview({ profile, catalog, busy, onClose, onApply, onPickRelease 
 
   return (
     <motion.div
-      className="fixed inset-0 z-[55] grid place-items-center bg-[rgba(6,4,18,0.72)] p-4"
+      className="fixed inset-0 z-[55] grid grid-cols-1 place-items-center bg-black/60 p-4"
       initial={reduce ? false : { opacity: 0 }}
       animate={{ opacity: 1 }}
-      transition={{ duration: 0.14 }}
+      transition={{ duration: 0.16 }}
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) close();
       }}
@@ -100,29 +100,30 @@ function UpdateReview({ profile, catalog, busy, onClose, onApply, onPickRelease 
         aria-describedby="update-review-description"
         aria-busy={locked}
         tabIndex={-1}
-        className="glass-strong flex max-h-[calc(100dvh-2rem)] w-[740px] max-w-full flex-col overflow-hidden rounded-2xl text-sm text-ink"
+        className="panel flex max-h-[calc(100dvh-2rem)] w-[820px] min-w-0 max-w-full flex-col overflow-y-auto text-[15px] wrap-anywhere"
       >
-        <header className="flex shrink-0 items-start gap-3 border-b border-white/10 px-5 py-4">
-          <ArrowsClockwise size={23} weight="bold" className="mt-1 shrink-0 text-accent" aria-hidden="true" />
-          <div className="min-w-0 flex-1">
-            <h2 id="update-review-title" className="text-xl font-semibold">Review updates</h2>
-            <p id="update-review-description" className="mt-0.5 line-clamp-2 text-[13px] text-ink-muted [overflow-wrap:anywhere]" title={profile.name}>
-              Apply the selected versions to <strong className="font-semibold text-accent">{profile.name}</strong>.
-            </p>
-          </div>
-          <button type="button" onClick={close} disabled={locked} aria-label="Close update review" className="ring-focus grid h-9 w-9 shrink-0 place-items-center rounded-lg text-ink-muted hover:bg-white/10 hover:text-ink disabled:opacity-45">
-            <X size={17} aria-hidden="true" />
+        <header className="mx-5 flex shrink-0 items-center gap-3 border-b border-line py-4">
+          <ArrowsClockwise size={24} className="shrink-0" aria-hidden="true" />
+          <h2 id="update-review-title" className="flex-1 text-[23px] leading-tight font-bold">Review updates</h2>
+          <button type="button" onClick={close} disabled={locked} aria-label="Close update review" className="ring-focus grid size-9 shrink-0 place-items-center rounded-md text-ink-dim hover:bg-control hover:text-ink disabled:opacity-45">
+            <X size={22} aria-hidden="true" />
           </button>
         </header>
-        <div className="scroll-region min-h-0 overflow-y-auto [overflow-wrap:anywhere]">
-          {updates.length === 0 ? (
-            <p role="status" className="px-5 py-6 text-ink-muted">No updates are available for review. Close this window to return to the profile.</p>
-          ) : (
-            <>
-              <p className="border-b border-white/10 px-5 py-3 text-[13px] text-ink-muted">
+        <div className="scroll-region min-h-0 overflow-y-auto px-5 [@media(max-height:440px)]:shrink-0">
+          <div className="space-y-1.5 border-b border-line py-4 text-ink-dim">
+            <p id="update-review-description">
+              Apply the selected versions to <strong className="text-ink"><bdi>{profile.name}</bdi></strong>.
+            </p>
+            {updates.length > 0 && (
+              <p className="text-sm">
                 Mods run code on your computer. Catalog labels describe the source, not a safety check of the files. Perfect Sync adds the BepInEx loader if needed.
               </p>
-              <ul className="divide-y divide-white/10" aria-label="Available updates">
+            )}
+          </div>
+          {updates.length === 0 ? (
+            <p role="status" className="py-5 text-ink-muted">No updates are available for review. Close this window to return to the profile.</p>
+          ) : (
+            <ul className="divide-y divide-line" aria-label="Available updates">
                 {updates.map(({ mod, repo, key, trust, entry }) => {
                   const checked = selection.has(key);
                   const bundled = isTou(repo) && mod.update ? touBundleFiles(mod.update) : entry?.included;
@@ -130,11 +131,11 @@ function UpdateReview({ profile, catalog, busy, onClose, onApply, onPickRelease 
                     owner.dependencyVersions?.[entry?.id ?? mod.packageId] && enabled.has(owner.repo.toLowerCase()),
                   );
                   return (
-                    <li key={key} className={`px-5 py-3 ${checked ? "bg-accent/5" : "hover:bg-white/[0.035]"}`}>
-                      <label className={`flex items-start gap-3 ${mod.updateAsset ? "cursor-pointer" : ""}`}>
+                    <li key={key} className="space-y-3 py-4">
+                      <label className={`flex items-center gap-4 ${mod.updateAsset ? "cursor-pointer" : ""}`}>
                         <input
                           type="checkbox"
-                          className="ring-focus mt-0.5 h-4 w-4 shrink-0 accent-accent"
+                          className="ring-focus order-last size-5 shrink-0 accent-accent"
                           disabled={locked || !mod.updateAsset}
                           checked={checked}
                           onChange={(event) => {
@@ -145,35 +146,46 @@ function UpdateReview({ profile, catalog, busy, onClose, onApply, onPickRelease 
                             setError("");
                           }}
                         />
-                        <span className="min-w-0 flex-1 space-y-1.5">
-                          <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
-                            <strong className="text-[15px] font-semibold">{mod.name}</strong>
-                            <TrustBadge trust={trust} />
-                            <span className="ml-auto font-mono text-xs text-ink-muted">{repo}</span>
-                          </span>
-                          <span className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-start gap-x-3 font-mono text-[13px]">
-                            <span className="text-ink-muted"><span className="sr-only">Installed: </span>{mod.version}</span>
-                            <span aria-hidden="true" className="text-ink-muted">→</span>
-                            <span className="font-semibold text-accent"><span className="sr-only">Update to: </span>{mod.update}</span>
-                            <span className="text-xs text-ink-muted">{mod.asset ?? mod.file}</span>
-                            <bdi className="col-start-3 text-xs">{mod.updateAsset}</bdi>
+                        <span className="min-w-0 flex-1 space-y-2">
+                          <span className="grid items-start gap-x-5 gap-y-3 md:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)]">
+                            <span>
+                              <span className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                                <strong className="text-lg leading-tight"><bdi>{mod.name}</bdi></strong>
+                                <TrustBadge trust={trust} />
+                              </span>
+                              <bdi className="mt-1 block font-mono text-[13px] text-ink-muted">{repo}</bdi>
+                            </span>
+                            <span className="grid grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-start gap-x-3 font-mono text-[13px]">
+                              <span className="text-ink-muted">
+                                <span className="sr-only">Installed: </span>
+                                <bdi className="block text-sm">{mod.version}</bdi>
+                                <bdi className="mt-1 block">{mod.asset ?? mod.file}</bdi>
+                                {mod.file && mod.asset && mod.file !== mod.asset && <span className="mt-1 block">DLL: <bdi>{mod.file}</bdi></span>}
+                              </span>
+                              <span aria-hidden="true" className="font-sans text-base text-ink-muted">→</span>
+                              <span>
+                                <span className="sr-only">Update to: </span>
+                                <bdi className="block text-sm font-bold">{mod.update}</bdi>
+                                <bdi className="mt-1 block">{mod.updateAsset}</bdi>
+                              </span>
+                            </span>
                           </span>
                           {!!bundled?.length && (
-                            <span className="block text-[13px] text-ink-muted">
+                            <span className="block text-sm text-ink-dim">
                               {isTou(repo) ? "Bundle includes the server config, cosmetics and " : "Included in this update: "}{bundled.join(", ")}
                             </span>
                           )}
                           {requirements.map((owner) => {
                             const requirement = owner.dependencyVersions?.[entry?.id ?? mod.packageId];
                             return requirement && mod.update && !satisfiesRequirement(mod.update, requirement) && (
-                              <span key={owner.id} className="block text-[13px] text-[#ffd9a8]">
+                              <span key={owner.id} className="block text-sm text-warning">
                                 Conflict: {owner.name} needs {mod.name} {requirement}. This update may stop it from working.
                               </span>
                             );
                           })}
-                          {conflicts.has(key) && <span className="block text-[13px] text-[#ffabab]">{conflicts.get(key)}</span>}
+                          {conflicts.has(key) && <span className="block text-sm text-danger">{conflicts.get(key)}</span>}
                           {!!entry?.dependencies?.length && (
-                            <span className="block text-[13px] text-ink-muted">
+                            <span className="block text-sm text-ink-dim">
                               Requires {entry.dependencies.map((id) => {
                                 const name = catalog.find((dependency) => dependency.id === id)?.name ?? id;
                                 const requirement = entry.dependencyVersions?.[id];
@@ -181,26 +193,26 @@ function UpdateReview({ profile, catalog, busy, onClose, onApply, onPickRelease 
                               }).join(", ")}.
                             </span>
                           )}
-                          {!mod.enabled && <span className="block text-[13px] text-[#ffd9a8]">This mod is off. Updating turns it on.</span>}
+                          {!mod.enabled && <span className="block text-sm text-warning">This mod is off. Updating turns it on.</span>}
                         </span>
                       </label>
                       {checked && trust === "flagged" && (
-                        <label className="mt-2 ml-7 flex cursor-pointer items-start gap-2.5 text-[13px] text-[#ffd9a8]">
+                        <label className="flex min-h-9 cursor-pointer items-center justify-between gap-4 text-warning">
+                          <span>I trust <bdi>{repo}</bdi> and allow this unverified file to run code on my computer: <bdi className="font-mono text-[13px]">{mod.update} / {mod.updateAsset}</bdi>.</span>
                           <input
                             type="checkbox"
                             disabled={locked}
                             checked={selection.get(key) === true}
                             onChange={(event) => setSelection(new Map(selection).set(key, event.target.checked))}
-                            className="ring-focus mt-0.5 h-4 w-4 shrink-0 accent-accent"
+                            className="ring-focus size-5 shrink-0 accent-accent"
                           />
-                          <span>I trust <bdi>{repo}</bdi> and allow this unverified file to run code on my computer: <bdi className="font-mono">{mod.update} / {mod.updateAsset}</bdi>.</span>
                         </label>
                       )}
                       {!mod.updateAsset && (
-                        <div className="mt-1.5 ml-7 flex flex-wrap items-center gap-2 text-[13px]">
-                          <p className="text-[#ffd9a8]">The update file isn't confirmed. Choose the release manually.</p>
+                        <div className="flex flex-wrap items-center justify-end gap-3">
+                          <p className="mr-auto text-sm text-warning">The update file isn't confirmed. Choose the release manually.</p>
                           {onPickRelease && (
-                            <button type="button" disabled={locked} onClick={() => onPickRelease(mod)} className="ring-focus glass rounded-lg px-3 py-1 text-ink disabled:opacity-45">
+                            <button type="button" disabled={locked} onClick={() => onPickRelease(mod)} className="ring-focus control min-h-9 px-4 py-2 font-semibold disabled:opacity-45">
                               Choose release<span className="sr-only"> for {mod.name}</span>
                             </button>
                           )}
@@ -209,24 +221,23 @@ function UpdateReview({ profile, catalog, busy, onClose, onApply, onPickRelease 
                     </li>
                   );
                 })}
-              </ul>
-            </>
+            </ul>
           )}
         </div>
-        <footer className="shrink-0 border-t border-white/10 px-5 py-3.5">
+        <footer className="mx-5 shrink-0 border-t border-line py-4">
           {(error || chosen.length > 64) && (
-            <p role="alert" className="scroll-region mb-2 max-h-20 overflow-y-auto text-[13px] text-[#ffabab] [overflow-wrap:anywhere]">
+            <p role="alert" tabIndex={0} className="ring-focus scroll-region mb-2 max-h-20 overflow-y-auto text-sm text-danger">
               {error || "Select at most 64 updates at a time."}
             </p>
           )}
           <div className="flex flex-wrap items-center justify-end gap-2">
-            <p className="mr-auto text-[13px] text-ink-muted" aria-live="polite">
+            <p className="mr-auto text-sm text-ink-dim max-sm:w-full" aria-live="polite">
               {chosen.length} of {updates.length} selected{conflicts.size ? " · Resolve file conflicts" : needsApproval && " · Confirm unverified files"}
             </p>
-            <button type="button" onClick={close} disabled={locked} className="ring-focus glass rounded-lg px-4 py-2 disabled:opacity-45">
+            <button type="button" onClick={close} disabled={locked} className="ring-focus control min-h-9 px-4 py-2 font-medium disabled:opacity-45">
               Cancel
             </button>
-            <button type="button" onClick={() => void apply()} disabled={!canApply} className="ring-focus accent-grad rounded-lg px-4 py-2 font-semibold text-[#0d0820] disabled:cursor-not-allowed disabled:opacity-45">
+            <button type="button" onClick={() => void apply()} disabled={!canApply} className="ring-focus primary min-h-9 px-4 py-2 font-bold disabled:cursor-not-allowed disabled:opacity-45">
               {pending ? "Applying updates…" : `Apply ${chosen.length} update${chosen.length === 1 ? "" : "s"}`}
             </button>
           </div>

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { motion, useReducedMotion } from "motion/react";
-import { CheckCircle, FolderOpen, GameController, HardDrives, WarningCircle } from "@phosphor-icons/react";
-import logo from "../assets/perfect-sync-logo.svg";
+import { CaretRight, CheckCircle, FolderOpen, GameController, GearSix, HardDrives, WarningCircle } from "@phosphor-icons/react";
+import logo from "../../docs/assets/logo-mark.svg";
 import { inspectGame, listTouSetupOptions, pickFolder } from "../lib/bridge";
 import { touAssetMatches, touBundleFiles } from "../lib/bundles";
 import { displayPath } from "../lib/displayPath";
@@ -34,10 +34,11 @@ interface SetupModalProps {
   onDismiss: () => Promise<void>;
 }
 
-const SECONDARY = "ring-focus glass inline-flex shrink-0 items-center justify-center gap-2 rounded-lg px-3 py-2 text-[13px] font-medium text-ink hover:bg-white/10 disabled:opacity-50";
-const PRIMARY = "ring-focus accent-grad inline-flex shrink-0 items-center justify-center gap-2 rounded-lg px-4 py-2.5 text-[14px] font-semibold text-[#0d0820] disabled:opacity-50";
-const ERROR = "text-[13px] text-[#ffb4b4] [overflow-wrap:anywhere]";
-const PATH = "block select-text font-mono text-[12px] leading-5 text-ink-muted [overflow-wrap:anywhere]";
+const SECONDARY = "ring-focus control inline-flex min-h-9 max-w-full items-center justify-center gap-2 px-3 py-1.5 font-semibold disabled:opacity-50";
+const PRIMARY = "ring-focus primary inline-flex min-h-10 max-w-full items-center justify-center gap-2 px-4 py-2 font-bold disabled:opacity-50";
+const ERROR = "text-[14px] text-danger [overflow-wrap:anywhere]";
+const PATH = "block select-text font-mono text-[13px] leading-5 text-ink-muted [overflow-wrap:anywhere]";
+const LABEL = "block text-[17px] leading-6 font-bold text-ink";
 const STORES: Record<Store, string> = {
   steam: "Steam",
   epic: "Epic Games",
@@ -45,7 +46,7 @@ const STORES: Record<Store, string> = {
   itch: "itch.io",
   manual: "Direct launch",
 };
-const STEPS = ["Game folder", "Mod setup", "Review"] as const;
+const STEPS = [["Game folder", GameController], ["Mod setup", GearSix], ["Review", CheckCircle]] as const;
 type SetupKind = SetupSelection["kind"] | "source";
 type ReleaseList = { target: string; options: ModInstallOption[]; error?: string };
 
@@ -105,30 +106,34 @@ export function StorageMoveDialog({
   };
 
   return (
-    <div className="fixed inset-0 z-[62] grid place-items-center bg-black/60 p-5">
+    <div className="fixed inset-0 z-[62] grid grid-cols-1 place-items-center bg-black/60 p-5 max-[600px]:p-2">
       <div ref={modalRef} role="dialog" aria-modal="true" aria-labelledby="move-title" tabIndex={-1}
-        className="glass-strong flex max-h-[90dvh] w-full max-w-[550px] flex-col rounded-2xl text-[14px]">
-        <h2 id="move-title" className="px-6 pt-5 text-[21px] font-semibold">Move managed storage</h2>
-        <div className="scroll-region space-y-4 overflow-y-auto px-6 py-4">
-          <p className="text-ink-muted">Move all isolated game copies, source records and downloaded packages. Profiles and settings stay in app data. This takes effect immediately, even if you cancel later.</p>
+        className="panel scroll-region flex max-h-[calc(100dvh-2.5rem)] w-full min-w-0 max-w-[620px] flex-col overflow-y-auto px-6 text-[15px] leading-5.5 max-[600px]:max-h-[calc(100dvh-1rem)] max-[600px]:px-4">
+        <h2 id="move-title" className="flex items-center gap-3 border-b border-line py-4 text-[22px] leading-7 font-bold">
+          <HardDrives size={25} aria-hidden="true" className="shrink-0" />Move managed storage
+        </h2>
+        <div className="scroll-region -mx-2 space-y-3 overflow-y-auto px-2 py-4 text-ink-muted [@media(max-height:510px)]:flex-none [@media(max-height:510px)]:overflow-visible">
+          <p>Move all isolated game copies, source records and downloaded packages. Profiles and settings stay in app data. <strong className="font-semibold text-ink">This takes effect immediately, even if you cancel later.</strong></p>
           {storageWarning && <p role="alert" className={ERROR}>{storageWarning}</p>}
-          <div className="border-y border-white/10 py-3">
-            <p className="font-medium">From</p>
+          <div className="border-y border-line py-3">
+            <p className={LABEL}>From</p>
             <span className={PATH}>{displayPath(activeStoragePath)}</span>
-            <p className="mt-3 font-medium">To</p>
-            {target ? <span className={PATH}>{displayPath(target)}</span> : <p className="text-[13px] text-ink-muted">Choose an empty folder outside your game and current storage.</p>}
+          </div>
+          <div>
+            <p className={LABEL}>To</p>
+            {target ? <span className={PATH}>{displayPath(target)}</span> : <p>Choose an empty folder outside your game and current storage.</p>}
             {unchanged && <p role="alert" className={ERROR}>This is the current folder. Choose a different location.</p>}
-            <div className="mt-3 flex flex-wrap gap-2">
+            <div className="mt-3 flex flex-wrap justify-end gap-2">
               <button type="button" className={SECONDARY} disabled={!!busy} onClick={() => void choose()}>
-                <FolderOpen size={17} /> {busy === "picker" ? "Choosing…" : "Choose folder"}
+                <FolderOpen size={18} aria-hidden="true" /> {busy === "picker" ? "Choosing…" : "Choose folder"}
               </button>
               {!isDefault && <button type="button" className={SECONDARY} disabled={!!busy} onClick={() => { setError(""); setTarget(defaultStoragePath); }}>Restore default</button>}
             </div>
           </div>
-          <p className="text-[13px] text-ink-muted">Stop the game first. Keep both drives connected until the move finishes.</p>
+          <p className="border-t border-line pt-3 text-[14px] text-warning">Stop the game first. Keep both drives connected until the move finishes.</p>
         </div>
-        {error && <p role="alert" className={`${ERROR} scroll-region mb-3 max-h-[16dvh] shrink-0 overflow-y-auto px-6`}>{error}</p>}
-        <div className="flex justify-end gap-2 border-t border-white/10 px-6 py-4">
+        {error && <p role="alert" className={`${ERROR} scroll-region mb-3 max-h-[16dvh] shrink-0 overflow-y-auto`}>{error}</p>}
+        <div className="flex shrink-0 flex-wrap items-center justify-end gap-2 border-t border-line py-4">
           <button type="button" className={SECONDARY} disabled={!!busy} onClick={cancel}>Cancel</button>
           <button type="button" className={PRIMARY} disabled={!!busy || !target || unchanged} onClick={() => void move()}>
             {busy === "move" ? "Moving storage…" : "Move storage now"}
@@ -267,112 +272,121 @@ function SetupSession({
 
   return (
     <>
-      <div className="fixed inset-0 z-[55] grid place-items-center bg-black/60 p-5 max-[600px]:p-2">
+      <div className="fixed inset-0 z-[55] grid grid-cols-1 place-items-center bg-black/60 p-5 max-[600px]:p-2">
         <motion.div ref={modalRef} role="dialog" aria-modal="true" aria-labelledby="setup-title" tabIndex={-1}
-          initial={reduce ? false : { opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: reduce ? 0 : 0.14 }}
-          className="glass-strong flex max-h-[calc(100dvh-3rem)] w-full max-w-[680px] flex-col overflow-hidden rounded-2xl text-[14px] text-ink">
-          <header className="flex shrink-0 items-center gap-3 px-6 pt-5 pb-4">
-            <img src={logo} alt="" className="size-11 shrink-0" />
-            <div className="min-w-0">
-              <h2 id="setup-title" className="text-[22px] leading-7 font-semibold">{heading}</h2>
-              <p className="truncate text-[13px] text-ink-muted" title={profileName}>
-                {profileName ? `Profile: ${profileName}` : "Active profile"} · Your original game stays untouched.
-              </p>
+          initial={reduce ? false : { opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: reduce ? 0 : 0.18 }}
+          className="panel scroll-region grid h-[min(576px,calc(100dvh-2.5rem))] w-full min-w-0 max-w-[940px] grid-cols-[218px_minmax(0,1fr)] grid-rows-[auto_minmax(0,1fr)_auto] gap-y-4 overflow-y-auto text-[15px] leading-5.5 max-[760px]:flex max-[760px]:flex-col max-[760px]:gap-y-3 max-[600px]:h-[calc(100dvh-1rem)] [@media(max-height:510px)]:grid-rows-[auto_auto_auto]">
+          <header className="col-span-full mx-6 flex shrink-0 flex-wrap items-center gap-x-3 gap-y-1 border-b border-line py-4 max-[760px]:mx-4">
+            <img src={logo} alt="" className="size-10 shrink-0" />
+            <div className="min-w-0 flex-1">
+              <h2 id="setup-title" className="text-[23px] leading-7 font-bold max-[600px]:text-[20px]">{heading}</h2>
+              <p className="text-[14px] text-ink-muted">Your original game stays untouched.</p>
             </div>
+            <p className="max-w-[42%] truncate text-ink-muted max-[600px]:w-full max-[600px]:max-w-full max-[600px]:pl-13" title={profileName}>
+              {profileName ? `Profile: ${profileName}` : "Active profile"}
+            </p>
           </header>
-          <ol className="flex shrink-0 gap-3 border-b border-white/10 px-6 text-[13px] font-medium">
-            {STEPS.map((label, index) => (
+          <ol className="flex shrink-0 flex-col gap-1.5 border-r border-line px-4 text-[18px] text-ink-dim max-[760px]:mx-4 max-[760px]:flex-row max-[760px]:gap-1 max-[760px]:border-r-0 max-[760px]:border-b max-[760px]:px-0 max-[760px]:pb-3 max-[760px]:text-[15px]">
+            {STEPS.map(([label, Icon], index) => (
               <li key={label} aria-current={step === index ? "step" : undefined}
-                className={`flex min-w-0 flex-1 items-center gap-2 border-b-2 pb-2.5 ${step === index ? "border-accent text-accent" : "border-transparent text-ink-muted"}`}>
-                {index < step ? <CheckCircle size={18} weight="fill" className="text-crew-mint" /> : <span className="font-mono text-[12px]">0{index + 1}</span>}
+                className={`flex min-h-12 items-center gap-2 rounded-[5px] px-3 py-2 max-[760px]:min-h-9 max-[760px]:flex-1 max-[760px]:justify-center max-[760px]:gap-1 max-[760px]:px-1 max-[760px]:text-center ${step === index ? "bg-accent font-bold text-on-accent" : ""}`}>
+                {index < step
+                  ? <CheckCircle size={21} aria-hidden="true" className="shrink-0 max-[520px]:hidden" />
+                  : <Icon size={21} aria-hidden="true" className="shrink-0 max-[520px]:hidden" />}
                 {label}
+                {step === index && <CaretRight size={17} aria-hidden="true" className="shrink-0 min-[760px]:ml-auto max-[380px]:hidden" />}
               </li>
             ))}
           </ol>
-          <div key={step} className="scroll-region overflow-y-auto px-6 py-5">
-            <h3 ref={stepRef} data-autofocus tabIndex={-1} className="mb-1 text-[18px] font-semibold outline-none">
+          <div key={step} className="scroll-region min-w-0 overflow-y-auto px-6 py-1 [overflow-wrap:anywhere] max-[760px]:flex-1 max-[760px]:px-4 [@media(max-height:510px)]:flex-none [@media(max-height:510px)]:overflow-visible">
+            <h3 ref={stepRef} data-autofocus tabIndex={-1} className="mb-1 text-[19px] leading-6 font-bold outline-none">
               {step === 0 ? "Where is Among Us installed?" : step === 1 ? "What should this profile use?" : "Check what will change"}
             </h3>
             {step === 0 ? (
               <>
                 <p className="text-ink-muted">Choose the original folder containing <span className="font-mono text-[13px] text-ink">Among Us.exe</span>. Mods run in a separate copy for each profile.</p>
-                {migrationRequired && <p className="mt-3 border-l-2 border-accent pl-3 text-[13px] text-ink-muted">This upgrade needs a record of the original files before it can build or repair an instance. Keep your profiles and installed mods. Select the same game you used before.</p>}
-                <div className="mt-4 divide-y divide-white/10 border-y border-white/10">
+                {migrationRequired && <p className="mt-3 border-l-2 border-warning pl-3 text-[14px] text-ink-dim">This upgrade needs a record of the original files before it can build or repair an instance. Keep your profiles and installed mods. Select the same game you used before.</p>}
+                <div className="mt-4 divide-y divide-line border-y border-line">
                   {detected.map((candidate) => (
                     <button type="button" key={candidate.path} disabled={!!busy} onClick={() => void inspect(candidate)}
-                      className="ring-focus flex w-full items-center gap-3 rounded-lg px-2 py-3 text-left hover:bg-white/5 disabled:opacity-50">
-                      <GameController size={24} className="shrink-0 text-accent" />
+                      className="ring-focus group flex w-full items-center gap-3 py-3.5 text-left hover:bg-row disabled:opacity-50">
                       <span className="min-w-0 flex-1">
-                        <span className="font-semibold">{STORES[candidate.store]}</span>
-                        <span className="ml-2 text-[13px] text-ink-muted">{candidate.arch} · {candidate.runtime ?? "Runtime unchecked"}{candidate.build ? ` · ${candidate.build}` : ""}</span>
+                        <span className="flex flex-wrap items-baseline gap-x-2">
+                          <span className={LABEL}>{STORES[candidate.store]}</span>
+                          <span className="text-[14px] text-ink-muted">{candidate.arch} · {candidate.runtime ?? "Runtime unchecked"}{candidate.build ? ` · ${candidate.build}` : ""}</span>
+                        </span>
                         <span className={PATH}>{displayPath(candidate.path)}</span>
                       </span>
-                      <span className="shrink-0 text-[13px] font-semibold text-accent">Select</span>
+                      <span className="control flex min-h-9 shrink-0 items-center gap-1 px-3 font-semibold group-hover:bg-hover">Select<CaretRight size={16} aria-hidden="true" /></span>
                     </button>
                   ))}
                   {!detected.length && <p className="py-4 text-ink-muted">No game listed yet. Browse to your installation, including the correct bottle or Wine prefix.</p>}
                 </div>
-                <p className="mt-4 text-[13px] text-ink-muted">The game’s executable determines x86 or x64, not your computer. If the folder already contains mods, verify or repair it in the store first.</p>
+                <p className="mt-4 text-[14px] text-ink-muted">The game’s executable determines x86 or x64, not your computer. If the folder already contains mods, verify or repair it in the store first.</p>
               </>
             ) : game && (
               <>
-                <div className="mt-3 flex items-start gap-3 border-b border-white/10 pb-3">
-                  <GameController size={20} className="mt-0.5 shrink-0 text-accent" />
-                  <div className="min-w-0 flex-1">
-                    <div className="font-medium">{STORES[store]} · {game.arch} · {game.runtime} · {game.build ? `Build ${game.build}` : "Build unknown"}</div>
-                    <span className={PATH}>{displayPath(game.path)}</span>
-                    {step === 1 && game.store === "manual" && (
-                      <label className="mt-2 block text-[13px] font-medium">Store for this copy
-                        <select className="ring-focus glass ml-3 rounded-lg px-2 py-1.5 text-ink" value={store} disabled={!!busy} onChange={(event) => { setStore(event.target.value as Store); setReleases(null); }}>
-                          {Object.entries(STORES).map(([value, label]) => <option className="bg-[#17152b]" key={value} value={value}>{label}</option>)}
-                        </select>
-                      </label>
-                    )}
-                    {store === "manual" && <p className="mt-1 text-[13px] text-[#ffdc9c]">Direct launch skips store sign-in. Select your store if you bought the game there.</p>}
-                    {store === "epic" && <p className="mt-1 text-[13px] text-ink-muted">Uses EpicGamesStarter for Epic sign-in.</p>}
-                  </div>
+                <div className="mt-3 border-b border-line pb-3">
+                  <p className="font-semibold text-ink-dim">{STORES[store]} · {game.arch} · {game.runtime} · {game.build ? `Build ${game.build}` : "Build unknown"}</p>
+                  <span className={PATH}>{displayPath(game.path)}</span>
+                  {step === 1 && game.store === "manual" && (
+                    <label className="mt-2 flex flex-wrap items-center justify-between gap-2">
+                      <span className={LABEL}>Store for this copy</span>
+                      <select className="control ring-focus min-h-9 max-w-full px-3 py-1.5" value={store} disabled={!!busy} onChange={(event) => { setStore(event.target.value as Store); setReleases(null); }}>
+                        {Object.entries(STORES).map(([value, label]) => <option className="bg-control" key={value} value={value}>{label}</option>)}
+                      </select>
+                    </label>
+                  )}
+                  {store === "manual" && <p className="mt-2 text-[14px] text-warning">Direct launch skips store sign-in. Select your store if you bought the game there.</p>}
+                  {store === "epic" && <p className="mt-1 text-[14px] text-ink-muted">Uses EpicGamesStarter for Epic sign-in.</p>}
                 </div>
                 {step === 1 ? (
-                  <fieldset className="mt-2 space-y-1" disabled={!!busy}>
+                  <fieldset className="min-w-0 divide-y divide-line" disabled={!!busy}>
                     <legend className="sr-only">Mod setup</legend>
                     {choices.map(([value, label, detail]) => {
                       const blocked = (value === "bepinex" && profileUsesTou) || (value === "tou" && incompatible);
                       return (
-                        <label key={value} className={`flex items-start gap-3 rounded-lg px-3 py-2 ${blocked ? "cursor-not-allowed" : "cursor-pointer hover:bg-white/5"} ${value === kind ? "bg-accent/10" : ""}`}>
+                        <label key={value} className={`flex items-center justify-between gap-4 py-3 ${blocked ? "cursor-not-allowed" : "cursor-pointer hover:bg-row"}`}>
+                          <span>
+                            <span className={LABEL}>{label}</span>
+                            <span className={`block ${blocked ? "text-warning" : "text-ink-muted"}`}>{detail}</span>
+                          </span>
                           <input type="radio" name="setup-kind" value={value} checked={value === kind} disabled={blocked}
-                            className="ring-focus mt-1 size-4 shrink-0 accent-accent" onChange={() => { setKind(value); setReleases(null); setError(""); }} />
-                          <span><span className="font-semibold">{label}</span><span className={`block text-[13px] ${blocked ? "text-[#ffdc9c]" : "text-ink-muted"}`}>{detail}</span></span>
+                            className="ring-focus mr-2 size-5 shrink-0 accent-accent" onChange={() => { setKind(value); setReleases(null); setError(""); }} />
                         </label>
                       );
                     })}
                   </fieldset>
                 ) : (
-                  <div className="mt-3 space-y-2">
+                  <div className="mt-3 space-y-3">
                     <p className="text-ink-muted">Save a read-only record of this game’s path, build, file count, size and fingerprint. Assign this game to <strong className="text-ink [overflow-wrap:anywhere]">{profileName ?? "the active profile"}</strong>.</p>
                     {kind === "source" && <p>No download or rebuild now. Existing mods stay in place. Preparing a new copy may require an internet connection later.</p>}
                     {kind === "bepinex" && <p>Prepare this profile’s isolated copy and set up BepInEx for {game.arch}. Existing mods stay in the profile.</p>}
                     {kind === "tou" && asset && (
                       <>
-                        <p className="font-semibold [overflow-wrap:anywhere]">Install Town of Us: Mira {asset.tag}</p>
-                        <span className={PATH}>AU-Avengers/TOU-Mira · {asset.assetName}</span>
-                        <p className="text-[13px] text-ink-muted">This release controls BepInEx, UnityDoorstop, bundled plugins, configuration and cosmetics while enabled. It replaces any previous Town of Us release in this profile.</p>
+                        <div className="border-t border-line pt-3">
+                          <p className={LABEL}>Install Town of Us: Mira {asset.tag}</p>
+                          <span className={PATH}>AU-Avengers/TOU-Mira · {asset.assetName}</span>
+                        </div>
+                        <p className="text-ink-muted">This release controls BepInEx, UnityDoorstop, bundled plugins, configuration and cosmetics while enabled. It replaces any previous Town of Us release in this profile.</p>
                         <span className={PATH}>{touBundleFiles(asset.tag).join(" · ")}</span>
                       </>
                     )}
                   </div>
                 )}
                 {step === 1 && kind === "tou" && !incompatible && !stale && (
-                  <div className="mt-3">
+                  <div className="border-t border-line pt-3">
                     {!current ? <p role="status" className="text-ink-muted">Finding compatible releases…</p> : current.error ? (
                       <div role="alert" className={ERROR}>
                         <p>{current.error} Check your connection or save just the game for now.</p>
                         <button type="button" className={`${SECONDARY} mt-2`} onClick={() => { setReleases(null); setRetry((value) => value + 1); }}>Retry releases</button>
                       </div>
                     ) : (
-                      <label className="block text-[13px] font-medium">Town of Us release
-                        <select value={optionIndex} className="ring-focus glass mt-1 block w-full rounded-lg px-3 py-2 text-[14px]" onChange={(event) => setOptionIndex(Number(event.target.value))}>
+                      <label className="flex flex-wrap items-center justify-between gap-2">
+                        <span className={LABEL}>Town of Us release</span>
+                        <select value={optionIndex} className="ring-focus control min-h-9 min-w-0 max-w-full flex-[1_1_16rem] truncate px-3 py-2" onChange={(event) => setOptionIndex(Number(event.target.value))}>
                           {current.options.map((option, index) => (
-                            <option key={`${option.tag}/${option.assetName}`} value={index} className="bg-[#17152b]">
+                            <option key={`${option.tag}/${option.assetName}`} value={index} className="bg-control">
                               {option.tag} · {option.size > 0 ? `${(option.size / 1048576).toFixed(1)} MiB` : "Size unknown"} · {option.assetName}
                             </option>
                           ))}
@@ -382,32 +396,31 @@ function SetupSession({
                   </div>
                 )}
                 {step === 2 && (
-                  <div className="mt-4 border-t border-white/10 pt-3">
-                    <div className="flex items-center gap-3">
-                      <HardDrives size={20} className="shrink-0 text-accent" />
-                      <div className="min-w-0 flex-1">
-                        <p className="font-medium">Isolated games and source records</p>
+                  <div className="mt-4 border-t border-line pt-3">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="min-w-0 flex-[1_1_16rem]">
+                        <p className={LABEL}>Isolated games and source records</p>
                         <span className={PATH}>{displayPath(activeStoragePath)}</span>
                       </div>
-                      <button type="button" className={SECONDARY} disabled={!!busy} onClick={() => setMoveOpen(true)}>Change storage</button>
+                      <button type="button" className={SECONDARY} disabled={!!busy} onClick={() => setMoveOpen(true)}><HardDrives size={18} aria-hidden="true" />Change storage</button>
                     </div>
-                    {storageWarning ? <p role="alert" className={ERROR}>{storageWarning}</p> : moved && <p role="status" className="mt-2 text-[13px] text-crew-mint">Storage moved. Canceling setup won’t undo this move.</p>}
+                    {storageWarning ? <p role="alert" className={ERROR}>{storageWarning}</p> : moved && <p role="status" className="mt-2 text-[14px] text-ink-dim">Storage moved. Canceling setup won’t undo this move.</p>}
                   </div>
                 )}
               </>
             )}
           </div>
-          <footer className="shrink-0 border-t border-white/10 px-6 py-4">
+          <footer className="col-span-full mx-6 min-w-0 shrink-0 border-t border-line py-3.5 max-[760px]:mx-4">
             {step > 0 && stale && !busy && <p role="alert" className={`${ERROR} mb-3`}>The detected game changed. Go back to Game folder and choose the original again.</p>}
-            {error && <div role="alert" className={`scroll-region mb-3 flex max-h-[16dvh] items-start gap-2 overflow-y-auto ${ERROR}`}><WarningCircle size={18} className="shrink-0" />{error}</div>}
-            <div className="flex flex-wrap items-center gap-2">
-              <button type="button" className="ring-focus mr-auto rounded-lg px-1 py-2 text-[13px] text-ink-muted hover:text-ink disabled:opacity-50" disabled={!!busy} onClick={() => void dismiss()}>
+            {error && <div role="alert" className={`scroll-region mb-3 flex max-h-[16dvh] items-start gap-2 overflow-y-auto ${ERROR}`}><WarningCircle size={18} aria-hidden="true" className="shrink-0" />{error}</div>}
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <button type="button" className="ring-focus mr-auto rounded-[5px] px-1 py-2 font-semibold text-ink-dim hover:text-ink disabled:opacity-50" disabled={!!busy} onClick={() => void dismiss()}>
                 {busy === "dismiss" ? "Closing…" : reconfigure ? "Cancel" : migrationRequired ? "Do this later" : "Skip setup"}
               </button>
               {step > 0 && <button type="button" disabled={!!busy} className={SECONDARY} onClick={() => { setError(""); setStep(step - 1); }}>Back</button>}
               {step === 0 ? (
                 <button type="button" className={detected.length ? SECONDARY : PRIMARY} disabled={!!busy} onClick={() => void inspect()}>
-                  <FolderOpen size={17} /> {busy === "inspect" ? "Checking game…" : "Browse for game"}
+                  <FolderOpen size={18} aria-hidden="true" /> {busy === "inspect" ? "Checking game…" : "Browse for game"}
                 </button>
               ) : (
                 <button type="button" className={PRIMARY} disabled={!!busy || !valid} onClick={() => step === 1 ? setStep(2) : void finish()}>

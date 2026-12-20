@@ -42,7 +42,7 @@ function LaunchDecision({ profileName, instanceName, onInstall, onLaunchAnyway, 
 
   return (
     <motion.div
-      className="fixed inset-0 z-[58] grid place-items-center bg-[rgba(6,4,18,0.72)] p-4"
+      className="fixed inset-0 z-[58] grid grid-cols-1 place-items-center bg-black/60 p-4"
       initial={reduce ? false : { opacity: 0 }}
       animate={{ opacity: 1 }}
       transition={{ duration: 0.14 }}
@@ -58,13 +58,13 @@ function LaunchDecision({ profileName, instanceName, onInstall, onLaunchAnyway, 
         aria-describedby="launch-warning-description"
         aria-busy={pending !== null}
         tabIndex={-1}
-        className="glass-strong flex max-h-[calc(100dvh-2rem)] w-[540px] max-w-full flex-col overflow-hidden rounded-2xl text-sm text-ink"
+        className="panel flex max-h-[calc(100dvh-2rem)] w-[570px] max-w-full flex-col overflow-y-auto wrap-anywhere"
       >
-        <header className="flex shrink-0 items-center gap-2.5 border-b border-white/10 px-5 py-4">
-          <Warning size={22} weight="fill" className="shrink-0 text-[#ffd9a8]" aria-hidden="true" />
-          <h2 id="launch-warning-title" className="text-xl font-semibold">Mods aren't ready to launch</h2>
+        <header className="flex shrink-0 items-center gap-3 border-b border-line px-6 py-4">
+          <Warning size={23} className="shrink-0 text-warning" aria-hidden="true" />
+          <h2 id="launch-warning-title" className="text-[22px] font-bold">Mods aren't ready to launch</h2>
         </header>
-        <div className="scroll-region min-h-0 space-y-3 overflow-y-auto px-5 py-4 [overflow-wrap:anywhere]">
+        <div className="scroll-region min-h-0 [@media(max-height:510px)]:shrink-0 space-y-3 overflow-y-auto px-5 py-4 [overflow-wrap:anywhere]">
           {(profileName || instanceName) && (
             <div className="flex flex-wrap items-baseline gap-x-3">
               <span className="font-semibold text-accent">{profileName}</span>
@@ -77,16 +77,16 @@ function LaunchDecision({ profileName, instanceName, onInstall, onLaunchAnyway, 
           <p className="text-ink-muted">
             Prepare the profile and launch with mods, or play without mods in a separate vanilla copy. Neither changes your original game.
           </p>
-          {error && <p role="alert" className="text-[#ffabab]">{error}</p>}
+          {error && <p role="alert" className="text-danger">{error}</p>}
         </div>
-        <footer className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-white/10 px-5 py-3.5">
-          <button type="button" data-autofocus onClick={close} disabled={!!pending} className="ring-focus glass mr-auto rounded-lg px-4 py-2 disabled:opacity-45">
+        <footer className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-line px-5 py-4">
+          <button type="button" data-autofocus onClick={close} disabled={!!pending} className="ring-focus control mr-auto px-4 py-2 disabled:opacity-45">
             Cancel
           </button>
-          <button type="button" disabled={!!pending} onClick={() => void launch("vanilla")} className="ring-focus glass rounded-lg px-4 py-2 disabled:opacity-45">
+          <button type="button" disabled={!!pending} onClick={() => void launch("vanilla")} className="ring-focus control px-4 py-2 disabled:opacity-45">
             {pending === "vanilla" ? "Launching…" : "Launch vanilla"}
           </button>
-          <button type="button" disabled={!!pending} onClick={() => void launch("modded")} className="ring-focus accent-grad rounded-lg px-4 py-2 font-semibold text-[#0d0820] disabled:opacity-45">
+          <button type="button" disabled={!!pending} onClick={() => void launch("modded")} className="ring-focus primary px-4 py-2 disabled:opacity-45">
             {pending === "modded" ? "Preparing…" : "Prepare & launch"}
           </button>
         </footer>

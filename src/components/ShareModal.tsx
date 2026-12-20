@@ -54,7 +54,7 @@ function ShareDialog({ profile, onClose }: Pick<ShareModalProps, "profile" | "on
   }, [profile, attempt]);
 
   return (
-    <div className="fixed inset-0 z-50 grid place-items-center bg-black/60 p-5" onClick={(event) => event.target === event.currentTarget && onClose()}>
+    <div className="fixed inset-0 z-50 grid grid-cols-1 place-items-center bg-black/60 p-4" onClick={(event) => event.target === event.currentTarget && onClose()}>
       <motion.div
         ref={modalRef}
         role="dialog"
@@ -63,33 +63,30 @@ function ShareDialog({ profile, onClose }: Pick<ShareModalProps, "profile" | "on
         tabIndex={-1}
         initial={reduce ? false : { opacity: 0, y: 6 }}
         animate={{ opacity: 1, y: 0 }}
-        transition={{ duration: 0.14 }}
-        className="glass-strong flex max-h-[calc(100dvh-2.5rem)] w-[584px] max-w-full min-w-0 flex-col rounded-2xl text-[14px] text-ink"
+        transition={{ duration: 0.18 }}
+        className="panel flex max-h-[calc(100dvh-2rem)] w-[700px] min-w-0 max-w-full flex-col overflow-y-auto text-[15px] wrap-anywhere"
       >
-        <header className="flex shrink-0 items-start gap-3 border-b border-white/10 px-6 py-4">
+        <header className="mx-5 flex shrink-0 items-center gap-3 border-b border-line py-4">
           <ProfileMark color={profile.crewColor} size={36} />
-          <div className="min-w-0 flex-1">
-            <p className="text-[13px] font-medium text-ink-muted">Share lobby</p>
-            <h2 id="share-title" className="mt-0.5 truncate text-[22px] leading-tight font-semibold" title={profile.name}><span className="sr-only">Share lobby: </span><bdi>{profile.name}</bdi></h2>
-          </div>
-          <button type="button" onClick={onClose} aria-label="Close share dialog" className="ring-focus -mr-1 grid size-9 shrink-0 place-items-center rounded-lg text-ink-muted hover:bg-white/10 hover:text-ink">
-            <X size={18} weight="bold" />
+          <h2 id="share-title" className="min-w-0 flex-1 text-[23px] leading-tight font-bold">Share lobby: <bdi>{profile.name}</bdi></h2>
+          <button type="button" onClick={onClose} aria-label="Close share dialog" className="ring-focus grid size-9 shrink-0 place-items-center rounded-md text-ink-dim hover:bg-control hover:text-ink">
+            <X size={22} aria-hidden="true" />
           </button>
         </header>
         {share?.profile !== profile ? (
-          <p role="status" className="p-6 text-ink-muted">Creating and checking your lobby code…</p>
+          <p role="status" className="shrink-0 p-5 text-ink-dim">Creating and checking your lobby code…</p>
         ) : "error" in share ? (
           <>
-            <div role="alert" className="scroll-region flex min-h-0 gap-2 overflow-y-auto p-6 text-[#ffacae]">
-              <WarningCircle size={19} className="mt-0.5 shrink-0" />
-              <div className="min-w-0 wrap-anywhere">
-                <p className="font-semibold">Could not create a lobby code</p>
-                <p className="mt-1 text-ink-muted">{share.error}</p>
+            <div role="alert" tabIndex={0} className="ring-focus scroll-region flex min-h-24 gap-3 overflow-y-auto p-5 text-danger focus-visible:-outline-offset-2 [@media(max-height:440px)]:shrink-0">
+              <WarningCircle size={21} className="mt-0.5 shrink-0" aria-hidden="true" />
+              <div className="min-w-0">
+                <p className="text-lg leading-tight font-bold">Could not create a lobby code</p>
+                <p className="mt-1 text-ink-dim">{share.error}</p>
               </div>
             </div>
-            <footer className="flex shrink-0 justify-end gap-2 border-t border-white/10 px-6 py-4">
-              <button type="button" onClick={onClose} className="ring-focus glass rounded-lg px-4 py-2 font-medium">Cancel</button>
-              <button type="button" onClick={() => { setShare(null); setAttempt(attempt + 1); }} className="ring-focus accent-grad rounded-lg px-4 py-2 font-semibold text-[#0d0820]">Try again</button>
+            <footer className="mx-5 flex shrink-0 flex-wrap justify-end gap-2 border-t border-line py-4">
+              <button type="button" onClick={onClose} className="ring-focus control min-h-9 px-4 py-2 font-medium">Cancel</button>
+              <button type="button" onClick={() => { setShare(null); setAttempt(attempt + 1); }} className="ring-focus primary min-h-9 px-4 py-2 font-bold">Try again</button>
             </footer>
           </>
         ) : (
@@ -131,60 +128,69 @@ function ShareFormats({ code, preview, onClose }: { code: string; preview: Previ
 
   return (
     <>
-      <div className="scroll-region min-h-0 overflow-y-auto px-6 py-4">
-        <p className="leading-5 text-ink-muted">Friends can review the profile name, shared mods, versions, release files and maps before applying. Personal mods and local DLLs stay on this device.</p>
-        <fieldset disabled={copying} className="mt-4">
-          <legend className="mb-2 text-[13px] font-semibold">Share as</legend>
-          <div className="grid grid-cols-3 gap-1 rounded-xl border border-white/10 bg-black/15 p-1">
-            {formatKeys.map((key) => {
-              const { label, icon: Icon } = formats[key];
-              return (
-                <label key={key} className="relative cursor-pointer">
-                  <input type="radio" className="peer sr-only" name="share-format" checked={format === key} onChange={() => { setFormat(key); setCopyState("idle"); }} />
-                  <span className="flex min-h-9 items-center justify-center gap-2 rounded-lg text-[13px] font-medium text-ink-muted hover:bg-white/5 peer-checked:bg-white/10 peer-checked:text-accent peer-focus-visible:outline-2 peer-focus-visible:outline-accent">
-                    <Icon size={16} weight="bold" aria-hidden="true" />{label}
-                  </span>
-                </label>
-              );
-            })}
+      <div className="scroll-region min-h-24 overflow-y-auto px-5 [@media(max-height:440px)]:shrink-0">
+        <p className="border-b border-line py-4 text-ink-dim">Friends can review the profile name, shared mods, versions, release files and maps before applying. Personal mods and local DLLs stay on this device.</p>
+        <div className="grid items-center gap-3 py-4 sm:grid-cols-[minmax(0,1fr)_auto]">
+          <div>
+            <h3 id="share-format-title" className="text-lg leading-tight font-bold">Share as</h3>
+            <p id="share-hint" className="mt-1 text-sm text-ink-dim">{selected.hint}</p>
           </div>
-        </fieldset>
-        <p id="share-hint" className="mt-3 mb-2 text-[13px] text-ink-muted">{selected.hint}</p>
+          <fieldset disabled={copying} aria-labelledby="share-format-title" className="min-w-0 disabled:opacity-50">
+            <div className="segment w-full">
+              {formatKeys.map((key) => {
+                const { label, icon: Icon } = formats[key];
+                return (
+                  <label key={key} className="relative flex-1 cursor-pointer">
+                    <input type="radio" className="peer sr-only" name="share-format" checked={format === key} onChange={() => { setFormat(key); setCopyState("idle"); }} />
+                    <span className="flex min-h-8 items-center justify-center gap-1.5 rounded-sm px-2 text-center whitespace-nowrap text-ink-dim hover:bg-hover peer-checked:bg-ink peer-checked:font-bold peer-checked:text-on-accent peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-accent sm:min-w-27">
+                      <Icon size={17} className="shrink-0 max-sm:hidden" aria-hidden="true" />{label}
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+          </fieldset>
+        </div>
         <textarea
           ref={fieldRef}
           readOnly
           spellCheck={false}
-          rows={3}
+          rows={5}
           value={value}
           onFocus={(event) => event.currentTarget.select()}
           aria-label={`${selected.label} to share`}
           aria-describedby="share-hint"
-          className="ring-focus scroll-region block w-full resize-none rounded-lg border border-white/10 bg-black/20 px-3 py-2.5 font-mono text-[13px] leading-5 break-all text-ink"
+          className="ring-focus control scroll-region block w-full resize-none p-3 font-mono text-sm leading-5 break-all"
         />
-        <details className="mt-4 border-t border-white/10 pt-3">
-          <summary className="ring-focus cursor-pointer rounded text-[13px] font-medium text-ink-muted hover:text-ink">In this code: {items.length} mod{items.length === 1 ? "" : "s"}, {maps.length} map{maps.length === 1 ? "" : "s"}</summary>
-          <ul className="mt-2 divide-y divide-white/10 text-[13px] wrap-anywhere">
+        <details className="mt-4 border-t border-line">
+          <summary tabIndex={0} className="ring-focus cursor-pointer rounded-md py-4 text-base font-semibold text-ink-dim hover:text-ink">In this code: {items.length} mod{items.length === 1 ? "" : "s"}, {maps.length} map{maps.length === 1 ? "" : "s"}</summary>
+          <ul className="divide-y divide-line">
             {items.map((item) => (
-              <li key={item.repo ?? item.name} className="py-2">
-                <div className="flex items-baseline gap-3">
-                  <bdi className="min-w-0 flex-1">{item.repo ?? item.name}</bdi>
-                  <TrustBadge trust={item.trust ?? "flagged"} />
-                  <bdi className="max-w-1/3 font-mono text-accent">{item.to}</bdi>
+              <li key={item.repo ?? item.name} className="grid gap-x-4 gap-y-1 py-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <strong className="text-base"><bdi>{item.name}</bdi></strong>
+                    <TrustBadge trust={item.trust ?? "flagged"} />
+                  </div>
+                  {item.repo && <bdi className="mt-1 block font-mono text-[13px] text-ink-muted">{item.repo}</bdi>}
                 </div>
-                <p className="mt-0.5 font-mono text-[12px] text-ink-muted"><bdi>{item.asset || "No file pinned"}</bdi></p>
+                <div className="font-mono text-sm sm:text-right">
+                  <bdi>{item.to}</bdi>
+                  <bdi className="mt-1 block text-[13px] text-ink-dim">{item.asset || "No file pinned"}</bdi>
+                </div>
               </li>
             ))}
           </ul>
-          {maps.length > 0 && <p className="mt-2 text-[13px]">LevelImposter map IDs<span className="mt-1 block font-mono text-[12px] wrap-anywhere whitespace-pre-wrap text-ink-muted">{maps.join("\n")}</span></p>}
+          {maps.length > 0 && <p className="border-t border-line py-3 font-semibold">LevelImposter map IDs<span className="mt-1 block font-mono text-[13px] font-normal whitespace-pre-wrap text-ink-muted">{maps.join("\n")}</span></p>}
         </details>
       </div>
-      <footer className="shrink-0 border-t border-white/10 px-6 py-4">
-        {copyState === "manual" && <p role="alert" className="mb-3 text-[13px] text-[#ffd9a8]">Clipboard unavailable. Copy the selected text with Ctrl+C or Command+C.</p>}
+      <footer className="mx-5 shrink-0 border-t border-line py-4">
+        {copyState === "manual" && <p role="alert" className="mb-3 text-sm text-warning">Clipboard unavailable. Copy the selected text with Ctrl+C or Command+C.</p>}
         <div className="flex flex-wrap items-center justify-end gap-2">
-          <span role="status" className="mr-auto text-[13px] text-[#aef3d8]">{copyState === "copied" && `${selected.label} copied`}</span>
-          <button type="button" onClick={onClose} className="ring-focus glass rounded-lg px-4 py-2 font-medium">Close</button>
-          <button ref={copyRef} type="button" disabled={copying} onClick={() => void copy()} className="ring-focus accent-grad inline-flex items-center gap-2 rounded-lg px-4 py-2 font-semibold text-[#0d0820] disabled:opacity-60">
-            {copyState === "copied" ? <Check size={16} weight="bold" /> : <Copy size={16} weight="bold" />}
+          <span role="status" className="mr-auto text-sm text-ink-dim empty:hidden">{copyState === "copied" && `${selected.label} copied`}</span>
+          <button type="button" onClick={onClose} className="ring-focus control min-h-9 px-4 py-2 font-medium">Close</button>
+          <button ref={copyRef} type="button" disabled={copying} onClick={() => void copy()} className="ring-focus primary inline-flex min-h-9 items-center gap-2 px-4 py-2 font-bold disabled:opacity-45">
+            {copyState === "copied" ? <Check size={17} weight="bold" aria-hidden="true" /> : <Copy size={17} aria-hidden="true" />}
             {copying ? "Copying…" : `Copy ${format === "discord" ? "Discord link" : selected.label.toLowerCase()}`}
           </button>
         </div>

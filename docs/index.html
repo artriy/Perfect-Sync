@@ -7,46 +7,61 @@
 <title>Open in Perfect Sync</title>
 <link rel="icon" type="image/svg+xml" href="assets/logo-mark.svg" />
 <style>
-  :root { color-scheme: dark; }
+  @font-face {
+    font-family: "Space Grotesk";
+    src: url("assets/space-grotesk-latin-wght-normal.woff2") format("woff2");
+    font-weight: 300 700;
+    font-display: swap;
+  }
   * { box-sizing: border-box; }
   body {
-    margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 20px;
-    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-    background: radial-gradient(1100px 560px at 50% -10%, #1a1340, #0d0820); color: #ececf5;
+    margin: 0; min-height: 100vh; min-height: 100dvh; display: grid; place-items: center;
+    font: 16px/1.5 "Space Grotesk", "Segoe UI", sans-serif;
+    background: #191919; color: #fafaf8;
   }
-  .card {
-    width: min(94vw, 460px); padding: 30px; border-radius: 20px; text-align: center;
-    background: rgba(255,255,255,0.045); border: 1px solid rgba(255,255,255,0.1);
-    box-shadow: 0 24px 70px rgba(0,0,0,0.45);
-  }
-  .logo { width: 28px; height: 28px; display: inline-block; object-fit: contain;
-    vertical-align: middle; margin-right: 8px; }
-  h1 { font-size: 21px; margin: 0 0 4px; font-weight: 700; }
-  p { color: #b9b4d0; font-size: 14px; line-height: 1.5; margin: 10px 0; }
-  .lobby { color: #fff; font-weight: 700; }
+  main { width: min(100%, 580px); min-width: 0; padding: 24px; overflow-wrap: anywhere; }
+  header { display: flex; align-items: center; gap: 10px; padding-bottom: 16px; border-bottom: 1px solid #444; }
+  h1 { font-size: 26px; letter-spacing: -0.03em; margin: 0; }
+  h2 { font-size: 21px; margin: 24px 0 4px; }
+  p { color: #d4d4d2; margin: 0 0 20px; }
+  a { color: inherit; text-underline-offset: 3px; }
+  a:focus-visible { outline: 2px solid #fafaf8; outline-offset: 4px; }
   .btn {
-    display: inline-block; margin-top: 14px; padding: 12px 24px; border-radius: 12px;
-    background: linear-gradient(90deg,#9b7bff,#7b96ff); color: #0d0820; font-weight: 800;
-    text-decoration: none; box-shadow: 0 10px 26px rgba(123,150,255,0.45);
+    display: inline-block; padding: 10px 18px; border-radius: 5px;
+    background: #fafaf8; color: #151515; font-weight: 700; text-decoration: none;
   }
+  .btn:hover { background: #dededc; }
   code {
-    display: block; margin-top: 16px; padding: 10px 12px; border-radius: 10px;
-    background: rgba(0,0,0,0.35); color: #bfe0ff; font-size: 12px; word-break: break-all; font-family: ui-monospace, monospace;
+    display: block; padding: 12px; max-height: 28vh; overflow: auto; border-radius: 5px;
+    background: #353535; font: 14px/1.5 ui-monospace, monospace; user-select: all;
   }
-  .muted { color: #8b87a3; font-size: 12px; }
+  footer { padding-top: 16px; margin-top: 24px; border-top: 1px solid #444; color: #bbb; }
 </style>
 </head>
 <body>
-  <div class="card">
-    <h1><img class="logo" src="assets/logo-mark.svg" alt="" aria-hidden="true" />Opening Perfect Sync…</h1>
-    <p id="for"></p>
-    <p>If your app didn't open automatically, click below.</p>
-    <a class="btn" id="open" href="#">Open Perfect Sync</a>
-    <p class="muted">No app yet, or nothing happens? Copy this code and paste it into Perfect Sync's lobby box:</p>
-    <code id="code">—</code>
-  </div>
+  <main>
+    <header>
+      <img width="44" height="44" src="assets/logo-mark.svg" alt="" />
+      <h1>Perfect Sync</h1>
+    </header>
+    <section id="invite" hidden>
+      <h2 id="title">Join a lobby</h2>
+      <p>Review the mods, versions and files in Perfect Sync before you install anything.</p>
+      <a class="btn" id="open">Open Perfect Sync</a>
+      <h2>App didn’t open?</h2>
+      <p>Copy this code and paste it into <strong>Join lobby</strong> in Perfect Sync.</p>
+      <code id="code"></code>
+    </section>
+    <section id="missing">
+      <h2>No lobby code in this link</h2>
+      <p>Ask your host to open <strong>Share lobby</strong> and send you the full web link or code.</p>
+    </section>
+    <footer><a href="https://github.com/artriy/Perfect-Sync/releases/latest" rel="noreferrer">Download Perfect Sync</a> for Windows, Linux or macOS.</footer>
+  </main>
 <script>
-  (function () {
+  var openTimer;
+  function showInvite() {
+    clearTimeout(openTimer);
     var params = new URLSearchParams(location.search);
     var rawFragment = (location.hash || "").replace(/^#/, "");
     var fragment = new URLSearchParams(rawFragment);
@@ -54,18 +69,21 @@
     try { legacyCode = decodeURIComponent(rawFragment); } catch (_) {}
     var code = fragment.get("code") || params.get("c") || (/^PERFECT-/.test(legacyCode) ? legacyCode : "");
     var name = fragment.get("lobby") || params.get("lobby") || "";
-    var deep = code ? "perfectsync://lobby/" + code : "";
-    if (name) {
-      document.getElementById("for").innerHTML = 'Lobby: <span class="lobby"></span>';
-      document.querySelector("#for .lobby").textContent = name;
+    document.getElementById("missing").hidden = !!code;
+    document.getElementById("invite").hidden = !code;
+    document.getElementById("title").textContent = name ? "Join " + name : "Join a lobby";
+    document.getElementById("code").textContent = code;
+    var link = document.getElementById("open");
+    if (!code) {
+      link.removeAttribute("href");
+      return;
     }
-    document.getElementById("code").textContent = code || "(no lobby code in this link)";
-    var open = document.getElementById("open");
-    if (deep) {
-      open.setAttribute("href", deep);
-      setTimeout(function () { location.href = deep; }, 300);
-    }
-  })();
+    var deep = "perfectsync://lobby/" + code;
+    link.setAttribute("href", deep);
+    openTimer = setTimeout(function () { location.href = deep; }, 300);
+  }
+  window.addEventListener("hashchange", showInvite);
+  showInvite();
 </script>
 </body>
 </html>

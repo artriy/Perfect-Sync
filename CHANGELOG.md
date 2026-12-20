@@ -1,45 +1,28 @@
 # Changelog
 
-## Unreleased
+## v0.1.8 (experimental)
+
+Perfect Sync now uses the same charcoal interface and segmented controls as Perfect Comms. Pick a profile on the left, choose a game and mod versions on the right, and launch from the bottom bar.
+
+- Find mods by who needs them, category, trust or profile status. Sort by name, release date or downloads. Install trusted recommendations and dependencies in one click, or review exact versions and files together.
+- Review shared lobby files and personal additions separately. A new logo, installer artwork and illustrated setup guide match the redesigned desktop app.
+- Improve CrossOver startup and process tracking, support the revised Town of Us archive, and add optional diagnostic logs under **Settings > Support**.
+- Update dependencies and remove the optional UnityDoorstop patch. Previously patched profiles use their selected pack’s bootstrap the next time you prepare them.
+
+**Upgrading:** Close the game and update in place. Back up profiles and settings before upgrading. A full Windows NSIS uninstall removes local app data. Keep original game folders available for any profile that needs rebuilding.
+
+**Downloads:** Choose the x64 setup EXE or MSI on Windows, AppImage, DEB or RPM on Linux, and the aarch64 (Apple Silicon) or x64 (Intel) DMG on macOS. Windows is the primary target. Linux and macOS game launches remain experimental. The Windows installers are unsigned and the Mac app is not notarized. Updater packages carry separate signatures.
+
+### Details
 
 - Combine catalog search with who needs the mod, category, trust and profile
   filters. Sort by name, release date or downloads.
 - Install a trusted recommended release and required dependencies directly from
   search results. Use Versions for exact files or check multiple mods for review.
   Going back from review keeps the search, filters and selections.
-
-## v0.1.7 (experimental)
-
-> [!IMPORTANT]
-> v0.1.7 migrates managed storage schemas 1 through 5 to the direct-source schema 6
-> in place. Profiles, personal mod selections, configured original sources, and valid
-> published profile instances are preserved. Obsolete immutable-base data is removed
-> only after canonical containment and reparse checks.
-
 - Remove the optional UnityDoorstop 4.5.1 patch. Previously patched profiles rebuild
   with the bootstrap from their selected BepInEx pack the next time you prepare them.
   Town of Us still uses its own bundled loader.
-- Record each original Among Us source by its exact canonical path, complete tree
-  fingerprint, file count, byte count, and observed build.
-- Keep immutable source records for every canonical path and fingerprint referenced by
-  settings or a published workspace. Workspace markers bind to the exact historical
-  record, so registering a newer build cannot invalidate an older playable instance.
-- Build each profile's isolated direct instance from the selected original source in a
-  temporary workspace. Verify the copied fingerprint, re-fingerprint the source before
-  applying profile overlays, then publish the instance atomically.
-- Reuse an existing valid published instance without copying the original source again.
-  Keep it launchable when the source is unavailable; when the source is reachable, block
-  launch only if its observed build differs from the saved source record.
-- Require the exact recorded source fingerprint for every operation that constructs or
-  repairs a direct instance, with bounded copies, mutation locks, crash recovery, exact
-  path checks, and source/storage containment enforcement.
-- Migrate every referenced schema 1 through 5 base generation independently. Hash the
-  complete legacy manifest and defer obsolete-base cleanup while any global vanilla
-  workspace, unmigrated marker, unavailable source, or unverified generation remains.
-- Launch only validated managed workspaces across native Windows, Proton, Wine,
-  CrossOver, Whisky, and Bottles; track running processes by exact workspace path so
-  Steam, Epic, and other profiles can run concurrently without locking the rest of the
-  app, while file-changing actions remain blocked only for the affected profile.
 - Launch CrossOver bottles on macOS through CrossOver's bundled `wine` wrapper instead
   of the removed `cxrun` command; discover system, user, versioned, and `CX_ROOT`
   installations, preserve the selected bottle, and report a missing installation before
@@ -87,6 +70,36 @@
 - Remove harmless macOS `.DS_Store` metadata from the managed workspace root during
   recovery; unexpected files and links now report their exact path and removal action.
 - Verify both x86 Steam and x64 Epic Town of Us workspaces against the exact release ZIP,
+
+## v0.1.7 (experimental)
+
+> [!IMPORTANT]
+> v0.1.7 migrates managed storage schemas 1 through 5 to the direct-source schema 6
+> in place. Profiles, personal mod selections, configured original sources, and valid
+> published profile instances are preserved. Obsolete immutable-base data is removed
+> only after canonical containment and reparse checks.
+
+- Record each original Among Us source by its exact canonical path, complete tree
+  fingerprint, file count, byte count, and observed build.
+- Keep immutable source records for every canonical path and fingerprint referenced by
+  settings or a published workspace. Workspace markers bind to the exact historical
+  record, so registering a newer build cannot invalidate an older playable instance.
+- Build each profile's isolated direct instance from the selected original source in a
+  temporary workspace. Verify the copied fingerprint, re-fingerprint the source before
+  applying profile overlays, then publish the instance atomically.
+- Reuse an existing valid published instance without copying the original source again.
+  Keep it launchable when the source is unavailable; when the source is reachable, block
+  launch only if its observed build differs from the saved source record.
+- Require the exact recorded source fingerprint for every operation that constructs or
+  repairs a direct instance, with bounded copies, mutation locks, crash recovery, exact
+  path checks, and source/storage containment enforcement.
+- Migrate every referenced schema 1 through 5 base generation independently. Hash the
+  complete legacy manifest and defer obsolete-base cleanup while any global vanilla
+  workspace, unmigrated marker, unavailable source, or unverified generation remains.
+- Launch only validated managed workspaces across native Windows, Proton, Wine,
+  CrossOver, Whisky, and Bottles; track running processes by exact workspace path so
+  Steam, Epic, and other profiles can run concurrently without locking the rest of the
+  app, while file-changing actions remain blocked only for the affected profile.
   including `MiraAPI.dll`, `touhats.bundle`, and `touhats.catalog`.
 - Repair relocated Epic source metadata from durable folder evidence, expose an explicit
   storefront picker during setup, and fall back to the current x64 Epic architecture.

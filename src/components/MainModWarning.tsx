@@ -25,7 +25,7 @@ function ConflictReview({ mods, profileName, actionLabel, onCancel, onConfirm }:
 
   return (
     <motion.div
-      className="fixed inset-0 z-[80] grid place-items-center bg-[rgba(6,4,18,0.76)] p-4"
+      className="fixed inset-0 z-[80] grid grid-cols-1 place-items-center bg-black/60 p-4"
       initial={reduce ? false : { opacity: 0 }}
       animate={{ opacity: 1 }}
       transition={{ duration: 0.14 }}
@@ -40,18 +40,18 @@ function ConflictReview({ mods, profileName, actionLabel, onCancel, onConfirm }:
         aria-labelledby="main-mod-warning-title"
         aria-describedby="main-mod-warning-description"
         tabIndex={-1}
-        className="glass-strong flex max-h-[calc(100dvh-2rem)] w-[520px] max-w-full flex-col overflow-hidden rounded-2xl text-sm text-ink"
+        className="panel flex max-h-[calc(100dvh-2rem)] w-[560px] max-w-full flex-col overflow-y-auto wrap-anywhere"
       >
-        <header className="flex shrink-0 items-center gap-2.5 border-b border-white/10 px-5 py-4">
-          <Warning size={22} weight="fill" className="shrink-0 text-[#ffd9a8]" aria-hidden="true" />
-          <h2 id="main-mod-warning-title" className="text-xl font-semibold">Main mods may conflict</h2>
+        <header className="flex shrink-0 items-center gap-3 border-b border-line px-5 py-4">
+          <Warning size={23} className="shrink-0 text-warning" aria-hidden="true" />
+          <h2 id="main-mod-warning-title" className="text-[22px] font-bold">Main mods may conflict</h2>
         </header>
-        <div className="scroll-region min-h-0 overflow-y-auto px-5 py-4 [overflow-wrap:anywhere]">
+        <div className="scroll-region min-h-0 [@media(max-height:510px)]:shrink-0 overflow-y-auto px-5 py-4 [overflow-wrap:anywhere]">
           {profileName && <p className="mb-2 font-semibold text-accent">{profileName}</p>}
           <p id="main-mod-warning-description" className="text-ink-muted">
             These mods change the same parts of Among Us. Running them together can stop the game from starting or break a lobby.
           </p>
-          <ul className="my-3 divide-y divide-white/10 border-y border-white/10" aria-label="Main mods in this combination">
+          <ul className="my-3 divide-y divide-line border-y border-line" aria-label="Main mods in this combination">
             {mods.map((mod) => (
               <li key={mod.id} className="flex flex-wrap items-baseline justify-between gap-x-3 py-2">
                 <span className="font-semibold">{mod.name}</span>
@@ -70,15 +70,15 @@ function ConflictReview({ mods, profileName, actionLabel, onCancel, onConfirm }:
             I understand the risk and want to keep this combination.
           </label>
         </div>
-        <footer className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-white/10 px-5 py-3.5">
-          <button type="button" data-autofocus onClick={onCancel} className="ring-focus glass rounded-lg px-4 py-2">
+        <footer className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-line px-5 py-4">
+          <button type="button" data-autofocus onClick={onCancel} className="ring-focus control px-4 py-2">
             Cancel
           </button>
           <button
             type="button"
             disabled={!acknowledged}
             onClick={onConfirm}
-            className="ring-focus accent-grad rounded-lg px-4 py-2 font-semibold text-[#0d0820] disabled:cursor-not-allowed disabled:opacity-45"
+            className="ring-focus primary px-4 py-2 disabled:opacity-45"
           >
             {actionLabel}
           </button>

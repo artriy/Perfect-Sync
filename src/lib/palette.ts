@@ -10,12 +10,12 @@ export const CREW = {
   purple: "#b66bff",
 } as const;
 
-export const TAG_STYLE: Record<ModTag, { label: string; fg: string; bg: string }> = {
-  "all-client": { label: "Everyone installs", fg: "#d8cfff", bg: "#3b335a" },
-  role: { label: "Roles", fg: "#d8cfff", bg: "#3b335a" },
-  "host-only": { label: "Host only", fg: "#ffe3aa", bg: "#493d2b" },
-  map: { label: "Map", fg: "#86edd1", bg: "#1c4041" },
-  cosmetic: { label: "Cosmetics", fg: "#a6dfff", bg: "#1a3958" },
-  library: { label: "Library", fg: "#c6cde4", bg: "#2e334c" },
-  loader: { label: "Loader", fg: "#c6cde4", bg: "#2e334c" },
+export const TAG_LABEL: Record<ModTag, string> = {
+  "all-client": "Everyone installs",
+  role: "Roles",
+  "host-only": "Host only",
+  map: "Map",
+  cosmetic: "Cosmetics",
+  library: "Library",
+  loader: "Loader",
 };

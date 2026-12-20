@@ -30,22 +30,21 @@ export function LaunchBar({ profileName, assigned, game, error, busy, onLaunch, 
   const action = !assigned ? "Choose game" : game === "unknown" ? "Check again" : running ? "Stop" : "Launch";
   const Icon = !assigned ? GameController : game === "unknown" ? ArrowClockwise : running ? Stop : waiting ? CircleNotch : Play;
   return (
-    <footer className="launch-bar flex min-w-0 flex-wrap items-center gap-2.5 border-t border-white/10 px-[var(--gutter)] py-4 max-[720px]:sticky max-[720px]:bottom-0 max-[720px]:z-20">
-      <div role="status" className="min-w-32 flex-1 max-[620px]:basis-full">
-        <div className="flex items-center gap-2 text-[14px] font-medium text-ink">
-          <span aria-hidden="true" className={`h-2 w-2 shrink-0 rounded-full ${!assigned || game === "unknown" ? "bg-amber-300" : running ? "bg-emerald-300" : waiting || busy ? "bg-accent" : "bg-ink-faint"}`} />
+    <footer className="launch-bar flex min-w-0 shrink-0 flex-wrap items-center gap-2.5 border-t border-line bg-surface pt-4 max-[720px]:pb-4">
+      <div role="status" className="min-w-36 flex-1 max-[620px]:basis-full">
+        <div className={`text-[17px] font-bold leading-6 ${!assigned || game === "unknown" ? "text-warning" : running ? "text-crew-mint" : "text-ink"}`}>
           {!assigned ? "No game assigned" : busy && game === "stopped" ? "Saving changes…" : STATUS[game]}
         </div>
-        <p className="mt-0.5 truncate text-[12.5px] text-ink-faint" title={error}>
+        <p className="mt-0.5 truncate text-[14px] text-ink-muted" title={error}>
           {!assigned ? "Select the original installation" : error ?? (running ? "Stop before editing mods" : "Uses a separate game copy")}
         </p>
       </div>
       {assigned && game === "stopped" && (
         <>
-          <button type="button" disabled={busy} onClick={onSetup} title="Verify and prepare this profile without launching" className="ring-focus flex min-h-10 items-center gap-1.5 rounded-lg px-2 text-[13.5px] font-medium text-ink-dim hover:bg-white/8 disabled:opacity-50">
-            <Wrench size={16} aria-hidden="true" /> Prepare mods
+          <button type="button" disabled={busy} onClick={onSetup} title="Verify and prepare this profile without launching" className="ring-focus flex min-h-10 items-center gap-2 rounded-lg px-2 text-[15px] font-medium text-ink-dim hover:bg-control hover:text-ink disabled:opacity-50">
+            <Wrench size={18} aria-hidden="true" /> Prepare mods
           </button>
-          <button type="button" disabled={busy} onClick={onVanilla} title="Launch without mods. Keep this profile’s selections." className="ring-focus glass flex min-h-10 items-center rounded-lg px-3.5 text-[13.5px] font-medium text-ink-dim hover:text-ink disabled:opacity-50">
+          <button type="button" disabled={busy} onClick={onVanilla} title="Launch without mods. Keep this profile’s selections." className="ring-focus control min-h-10 px-4 text-[15px] font-semibold disabled:opacity-50">
             Play vanilla
           </button>
         </>
@@ -55,7 +54,7 @@ export function LaunchBar({ profileName, assigned, game, error, busy, onLaunch, 
         onClick={!assigned ? onAssign : game === "unknown" ? onCheck : running ? onStop : onLaunch}
         disabled={busy || (assigned && waiting)}
         aria-label={assigned && (game === "stopped" || running) ? `${action} ${profileName}` : action}
-        className={`ring-focus flex min-h-12 min-w-0 items-center justify-center gap-2.5 rounded-xl px-6 text-[16px] font-semibold transition-[filter] hover:brightness-110 disabled:opacity-60 sm:min-w-40 ${running ? "border border-red-300/35 bg-red-400/15 text-red-200" : "accent-grad text-[#101226]"}`}
+        className={`ring-focus flex min-h-11 min-w-0 items-center justify-center gap-2 rounded-lg px-6 text-[18px] font-bold disabled:opacity-60 max-[480px]:w-full sm:min-w-36 ${running ? "bg-danger text-on-accent hover:bg-red-200" : "primary"}`}
       >
         <Icon size={19} weight="fill" className={assigned && waiting ? "animate-spin" : undefined} aria-hidden="true" />
         {assigned && waiting ? game === "stopping" ? "Stopping" : game === "starting" ? "Starting" : "Checking" : action}

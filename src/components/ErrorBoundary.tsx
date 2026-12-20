@@ -51,7 +51,7 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, State> {
             aria-labelledby="fatal-error-title"
             aria-describedby="fatal-error-details"
             tabIndex={-1}
-            className="glass-strong max-h-[calc(100dvh-2rem)] w-full min-w-0 max-w-lg overflow-y-auto rounded-2xl p-6"
+            className="panel max-h-[calc(100dvh-2rem)] w-full min-w-0 max-w-lg overflow-y-auto p-6"
           >
             <h1 id="fatal-error-title" className="text-[18px] font-semibold text-ink">
               Could not display this view
@@ -68,7 +68,7 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, State> {
             <button
               type="button"
               onClick={() => window.location.reload()}
-              className="ring-focus accent-grad mt-4 rounded-xl px-4 py-2 text-[13px] font-bold text-[#0d0820]"
+              className="ring-focus primary mt-4 px-4 py-2"
             >
               Reload
             </button>

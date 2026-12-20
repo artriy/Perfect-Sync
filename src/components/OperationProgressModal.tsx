@@ -62,7 +62,7 @@ export function OperationProgressModal({ activity }: OperationProgressModalProps
     <AnimatePresence>
       {activity && (
         <motion.div
-          className="fixed inset-0 z-[90] grid place-items-center p-4 sm:p-6"
+          className="fixed inset-0 z-[90] grid grid-cols-1 place-items-center p-4 sm:p-6"
           initial={{ opacity: 0 }}
           animate={{ opacity: 1 }}
           exit={{ opacity: 0 }}
@@ -70,7 +70,7 @@ export function OperationProgressModal({ activity }: OperationProgressModalProps
         >
           <div
             aria-hidden="true"
-            className="absolute inset-0 bg-[rgba(6,4,18,0.64)]"
+            className="absolute inset-0 bg-black/60"
           />
           <motion.section
             ref={modalRef}
@@ -79,16 +79,14 @@ export function OperationProgressModal({ activity }: OperationProgressModalProps
             aria-labelledby="operation-progress-title"
             aria-describedby="operation-progress-message operation-progress-safety"
             tabIndex={-1}
-            initial={reduce ? { opacity: 0 } : { opacity: 0.65, y: 18, scale: 0.97, filter: "blur(8px)" }}
-            animate={{ opacity: 1, y: 0, scale: 1, filter: "blur(0px)" }}
-            exit={reduce ? { opacity: 0 } : { opacity: 0, y: 10, scale: 0.985, filter: "blur(5px)" }}
-            transition={{ duration: reduce ? 0.01 : 0.34, ease: [0.16, 1, 0.3, 1] }}
-            className="glass-strong scroll-region relative max-h-[calc(100dvh-3rem)] w-full max-w-[510px] overflow-y-auto rounded-2xl p-6"
+            initial={reduce ? false : { opacity: 0, y: 8 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={reduce ? { opacity: 0 } : { opacity: 0, y: 6 }}
+            transition={{ duration: reduce ? 0.01 : 0.18, ease: [0.23, 1, 0.32, 1] }}
+            className="panel scroll-region relative max-h-[calc(100dvh-3rem)] w-full max-w-[510px] overflow-y-auto p-6"
           >
-            <div aria-hidden="true" className="accent-grad absolute inset-x-0 top-0 h-px opacity-90" />
-
-            <header className="flex min-w-0 items-start gap-4">
-              <div className="relative grid h-12 w-12 shrink-0 place-items-center rounded-2xl border border-[rgba(139,191,255,0.34)] bg-[rgba(90,137,255,0.14)] text-[#a9d8ff] shadow-[0_10px_30px_rgba(48,102,212,0.2)]">
+            <header className="flex min-w-0 items-center gap-4 border-b border-line pb-4">
+              <div className="grid size-10 shrink-0 place-items-center">
                 {activity.phase === "downloading" ? (
                   <DownloadSimple size={23} weight="bold" aria-hidden="true" />
                 ) : (
@@ -98,8 +96,8 @@ export function OperationProgressModal({ activity }: OperationProgressModalProps
 
               <div className="min-w-0 flex-1">
                 <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-3 gap-y-1">
-                  <span className="text-[13px] font-medium text-accent">{PHASE_LABELS[activity.phase]}</span>
-                  <span className="flex shrink-0 items-center gap-1.5 font-mono text-[11.5px] text-ink-faint" aria-label={`${formatElapsed(now - activity.startedAt)} elapsed`}>
+                  <span className="text-[15px] text-ink-dim">{PHASE_LABELS[activity.phase]}</span>
+                  <span className="flex shrink-0 items-center gap-1.5 text-[14px] text-ink-muted tabular-nums" aria-label={`${formatElapsed(now - activity.startedAt)} elapsed`}>
                     <Clock size={13} aria-hidden="true" /> {formatElapsed(now - activity.startedAt)}
                   </span>
                 </div>
@@ -115,7 +113,7 @@ export function OperationProgressModal({ activity }: OperationProgressModalProps
               </p>
 
               <div
-                className="relative mt-4 h-2 overflow-hidden rounded-full border border-white/10 bg-[rgba(5,8,28,0.58)]"
+                className="relative mt-4 h-1.5 overflow-hidden rounded-lg bg-control"
                 role="progressbar"
                 aria-label={activity.message}
                 aria-valuemin={0}
@@ -126,7 +124,7 @@ export function OperationProgressModal({ activity }: OperationProgressModalProps
                 {percentage === null ? (
                   <motion.div
                     aria-hidden="true"
-                    className="accent-grad absolute inset-y-0 w-[42%] rounded-full shadow-[0_3px_16px_rgba(91,192,255,0.38)]"
+                    className="absolute inset-y-0 w-[42%] bg-accent"
                     initial={{ x: "-110%" }}
                     animate={reduce ? { x: "70%" } : { x: ["-110%", "245%"] }}
                     transition={reduce ? { duration: 0.01 } : { duration: 1.35, repeat: Infinity, ease: [0.65, 0, 0.35, 1] }}
@@ -134,25 +132,25 @@ export function OperationProgressModal({ activity }: OperationProgressModalProps
                 ) : (
                   <div
                     aria-hidden="true"
-                    className="accent-grad h-full rounded-full shadow-[0_3px_16px_rgba(91,192,255,0.38)]"
+                    className="h-full bg-accent"
                     style={{ width: `${percentage}%` }}
                   />
                 )}
               </div>
 
-              <div className="mt-2 flex min-h-5 items-center justify-between gap-4 font-mono text-[11.5px] text-ink-faint">
+              <div className="mt-2 flex min-h-5 items-center justify-between gap-4 text-[14px] text-ink-muted tabular-nums">
                 {activity.bytesReceived !== undefined ? (
                   <span>
                     {formatBytes(activity.bytesReceived)}{activity.bytesTotal ? ` / ${formatBytes(activity.bytesTotal)}` : " received"}
                   </span>
                 ) : (
-                  <span>{PHASE_LABELS[activity.phase]}</span>
+                  <span />
                 )}
                 <span>{percentage === null ? "Still working" : `${percentage}%`}</span>
               </div>
             </div>
 
-            <p id="operation-progress-safety" className="mt-5 border-t border-white/10 pt-4 text-[13px] text-ink-muted">
+            <p id="operation-progress-safety" className="mt-5 border-t border-line pt-4 text-[15px] text-ink-muted">
               {activity.scope === "launch" ? "Keep this window open. Check your game store for a sign-in prompt. First launch may take several minutes."
                 : activity.scope === "storage" ? "Keep both drives connected until the move finishes."
                 : "Keep Perfect Sync open until this operation finishes."}

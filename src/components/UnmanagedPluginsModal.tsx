@@ -92,7 +92,7 @@ function PluginReview({
   return (
     <motion.div
       data-modal-exempt
-      className="fixed inset-0 z-[100] grid place-items-center bg-[rgba(6,4,18,0.76)] p-4"
+      className="fixed inset-0 z-[100] grid grid-cols-1 place-items-center bg-black/60 p-4"
       initial={reduce ? false : { opacity: 0 }}
       animate={{ opacity: 1 }}
       transition={{ duration: 0.14 }}
@@ -108,10 +108,10 @@ function PluginReview({
         aria-describedby="unmanaged-plugins-description"
         aria-busy={pending}
         tabIndex={-1}
-        className="glass-strong flex max-h-[calc(100dvh-2rem)] w-[680px] max-w-full flex-col overflow-hidden rounded-2xl text-sm text-ink"
+        className="panel flex max-h-[calc(100dvh-2rem)] w-[740px] max-w-full flex-col overflow-y-auto wrap-anywhere text-[15px]"
       >
-        <header className="flex shrink-0 items-start gap-3 border-b border-white/10 px-5 py-4">
-          <Warning size={22} weight="fill" className="mt-1 shrink-0 text-[#ffd9a8]" aria-hidden="true" />
+        <header className="flex shrink-0 items-start gap-3 border-b border-line px-5 py-4">
+          <Warning size={23} className="mt-1 shrink-0 text-warning" aria-hidden="true" />
           <div className="min-w-0">
             <h2 id="unmanaged-plugins-title" className="text-xl font-semibold">Review extra plugins</h2>
             <p className="mt-0.5 line-clamp-2 text-[13px] text-ink-muted [overflow-wrap:anywhere]" title={`${profileName} · ${instanceName}`}>
@@ -119,7 +119,7 @@ function PluginReview({
             </p>
           </div>
         </header>
-        <div className="scroll-region min-h-0 overflow-y-auto px-5 py-3 [overflow-wrap:anywhere]">
+        <div className="scroll-region min-h-0 [@media(max-height:510px)]:shrink-0 overflow-y-auto px-5 py-3 [overflow-wrap:anywhere]">
           <p id="unmanaged-plugins-description" className="text-ink-muted">
             BepInEx can run these unlisted DLLs in this profile's game copy. Your original game is untouched.
             {continuation && " Review every file to continue."}
@@ -132,15 +132,15 @@ function PluginReview({
                   type="button"
                   disabled={pending}
                   onClick={() => changeSelection(allSelected ? new Set() : new Set(plugins.map((plugin) => plugin.path)))}
-                  className="ring-focus rounded-lg px-2 py-1.5 font-semibold text-accent hover:bg-white/5 disabled:opacity-45"
+                  className="ring-focus rounded-lg px-2 py-1.5 font-semibold text-accent hover:bg-control disabled:opacity-45"
                 >
                   {allSelected ? "Clear all" : "Select all"}
                 </button>
               </div>
-              <ul className="divide-y divide-white/10 border-y border-white/10" aria-label="Unlisted plugins in this profile">
+              <ul className="divide-y divide-line border-y border-line" aria-label="Unlisted plugins in this profile">
                 {plugins.map((plugin) => (
                   <li key={plugin.path}>
-                    <label className="flex cursor-pointer items-center gap-3 px-2 py-2 hover:bg-white/5">
+                    <label className="flex cursor-pointer items-center gap-3 px-2 py-2 hover:bg-control">
                       <input
                         type="checkbox"
                         checked={selected.has(plugin.path)}
@@ -166,7 +166,7 @@ function PluginReview({
               <fieldset className="mt-3" disabled={pending || !selected.size}>
                 <legend className="mb-1 font-semibold">What should happen to the selected files?</legend>
                 {choices.map(({ id, name, detail, Icon }) => (
-                  <label key={id} className="flex cursor-pointer items-start gap-2.5 rounded-lg px-2 py-2 hover:bg-white/5">
+                  <label key={id} className="flex cursor-pointer items-start gap-2.5 rounded-lg px-2 py-2 hover:bg-control">
                     <input
                       type="radio"
                       name="plugin-action"
@@ -179,9 +179,9 @@ function PluginReview({
                       }}
                       className="ring-focus mt-0.5 h-4 w-4 shrink-0 accent-accent"
                     />
-                    <Icon size={17} className={`mt-0.5 shrink-0 ${id === "delete" ? "text-[#ffabab]" : "text-ink-muted"}`} aria-hidden="true" />
+                    <Icon size={19} className={`mt-0.5 shrink-0 ${id === "delete" ? "text-danger" : "text-ink-muted"}`} aria-hidden="true" />
                     <span className="w-21 shrink-0 font-semibold">{name}</span>
-                    <span className="text-[13px] leading-5 text-ink-muted">
+                    <span className="text-[15px] leading-5 text-ink-dim">
                       {id === "import" && !canImport ? "Select only importable DLLs at the top level of the plugins folder." : detail}
                     </span>
                   </label>
@@ -190,9 +190,9 @@ function PluginReview({
             </>
           ) : <p role="status" className="py-4">No extra plugins remain.</p>}
         </div>
-        <footer className="shrink-0 space-y-3 border-t border-white/10 px-5 py-3.5">
+        <footer className="shrink-0 space-y-3 border-t border-line px-5 py-4">
           {action !== "quarantine" && selected.size > 0 && (
-            <label className="flex cursor-pointer items-start gap-2.5 text-[13px]">
+            <label className="flex cursor-pointer items-start gap-2.5">
               <input
                 type="checkbox"
                 checked={approved}
@@ -201,21 +201,21 @@ function PluginReview({
                 className="ring-focus mt-0.5 h-4 w-4 shrink-0 accent-accent"
               />
               {action === "delete" ? (
-                <span className="text-[#ffabab]">Permanently delete {selected.size} selected {selected.size === 1 ? "file" : "files"}. This cannot be undone.</span>
+                <span className="text-danger">Permanently delete {selected.size} selected {selected.size === 1 ? "file" : "files"}. This cannot be undone.</span>
               ) : "I trust the selected DLLs to run code on this computer."}
             </label>
           )}
-          {error && <p role="alert" className="scroll-region max-h-20 overflow-y-auto text-[13px] text-[#ffabab] [overflow-wrap:anywhere]">{error}</p>}
+          {error && <p role="alert" className="scroll-region max-h-20 overflow-y-auto wrap-anywhere text-danger">{error}</p>}
           <div className="flex flex-wrap items-center justify-end gap-2">
             <span className="mr-auto text-[13px] text-ink-muted">{selected.size ? `${selected.size} selected` : "Select a file"}</span>
-            <button type="button" data-autofocus disabled={pending} onClick={close} className="ring-focus glass rounded-lg px-4 py-2 disabled:opacity-45">
+            <button type="button" data-autofocus disabled={pending} onClick={close} className="ring-focus control px-4 py-2 disabled:opacity-45">
               Cancel
             </button>
             <button
               type="button"
               disabled={!canApply}
               onClick={() => void apply()}
-              className={`ring-focus rounded-lg px-4 py-2 font-semibold text-[#0d0820] disabled:cursor-not-allowed disabled:opacity-45 ${action === "delete" ? "bg-[#ffabab]" : "accent-grad"}`}
+              className={`ring-focus rounded-lg px-4 py-2 font-bold disabled:opacity-45 ${action === "delete" ? "bg-danger text-on-accent hover:bg-red-200" : "primary"}`}
             >
               {pending ? pendingLabel : `${submitLabel}${continuation && allSelected ? " & continue" : ""}`}
             </button>

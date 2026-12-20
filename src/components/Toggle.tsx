@@ -1,5 +1,3 @@
-import { motion, useReducedMotion } from "motion/react";
-
 interface ToggleProps {
   on: boolean;
   onChange: () => void;
@@ -7,9 +5,7 @@ interface ToggleProps {
   label: string;
 }
 
-/** Accessible switch. The knob travels on a spring (state-transition feedback). */
 export function Toggle({ on, onChange, disabled, label }: ToggleProps) {
-  const reduce = useReducedMotion();
   return (
     <button
       type="button"
@@ -18,20 +14,19 @@ export function Toggle({ on, onChange, disabled, label }: ToggleProps) {
       aria-label={label}
       title={label}
       disabled={disabled}
-      onClick={onChange}
-      className="native-toggle ring-focus relative h-[22px] w-[40px] shrink-0 rounded-full transition-colors disabled:opacity-50"
-      style={{
-        background: on
-          ? "#ac9afa"
-          : "#6e758c",
+      onClick={(event) => {
+        const selected = on ? event.currentTarget.lastElementChild : event.currentTarget.firstElementChild;
+        if (event.target !== selected) onChange();
       }}
+      onKeyDown={(event) => {
+        if (event.key !== "ArrowLeft" && event.key !== "ArrowRight") return;
+        event.preventDefault();
+        if ((event.key === "ArrowRight") !== on) onChange();
+      }}
+      className="native-toggle segment ring-focus shrink-0 text-[16px] disabled:opacity-50"
     >
-      <motion.span
-        aria-hidden="true"
-        className={`native-toggle-knob absolute top-[3px] left-[3px] h-4 w-4 rounded-full ${on ? "bg-[#171628]" : "bg-white"}`}
-        animate={{ x: on ? 18 : 0 }}
-        transition={reduce ? { duration: 0 } : { type: "spring", stiffness: 520, damping: 32 }}
-      />
+      <span aria-hidden="true">Off</span>
+      <span aria-hidden="true">On</span>
     </button>
   );
 }

@@ -24,6 +24,7 @@ import type {
   UnmanagedPlugin,
 } from "./types";
 
+import packageInfo from "../../package.json";
 import { CATALOG, PROFILES } from "../data/mock";
 import {
   configureSupportLogging,
@@ -872,7 +873,7 @@ export async function collectDiagnostics(profileId?: string): Promise<Diagnostic
     : browserSettings.gameInstances[0];
   return {
     generatedAt: Date.now(),
-    appVersion: "0.1.3",
+    appVersion: packageInfo.version,
     profileName: profile?.name,
     game: instance
       ? {

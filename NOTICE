@@ -12,9 +12,10 @@ Perfect Sync uses and credits the following third-party components.
 - License: SIL Open Font License 1.1
 - Bundled in the application UI via @fontsource-variable/jetbrains-mono.
 
-## Outfit (font)
+## Space Grotesk (font)
+- Copyright 2020 The Space Grotesk Project Authors (https://github.com/floriankarsten/space-grotesk).
 - License: SIL Open Font License 1.1
-- Bundled in the application UI via @fontsource-variable/outfit.
+- Bundled in the application UI via @fontsource-variable/space-grotesk.
 
 ## Community mods
 Mods are downloaded at runtime from their original GitHub repositories and

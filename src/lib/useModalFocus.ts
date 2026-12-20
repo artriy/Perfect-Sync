@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, type RefObject } from "react";
 
-const FOCUSABLE = "button, [href], input, select, textarea, [tabindex]";
+const FOCUSABLE = "button, [href], input, select, textarea, summary, [tabindex]";
 
 interface ModalEntry {
   root: HTMLElement;
@@ -46,7 +46,7 @@ function focusDialog(root: HTMLElement) {
   const preferred = root.querySelector<HTMLElement>("[data-autofocus]");
   const target = preferred && canFocus(preferred) ? preferred :
     Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE)).find((element) => element.tabIndex >= 0 && canFocus(element));
-  (target ?? root).focus({ preventScroll: true });
+  (target ?? root).focus();
 }
 
 export function useModalFocus(
@@ -78,8 +78,10 @@ export function useModalFocus(
       if (event.key !== "Tab") return;
       const controls = Array.from(root.querySelectorAll<HTMLElement>(FOCUSABLE))
         .filter((element) => element.tabIndex >= 0 && canFocus(element));
-      const index = controls.findIndex((element) => element === document.activeElement);
-      if (index === -1 || (event.shiftKey ? index === 0 : index === controls.length - 1)) {
+      const active = document.activeElement;
+      const edge = event.shiftKey ? controls[0] : controls.at(-1);
+      const direction = event.shiftKey ? Node.DOCUMENT_POSITION_PRECEDING : Node.DOCUMENT_POSITION_FOLLOWING;
+      if (!edge || !active || !root.contains(active) || !(active.compareDocumentPosition(edge) & direction)) {
         event.preventDefault();
         (event.shiftKey ? controls.at(-1) ?? root : controls[0] ?? root).focus();
       }

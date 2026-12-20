@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "react";
 import { motion, useReducedMotion } from "motion/react";
 import {
-  ArrowsClockwise, CaretDown, CheckCircle, FileArrowDown, FileCode, FolderOpen,
+  ArrowsClockwise, CaretDown, CaretRight, CheckCircle, FileArrowDown, FileCode, FolderOpen,
   GameController, GearSix, GithubLogo, HardDrives, Plus, TrashSimple, WarningCircle, X,
 } from "@phosphor-icons/react";
+import logo from "../../docs/assets/logo-mark.svg";
 import { inspectGame, loaderStatus, pickFolder, pickLocalDll, reinstallLoader, type LoaderStatus } from "../lib/bridge";
 import { displayPath } from "../lib/displayPath";
 import { gamePathKey } from "../lib/gamePath";
@@ -52,15 +53,16 @@ const STORE_NAMES: Record<Store, string> = {
   steam: "Steam", epic: "Epic Games", itch: "itch.io", msstore: "Microsoft Store", manual: "Among Us",
 };
 const MAX_INSTANCE_NAME = 64;
-const PRIMARY = "ring-focus accent-grad inline-flex shrink-0 items-center justify-center gap-2 rounded-lg px-4 py-2.5 text-[14px] font-semibold text-[#0d0820] disabled:opacity-50";
-const BUTTON = "ring-focus glass inline-flex shrink-0 items-center justify-center gap-2 rounded-lg px-3 py-2 text-[13px] font-medium text-ink hover:bg-white/10 disabled:opacity-50";
-const REMOVE = "ring-focus grid size-9 shrink-0 place-items-center rounded-lg text-ink-muted hover:bg-white/10 hover:text-[#ffb4b4] disabled:opacity-40";
-const INPUT = "ring-focus glass min-w-0 rounded-lg px-3 py-2 text-[14px] text-ink placeholder:text-ink-faint disabled:opacity-50";
-const PATH = "block select-text font-mono text-[12px] leading-5 text-ink-muted [overflow-wrap:anywhere]";
-const LABEL = "block text-[13px] font-semibold text-ink";
-const ERROR = "text-[13px] text-[#ffb4b4] [overflow-wrap:anywhere]";
-const WARNING = "border-l-2 border-[#ffce80] pl-3 text-[13px] text-[#ffdc9c] [overflow-wrap:anywhere]";
-const SECTION = "mt-4 border-t border-white/10 pt-4";
+const PRIMARY = "ring-focus primary inline-flex min-h-10 max-w-full items-center justify-center gap-2 px-4 py-2 font-bold disabled:opacity-50";
+const BUTTON = "ring-focus control inline-flex min-h-9 max-w-full items-center justify-center gap-2 px-3 py-1.5 font-semibold disabled:opacity-50";
+const REMOVE = "ring-focus grid size-9 shrink-0 place-items-center rounded-[5px] text-ink-muted hover:bg-control hover:text-danger disabled:opacity-40";
+const INPUT = "ring-focus control min-w-0 px-3 py-2 text-[15px] font-normal placeholder:text-ink-faint disabled:opacity-50";
+const PATH = "block select-text font-mono text-[13px] leading-5 text-ink-muted [overflow-wrap:anywhere]";
+const LABEL = "block text-[17px] leading-6 font-bold text-ink";
+const ERROR = "text-[14px] text-danger [overflow-wrap:anywhere]";
+const WARNING = "border-l-2 border-warning pl-3 text-[14px] text-warning [overflow-wrap:anywhere]";
+const SECTION = "mt-3 border-t border-line pt-3";
+const ROW = "flex flex-wrap items-center justify-between gap-x-4 gap-y-2";
 
 function instanceNameError(instance: GameInstance, instances: GameInstance[]) {
   const name = instance.name.trim();
@@ -118,18 +120,21 @@ function LoaderDetails({ instance, profileId }: { instance: GameInstance; profil
   if (instance.store === "steam") checks.push(["Steam launch fix", status.steamAppid, "Absent"]);
   if (status.runtime !== "native") checks.push([`${status.runtime} winhttp override`, status.runtimeReady]);
   return (
-    <div className="mt-3">
+    <div className="mt-3 space-y-2">
       {!status.gameFound && <p className={WARNING}>The original game is unavailable. Reconnect its drive before repairing.</p>}
       {!status.workspaceReady && <p className={WARNING}>This profile’s copy is not prepared for its current mods.</p>}
-      <dl className="mt-2 grid gap-x-6 text-[13px] min-[820px]:grid-cols-2">
+      <dl className="divide-y divide-line border-y border-line">
         {checks.map(([name, ok, inactive]) => (
-          <div className="flex items-center justify-between gap-2 border-b border-white/10 py-1.5" key={name}>
-            <dt>{name}</dt>
-            <dd className={ok ? "text-crew-mint" : inactive ? "text-ink-muted" : "text-[#ffdc9c]"}>{ok ? "Found" : inactive ?? "Missing"}</dd>
+          <div className="flex items-center justify-between gap-3 py-2" key={name}>
+            <dt className="font-semibold text-ink">{name}</dt>
+            <dd className={`flex shrink-0 items-center gap-1.5 ${ok ? "text-ink-dim" : inactive ? "text-ink-muted" : "text-warning"}`}>
+              {ok && <CheckCircle size={17} aria-hidden="true" />}
+              {ok ? "Found" : inactive ?? "Missing"}
+            </dd>
           </div>
         ))}
       </dl>
-      <p className="mt-3 text-[13px] text-ink-muted">Plugins: {status.profilePlugins} in profile · {status.gamePlugins} in isolated copy</p>
+      <p>Plugins: {status.profilePlugins} in profile · {status.gamePlugins} in isolated copy</p>
       {status.workspacePath && <span className={PATH}>{displayPath(status.workspacePath)}</span>}
     </div>
   );
@@ -146,6 +151,7 @@ function SettingsSession({
   const reduce = useReducedMotion();
   const modalRef = useRef<HTMLDivElement>(null);
   const headingRef = useRef<HTMLHeadingElement>(null);
+  const confirmationTrigger = useRef<HTMLElement | null>(null);
   const tokenInput = useRef<HTMLInputElement>(null);
   const pending = useRef(false);
   const [busy, setBusy] = useState("");
@@ -192,6 +198,10 @@ function SettingsSession({
   const title = confirmation === "save" ? "Review changes" : confirmation === "discard" ? "Discard unsaved changes?"
     : confirmation === "export" ? "Save filtered game log?" : reviewingLoader ? "Replace this profile’s loader?" : section;
 
+  const requestConfirmation = (action: Confirmation) => {
+    confirmationTrigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setConfirmation(action);
+  };
   const showSection = (next: Section) => {
     setConfirmation(null);
     setSection(next);
@@ -203,13 +213,22 @@ function SettingsSession({
     if (confirmation) showSection(section);
     else if (dirty) {
       setError("");
-      setConfirmation("discard");
+      requestConfirmation("discard");
     } else onClose();
   };
   useModalFocus(true, modalRef, close);
   useEffect(() => {
-    if (tokenIntent === "set" && section === "GitHub token" && !confirmation) tokenInput.current?.focus();
-    else if (confirmation) headingRef.current?.focus();
+    if (confirmation) {
+      headingRef.current?.focus();
+    } else if (confirmationTrigger.current) {
+      const trigger = confirmationTrigger.current;
+      confirmationTrigger.current = null;
+      const target = modalRef.current?.contains(trigger) && !trigger.matches(":disabled") ? trigger : headingRef.current;
+      target?.focus();
+      target?.scrollIntoView({ block: "nearest" });
+    } else if (tokenIntent === "set" && section === "GitHub token") {
+      tokenInput.current?.focus();
+    }
   }, [tokenIntent, section, confirmation]);
 
   const run = async (label: string, action: () => Promise<void>) => {
@@ -305,7 +324,7 @@ function SettingsSession({
     }
     setError("");
     setNotice("");
-    setConfirmation("save");
+    requestConfirmation("save");
   };
 
   const save = () => run("Saving changes…", async () => {
@@ -333,39 +352,42 @@ function SettingsSession({
 
   return (
     <>
-      <div className="fixed inset-0 z-50 grid place-items-center bg-black/60 p-5 max-[600px]:p-2"
+      <div className="fixed inset-0 z-50 grid grid-cols-1 place-items-center bg-black/60 p-5 max-[600px]:p-2"
         onClick={(event) => { if (event.target === event.currentTarget) close(); }}>
         <motion.div ref={modalRef} role="dialog" aria-modal="true" aria-labelledby="settings-title" tabIndex={-1}
-          initial={reduce ? false : { opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: reduce ? 0 : 0.14 }}
-          className="glass-strong flex h-[min(640px,calc(100dvh-3rem))] w-full max-w-[850px] flex-col overflow-hidden rounded-2xl text-[14px] text-ink">
-          <header className="flex shrink-0 items-center gap-3 border-b border-white/10 px-5 py-3.5">
-            <h2 id="settings-title" className="text-[22px] font-semibold">Settings</h2>
-            <span className="min-w-0 flex-1 truncate border-l border-white/15 pl-3 text-[13px] text-ink-muted" title={profileName ?? profileId}>Profile: {profileName ?? profileId}</span>
-            <button type="button" className={REMOVE} disabled={!!busy} onClick={close} aria-label={confirmation ? "Back to settings" : "Close settings"}><X size={18} weight="bold" /></button>
+          initial={reduce ? false : { opacity: 0, y: 6 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: reduce ? 0 : 0.18 }}
+          className="panel scroll-region flex h-[min(680px,calc(100dvh-2.5rem))] w-full min-w-0 max-w-[1000px] flex-col overflow-y-auto text-[15px] leading-5.5 max-[600px]:h-[calc(100dvh-1rem)]">
+          <header className="mx-6 flex shrink-0 items-center gap-3 border-b border-line py-3.5 max-[600px]:mx-4 max-[600px]:gap-2">
+            <img src={logo} alt="" className="size-9 shrink-0" />
+            <span className="shrink-0 text-[23px] leading-7 font-bold max-[600px]:text-[20px]">Perfect Sync</span>
+            <span className="min-w-0 flex-1 truncate text-right text-ink-muted" title={profileName ?? profileId}>Profile: {profileName ?? profileId}</span>
+            <button type="button" className="ring-focus grid size-10 shrink-0 place-items-center rounded-[5px] text-ink-dim hover:bg-[#a62e31] hover:text-ink disabled:opacity-50" disabled={!!busy} onClick={close} aria-label={confirmation ? "Back to settings" : "Close settings"}><X size={25} aria-hidden="true" /></button>
           </header>
-          <div className="flex min-h-0 flex-1 max-[680px]:flex-col">
-            <nav aria-label="Settings sections" className="scroll-region flex w-[188px] shrink-0 flex-col gap-1 overflow-y-auto border-r border-white/10 bg-black/10 p-3 max-[680px]:w-full max-[680px]:flex-row max-[680px]:overflow-x-auto max-[680px]:border-r-0 max-[680px]:border-b max-[680px]:p-2">
+          <div className="my-4 flex min-h-0 flex-1 max-[760px]:flex-col max-[760px]:gap-3 [@media(max-height:510px)]:flex-none">
+            <nav aria-label="Settings sections" className="scroll-region mx-4 grid shrink-0 grid-cols-2 gap-1 border-b border-line pb-3 min-[540px]:grid-cols-3 min-[760px]:mx-0 min-[760px]:flex min-[760px]:w-[237px] min-[760px]:flex-col min-[760px]:gap-1.5 min-[760px]:overflow-y-auto min-[760px]:border-r min-[760px]:border-b-0 min-[760px]:px-4">
+              <h2 id="settings-title" className="mb-3 px-3 pt-1 text-[17px] text-ink-muted max-[760px]:sr-only">Settings</h2>
               {SECTIONS.map(([name, Icon]) => {
                 const changed = (name === "Game sources" && sourcesChanged) || (name === "Lobby defaults" && (personalChanged || localChanged)) ||
                   (name === "GitHub token" && tokenIntent !== "unchanged") || (name === "Support" && loggingChanged);
                 return (
                   <button type="button" key={name} disabled={!!busy || !!confirmation} data-autofocus={section === name ? true : undefined}
                     onClick={() => showSection(name)} aria-current={section === name ? "page" : undefined}
-                    className={`ring-focus flex shrink-0 items-center gap-2.5 rounded-lg px-3 py-2.5 text-left text-[14px] font-medium disabled:opacity-60 ${section === name ? "bg-accent/15 text-accent" : "text-ink-muted hover:bg-white/5 hover:text-ink"}`}>
-                    <Icon size={18} /> {name}
-                    {changed && <span aria-label="Unsaved changes" className="ml-auto text-accent">*</span>}
-                    {name === "Storage" && settings.storageWarning && <WarningCircle size={16} aria-label="Storage warning" className="ml-auto text-[#ffdc9c]" />}
+                    className="nav-choice ring-focus flex min-h-12 shrink-0 items-center gap-2 px-3 py-2 text-left text-[18px] aria-[current=page]:font-bold disabled:opacity-60 max-[760px]:min-h-9 max-[760px]:gap-1 max-[760px]:px-1.5 max-[760px]:text-[15px]">
+                    <Icon size={21} aria-hidden="true" className="shrink-0 max-[760px]:size-4 max-[360px]:hidden" />
+                    <span className="flex-1">{name}{changed && <span aria-label="Unsaved changes">*</span>}</span>
+                    {name === "Storage" && settings.storageWarning && <WarningCircle size={17} aria-label="Storage warning" className="shrink-0" />}
+                    {section === name && <CaretRight size={17} aria-hidden="true" className="shrink-0" />}
                   </button>
                 );
               })}
             </nav>
-            <div key={confirmation ?? section} className="scroll-region flex-1 overflow-x-hidden overflow-y-auto px-6 py-5 max-[520px]:px-4">
-              <h3 ref={headingRef} tabIndex={-1} className="mb-2 text-[19px] leading-6 font-semibold outline-none">{title}</h3>
+            <div key={confirmation ?? section} className="scroll-region min-w-0 flex-1 overflow-y-auto px-6 py-1 max-[760px]:px-4 [@media(max-height:510px)]:overflow-visible [@media(max-height:510px)]:max-[760px]:flex-none">
+              <h3 ref={headingRef} tabIndex={-1} className="mb-1 text-[19px] leading-6 font-bold outline-none">{title}</h3>
               <fieldset disabled={!!busy} className="min-w-0 text-ink-muted [overflow-wrap:anywhere]">
                 {confirmation === "discard" ? (
                   <p>Discard edits to sources, lobby defaults, your token or logging. Completed storage moves and loader installs won’t be undone.</p>
                 ) : confirmation === "save" ? (
-                  <div className="space-y-4">
+                  <div className="divide-y divide-line [&>*]:py-3 [&>*:first-child]:pt-0">
                     <p>These changes will be saved together on this device.</p>
                     {sourcesChanged && <div className="space-y-2">
                       <h4 className={LABEL}>Game sources</h4>
@@ -410,40 +432,41 @@ function SettingsSession({
                 ) : section === "Game sources" ? (
                   <>
                     <p>Original game folders are read-only. Each profile runs from a separate copy.</p>
-                    <div className="mt-4 flex items-center justify-between gap-2">
+                    <div className={`${ROW} mt-3`}>
                       <p className={LABEL}>Saved games ({instances.length})</p>
-                      <button type="button" className={BUTTON} onClick={() => void inspect("add")}><Plus size={15} weight="bold" />Add source</button>
+                      <button type="button" className={BUTTON} onClick={() => void inspect("add")}><Plus size={18} aria-hidden="true" />Add source</button>
                     </div>
-                    <div className="mt-2 divide-y divide-white/10 border-y border-white/10">
+                    <div className="mt-2 divide-y divide-line border-y border-line">
                       {instances.map((instance) => {
                         const inUse = instance.id === profileGameInstanceId;
                         const active = selected?.id === instance.id;
                         return (
-                          <div key={instance.id} className={`flex min-w-0 items-center gap-1 pr-2 ${active ? "bg-accent/10" : ""}`}>
+                          <div key={instance.id} className="flex min-w-0 items-center gap-2 py-1">
                             <button type="button" aria-pressed={active} onClick={() => { setSelectedId(instance.id); setNotice(""); setError(""); }}
-                              className="ring-focus flex min-w-0 flex-1 items-center gap-3 rounded-lg px-3 py-2.5 text-left hover:bg-white/5">
-                              <GameController size={19} className={active ? "shrink-0 text-accent" : "shrink-0"} />
+                              className="ring-focus flex min-w-0 flex-1 items-center gap-3 rounded-[5px] px-2 py-1.5 text-left hover:bg-control aria-pressed:bg-row">
+                              <GameController size={21} aria-hidden="true" className="shrink-0 text-ink-dim" />
                               <span className="min-w-0 flex-1">
-                                <span className="flex items-center gap-2"><span className="truncate font-semibold text-ink" title={instance.name}>{instance.name || "Unnamed instance"}</span>{inUse && <span className="shrink-0 text-[12px] text-accent">This profile</span>}</span>
-                                <span className="block truncate text-[13px]">{STORE_NAMES[instance.store]} · {instance.arch} · {instance.runtime} · {instance.build ?? "Build unknown"}</span>
+                                <span className="flex items-center gap-2"><span className="truncate text-[16px] font-bold text-ink" title={instance.name}>{instance.name || "Unnamed instance"}</span>{inUse && <span className="shrink-0 text-[13px]">This profile</span>}</span>
+                                <span className="block text-[14px]">{STORE_NAMES[instance.store]} · {instance.arch} · {instance.runtime} · {instance.build ?? "Build unknown"}</span>
                               </span>
+                              {active && <CheckCircle aria-hidden="true" size={21} className="shrink-0 text-ink" />}
                             </button>
                             <button type="button" className={REMOVE} disabled={inUse} title={inUse ? "This profile uses this source. Change its folder instead." : "Forget source"}
                               aria-label={`Remove ${instance.name} from saved games`} onClick={() => {
                                 setSourceDraft(instances.filter((candidate) => candidate.id !== instance.id));
                                 setNotice(`“${instance.name}” will be forgotten on save. No game files will be removed.`);
                                 setError("");
-                              }}><TrashSimple size={17} /></button>
+                              }}><TrashSimple size={19} aria-hidden="true" /></button>
                           </div>
                         );
                       })}
                       {!instances.length && <p className="py-4">No games saved. Add the original folder containing Among Us.exe, or run setup below.</p>}
                     </div>
                     {selected && (
-                      <div className="mt-4 space-y-3">
-                        <label className={LABEL}>
-                          <span className="flex justify-between">Instance name<span className="font-normal text-ink-faint">{selected.name.length}/{MAX_INSTANCE_NAME}</span></span>
-                          <input className={`${INPUT} mt-1 block w-full font-normal`} value={selected.name} maxLength={MAX_INSTANCE_NAME} aria-label="Instance name"
+                      <div className="mt-3 space-y-2">
+                        <label className={ROW}>
+                          <span className={LABEL}>Instance name <span className="text-[13px] font-normal text-ink-faint">{selected.name.length}/{MAX_INSTANCE_NAME}</span></span>
+                          <input className={`${INPUT} max-w-full flex-[1_1_13rem] min-[900px]:max-w-[55%]`} value={selected.name} maxLength={MAX_INSTANCE_NAME} aria-label="Instance name"
                             aria-invalid={!!selectedNameError} aria-describedby={selectedNameError ? "instance-name-error" : undefined}
                             onChange={(event) => {
                               const name = event.target.value;
@@ -452,22 +475,24 @@ function SettingsSession({
                             }} />
                         </label>
                         {selectedNameError && <p id="instance-name-error" className={ERROR}>{selectedNameError}</p>}
-                        <div><p className={LABEL}>Original folder</p><span className={PATH}>{displayPath(selected.path)}</span></div>
-                        <div className="flex flex-wrap gap-2">
-                          <button type="button" className={BUTTON} onClick={() => void inspect("refresh")}><ArrowsClockwise size={16} />Check original</button>
-                          <button type="button" className={BUTTON} onClick={() => void inspect("change")}><FolderOpen size={16} />Change folder</button>
+                        <div className={`${ROW} border-t border-line pt-3`}>
+                          <div className="min-w-0 flex-[1_1_15rem]"><p className={LABEL}>Original folder</p><span className={PATH}>{displayPath(selected.path)}</span></div>
+                          <div className="ml-auto flex flex-wrap justify-end gap-2">
+                            <button type="button" className={BUTTON} onClick={() => void inspect("refresh")}><ArrowsClockwise size={17} aria-hidden="true" />Check original</button>
+                            <button type="button" className={BUTTON} onClick={() => void inspect("change")}><FolderOpen size={17} aria-hidden="true" />Change folder</button>
+                          </div>
                         </div>
                         {selected.sourceClean === false ? <p className={WARNING}>Mod files found: {selected.sourceModArtifacts?.join(", ") || "unknown files"}. Repair this copy in the store, then check again.</p>
                           : selected.sourceFingerprint ? <details className="text-[13px]">
-                            <summary className="ring-focus w-fit cursor-pointer rounded font-medium text-accent">Recorded files and fingerprint</summary>
+                            <summary tabIndex={0} className="ring-focus w-fit cursor-pointer rounded py-1 text-[14px] font-semibold text-ink-dim">Recorded files and fingerprint</summary>
                             <p className="mt-2">{selected.sourceFileCount?.toLocaleString() ?? "Unknown"} files · {selected.sourceByteCount?.toLocaleString() ?? "Unknown"} bytes</p>
                             <span className={PATH}>{selected.sourceFingerprint}</span>
                           </details> : <p className="text-[13px]">{selected.sourceClean ? "New source record pending. Save changes to record the fingerprint." : "No fingerprint recorded. Check the original and save before building or repairing an instance."}</p>}
                         {selected.store === "msstore" && selected.writable === false && <p className="text-[13px]">This Microsoft Store folder is read-only. The isolated copy needs writable storage.</p>}
                       </div>
                     )}
-                    <div className={`${SECTION} flex flex-wrap items-center justify-between gap-3`}>
-                      <div className="min-w-[180px] flex-1"><p className={LABEL}>Setup assistant</p><p className="text-[13px]">{dirty ? "Save or discard your edits before running setup." : "Assign a game or change this profile’s mod setup."}</p></div>
+                    <div className={`${SECTION} ${ROW}`}>
+                      <div className="flex-[1_1_13rem]"><p className={LABEL}>Setup assistant</p><p>{dirty ? "Save or discard your edits before running setup." : "Assign a game or change this profile’s mod setup."}</p></div>
                       <button type="button" disabled={dirty} className={BUTTON} onClick={onRunSetup}>Run setup</button>
                     </div>
                   </>
@@ -476,48 +501,52 @@ function SettingsSession({
                     <p>Enabled personal mods join lobby profiles on this device when you apply a code. A lobby’s required version takes priority. Saving here does not install anything now.</p>
                     <div className={SECTION}>
                       <label htmlFor="personal-repo" className={LABEL}>GitHub repository or release URL</label>
-                      <div className="mt-1.5 flex gap-2">
-                        <input id="personal-repo" className={`${INPUT} flex-1`} maxLength={300} value={personalUrl} placeholder="owner/repository" spellCheck={false}
+                      <div className="mt-1.5 flex flex-wrap justify-end gap-2">
+                        <input id="personal-repo" className={`${INPUT} flex-[1_1_12rem]`} maxLength={300} value={personalUrl} placeholder="owner/repository" spellCheck={false}
                           aria-invalid={!!personalError} aria-describedby={personalError ? "personal-error" : undefined}
                           onChange={(event) => { setPersonalUrl(event.target.value); setPersonalError(""); }}
                           onKeyDown={(event) => { if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); selectPersonal(); } }} />
                         <button type="button" className={BUTTON} disabled={!personalUrl.trim()} onClick={selectPersonal}>Pick version</button>
                       </div>
                       {personalError && <p role="alert" id="personal-error" className={`${ERROR} mt-2`}>{personalError}</p>}
-                      <div className="mt-3 divide-y divide-white/10">
+                      <div className="mt-3 divide-y divide-line">
                         {personalMods.map((mod, index) => (
-                          <div key={`${mod.repo}/${mod.tag}/${mod.asset}`} className="flex items-center gap-2 py-2.5">
-                            <Toggle on={mod.enabled !== false} label={`Include ${mod.name ?? mod.repo} in lobby defaults`} disabled={!!busy}
-                              onChange={() => setPersonalDraft(personalMods.map((entry) => entry === mod ? { ...mod, enabled: mod.enabled === false } : entry))} />
-                            <div className="min-w-0 flex-1">
-                              <p className="font-medium text-ink">{mod.repo} <TrustBadge trust={trustOf(mod.repo)} compact /></p>
+                          <div key={`${mod.repo}/${mod.tag}/${mod.asset}`} className={`${ROW} py-2.5`}>
+                            <div className="min-w-0 flex-[1_1_13rem]">
+                              <p className={LABEL}>{mod.repo} <TrustBadge trust={trustOf(mod.repo)} compact /></p>
                               <span className={PATH}>{mod.asset}</span>
                             </div>
-                            <button type="button" className={`${BUTTON} max-w-[30%]`} aria-label={`Change ${mod.repo} version`} title={mod.tag}
-                              onClick={() => setPicker({ repo: mod.repo, name: mod.name ?? mod.repo, index })}>
-                              <span className="truncate font-mono text-[12px]">{mod.tag}</span><CaretDown size={13} className="shrink-0" />
-                            </button>
-                            <button type="button" aria-label={`Remove ${mod.repo} from lobby defaults`} className={REMOVE} onClick={() => setPersonalDraft(personalMods.filter((entry) => entry !== mod))}><TrashSimple size={17} /></button>
+                            <div className="ml-auto flex min-w-0 max-w-full items-center justify-end gap-2">
+                              <button type="button" className={`${BUTTON} min-w-0`} aria-label={`Change ${mod.repo} version`} title={mod.tag}
+                                onClick={() => setPicker({ repo: mod.repo, name: mod.name ?? mod.repo, index })}>
+                                <span className="max-w-32 truncate font-mono text-[13px]">{mod.tag}</span><CaretDown size={15} aria-hidden="true" className="shrink-0" />
+                              </button>
+                              <Toggle on={mod.enabled !== false} label={`Include ${mod.name ?? mod.repo} in lobby defaults`} disabled={!!busy}
+                                onChange={() => setPersonalDraft(personalMods.map((entry) => entry === mod ? { ...mod, enabled: mod.enabled === false } : entry))} />
+                              <button type="button" aria-label={`Remove ${mod.repo} from lobby defaults`} className={REMOVE} onClick={() => setPersonalDraft(personalMods.filter((entry) => entry !== mod))}><TrashSimple size={19} aria-hidden="true" /></button>
+                            </div>
                           </div>
                         ))}
-                        {!personalMods.length && <p className="text-[13px]">No personal GitHub mods.</p>}
+                        {!personalMods.length && <p className="text-[14px]">No personal GitHub mods.</p>}
                       </div>
                     </div>
                     <div className={SECTION}>
-                      <div className="flex flex-wrap items-center justify-between gap-3">
-                        <div className="min-w-[180px] flex-1"><p className={LABEL}>Local DLLs</p><p className="text-[13px]">Local files and paths never enter a shared code.</p></div>
-                        <button type="button" className={BUTTON} onClick={() => void addLocal()}><FileCode size={16} />Add local DLL</button>
+                      <div className={ROW}>
+                        <div className="flex-[1_1_13rem]"><p className={LABEL}>Local DLLs</p><p>Local files and paths never enter a shared code.</p></div>
+                        <button type="button" className={BUTTON} onClick={() => void addLocal()}><FileCode size={17} aria-hidden="true" />Add local DLL</button>
                       </div>
-                      <div className="mt-2 divide-y divide-white/10">
+                      <div className="mt-2 divide-y divide-line">
                         {localMods.map((mod) => (
-                          <div key={mod.path} className="flex items-center gap-2 py-2.5">
-                            <Toggle on={mod.enabled !== false} label={`Include ${mod.name} in lobby defaults`} disabled={!!busy}
-                              onChange={() => setLocalDraft(localMods.map((entry) => entry === mod ? { ...mod, enabled: mod.enabled === false } : entry))} />
-                            <div className="min-w-0 flex-1"><p className="font-medium text-ink">{mod.name}</p><span className={PATH}>{displayPath(mod.path)}</span></div>
-                            <button type="button" aria-label={`Remove ${mod.name} from local defaults`} className={REMOVE} onClick={() => setLocalDraft(localMods.filter((entry) => entry !== mod))}><TrashSimple size={17} /></button>
+                          <div key={mod.path} className={`${ROW} py-2.5`}>
+                            <div className="min-w-0 flex-[1_1_13rem]"><p className={LABEL}>{mod.name}</p><span className={PATH}>{displayPath(mod.path)}</span></div>
+                            <div className="ml-auto flex items-center gap-2">
+                              <Toggle on={mod.enabled !== false} label={`Include ${mod.name} in lobby defaults`} disabled={!!busy}
+                                onChange={() => setLocalDraft(localMods.map((entry) => entry === mod ? { ...entry, enabled: mod.enabled === false } : entry))} />
+                              <button type="button" aria-label={`Remove ${mod.name} from local defaults`} className={REMOVE} onClick={() => setLocalDraft(localMods.filter((entry) => entry !== mod))}><TrashSimple size={19} aria-hidden="true" /></button>
+                            </div>
                           </div>
                         ))}
-                        {!localMods.length && <p className="text-[13px]">No local DLLs.</p>}
+                        {!localMods.length && <p className="text-[14px]">No local DLLs.</p>}
                       </div>
                       <p className={`${WARNING} mt-4`}>Mods run code on your computer. Only add releases and DLLs you trust.</p>
                     </div>
@@ -525,54 +554,64 @@ function SettingsSession({
                 ) : section === "GitHub token" ? (
                   <>
                     <p>Optional for authenticated GitHub requests. Most catalog checks do not require a token.</p>
-                    <div className={`${SECTION} space-y-3`}>
-                      <p className={LABEL}>{settings.hasGithubToken ? "Token saved in your system credential store" : "No token saved"}</p>
+                    <div className={`${SECTION} ${ROW}`}>
+                      <div className="min-w-0 flex-[1_1_16rem]">
+                        <p className={LABEL}>{settings.hasGithubToken ? "Token saved in your system credential store" : "No token saved"}</p>
+                        <p>The saved value is never shown here. It stays out of lobby codes and support snapshots.</p>
+                      </div>
                       {tokenIntent === "unchanged" ? (
-                        <div className="flex flex-wrap gap-2">
+                        <div className="ml-auto flex flex-wrap justify-end gap-2">
                           <button type="button" className={BUTTON} onClick={() => setTokenIntent("set")}>{settings.hasGithubToken ? "Replace token" : "Add token"}</button>
                           {settings.hasGithubToken && <button type="button" className={BUTTON} onClick={() => setTokenIntent("clear")}>Clear token</button>}
                         </div>
                       ) : (
                         <>
-                          {tokenIntent === "clear" ? <p className={WARNING}>Saving will remove the token from this device.</p> : (
-                            <label className={LABEL}>{settings.hasGithubToken ? "Replacement GitHub token" : "New GitHub token"}
+                          {tokenIntent === "clear" ? <p className={`${WARNING} w-full`}>Saving will remove the token from this device.</p> : (
+                            <label className={`${LABEL} w-full`}>{settings.hasGithubToken ? "Replacement GitHub token" : "New GitHub token"}
                               <input ref={tokenInput} className={`${INPUT} mt-2 block w-full font-mono`} value={token} maxLength={512} type="password" spellCheck={false} autoComplete="new-password" autoCapitalize="none"
                                 onChange={(event) => { setToken(event.target.value); setError(""); }} />
                             </label>
                           )}
-                          <button type="button" className={BUTTON} onClick={() => { setToken(""); setTokenIntent("unchanged"); setError(""); }}>
+                          <button type="button" className={`${BUTTON} ml-auto`} onClick={() => { setToken(""); setTokenIntent("unchanged"); setError(""); }}>
                             {settings.hasGithubToken ? "Keep stored token" : "Cancel token entry"}
                           </button>
                         </>
                       )}
-                      <p className="text-[13px]">The saved value is never shown here. It stays out of lobby codes and support snapshots.</p>
                     </div>
                   </>
                 ) : section === "Storage" ? (
                   <>
                     <p>Isolated games and source records use this folder. Moving storage also moves the download cache. Profiles and settings stay in app data.</p>
-                    <div className={`${SECTION} space-y-3`}>
-                      <div><p className={LABEL}>Active folder</p><span className={PATH}>{displayPath(settings.activeStoragePath)}</span></div>
-                      {settings.storagePath && <div><p className={LABEL}>Default location</p><span className={PATH}>{displayPath(settings.defaultStoragePath)}</span></div>}
-                      {settings.storageWarning && <p role="alert" className={WARNING}>{actionableError(settings.storageWarning)}</p>}
-                      <button type="button" className={BUTTON} disabled={sourcesChanged} onClick={() => setMoveOpen(true)}><HardDrives size={16} />Change location</button>
-                      <p className="text-[13px]">{sourcesChanged ? "Save or discard game source edits before moving storage." : "Review the destination first. Moving storage takes effect separately from Save changes."}</p>
+                    <div className={`${SECTION} ${ROW}`}>
+                      <div className="min-w-0 flex-[1_1_16rem]">
+                        <p className={LABEL}>Active folder</p>
+                        <span className={PATH}>{displayPath(settings.activeStoragePath)}</span>
+                      </div>
+                      <button type="button" className={BUTTON} disabled={sourcesChanged} onClick={() => setMoveOpen(true)}><HardDrives size={18} aria-hidden="true" />Change location</button>
+                      {settings.storageWarning && <p role="alert" className={`${WARNING} w-full`}>{actionableError(settings.storageWarning)}</p>}
+                      <p className="w-full text-[14px]">{sourcesChanged ? "Save or discard game source edits before moving storage." : "Review the destination first. Moving storage takes effect separately from Save changes."}</p>
                     </div>
+                    {settings.storagePath && <div className={SECTION}><p className={LABEL}>Default location</p><span className={PATH}>{displayPath(settings.defaultStoragePath)}</span></div>}
                   </>
                 ) : section === "BepInEx" ? (
                   !assigned ? <p>No game assigned to this profile. Run setup under Game sources first.</p> : (
                     <>
-                      <p>{assigned.name} · {assigned.arch} · {assigned.runtime}<span className={PATH}>{displayPath(assigned.path)}</span></p>
+                      <p className="text-ink-dim">{assigned.name} · {assigned.arch} · {assigned.runtime}<span className={PATH}>{displayPath(assigned.path)}</span></p>
                       {sourcesChanged ? <p className={`${WARNING} mt-4`}>Save or discard game source changes before checking or reinstalling the loader.</p> : (
                         <>
                           <LoaderDetails key={assigned.path} instance={assigned} profileId={profileId} />
                           <div className={SECTION}>
                             {profileUsesTou ? <p>Town of Us controls this profile’s BepInEx and UnityDoorstop. Change or reinstall the Town of Us release in the profile.</p> : (
                               <>
-                                <button type="button" className={BUTTON} onClick={() => setConfirmation("loader")}><ArrowsClockwise size={16} />Reinstall BepInEx be.753</button>
-                                <details className="mt-3 text-[13px]">
-                                  <summary className="ring-focus w-fit cursor-pointer rounded text-accent">Advanced</summary>
-                                  <button type="button" className={`${BUTTON} mt-2`} onClick={() => setConfirmation("experimental")}>Install latest experimental build</button>
+                                <div className={ROW}>
+                                  <p className={LABEL}>Profile loader</p>
+                                  <button type="button" className={BUTTON} onClick={() => requestConfirmation("loader")}><ArrowsClockwise size={18} aria-hidden="true" />Reinstall BepInEx be.753</button>
+                                </div>
+                                <details className={SECTION}>
+                                  <summary tabIndex={0} className="ring-focus w-fit cursor-pointer rounded py-1 font-semibold text-ink">Advanced</summary>
+                                  <div className="flex justify-end">
+                                    <button type="button" className={BUTTON} onClick={() => requestConfirmation("experimental")}>Install latest experimental build</button>
+                                  </div>
                                 </details>
                               </>
                             )}
@@ -584,38 +623,45 @@ function SettingsSession({
                 ) : (
                   <>
                     <p>Keep troubleshooting files on this device. Nothing here sends a report. Check each file before sharing it.</p>
-                    <div className={`${SECTION} space-y-3`}>
-                      <div className="flex items-center justify-between gap-3">
-                        <p className={LABEL}>Diagnostic logging · {logging ? "On" : "Off"}</p>
-                        <Toggle on={logging} onChange={() => setLoggingDraft(!logging)} disabled={!!busy} label="Diagnostic logging" />
+                    <div className={`${SECTION} ${ROW}`}>
+                      <div className="flex-[1_1_15rem]">
+                        <p className={LABEL}>Diagnostic logging</p>
+                        <p>Enable logging, save, then reproduce the problem. The app records command and launch events. Changing this switch resets the current app log on save.</p>
                       </div>
-                      <p>Enable logging, save, then reproduce the problem. The app records command and launch events. Changing this switch resets the current app log on save.</p>
-                      <p className="text-[13px]">Opening the folder refreshes the support snapshot. It excludes raw game logs. Review the folder for older files before sharing.</p>
-                      <button type="button" className={BUTTON} disabled={loggingChanged} onClick={() => void run("Opening support folder…", onOpenSupportLogs)}><FolderOpen size={17} />Open logs</button>
-                      {loggingChanged && <p className="text-[13px]">Save or discard the logging change first.</p>}
+                      <Toggle on={logging} onChange={() => setLoggingDraft(!logging)} disabled={!!busy} label="Diagnostic logging" />
                     </div>
-                    <div className={`${SECTION} space-y-3`}>
-                      <p className={LABEL}>BepInEx error log</p>
-                      <p className={WARNING}>This copies the active profile’s game log. Known credentials and paths are filtered, but mods can log other private details. Review the file before sharing.</p>
-                      <button type="button" className={BUTTON} disabled={!assigned} onClick={() => setConfirmation("export")}><FileArrowDown size={17} />Save error log</button>
-                      {!assigned && <p className="text-[13px]">Assign a game and launch this profile to create its log.</p>}
+                    <div className={`${SECTION} ${ROW}`}>
+                      <div className="flex-[1_1_15rem]">
+                        <p className={LABEL}>Support folder</p>
+                        <p>Opening the folder refreshes the support snapshot. It excludes raw game logs. Review the folder for older files before sharing.</p>
+                        {loggingChanged && <p className="mt-1 text-warning">Save or discard the logging change first.</p>}
+                      </div>
+                      <button type="button" className={BUTTON} disabled={loggingChanged} onClick={() => void run("Opening support folder…", onOpenSupportLogs)}><FolderOpen size={18} aria-hidden="true" />Open logs</button>
+                    </div>
+                    <div className={`${SECTION} ${ROW}`}>
+                      <div className="flex-[1_1_15rem]">
+                        <p className={LABEL}>BepInEx error log</p>
+                        <p className="mt-1 text-[14px] text-warning">This copies the active profile’s game log. Known credentials and paths are filtered, but mods can log other private details. Review the file before sharing.</p>
+                        {!assigned && <p className="mt-1">Assign a game and launch this profile to create its log.</p>}
+                      </div>
+                      <button type="button" className={BUTTON} disabled={!assigned} onClick={() => requestConfirmation("export")}><FileArrowDown size={18} aria-hidden="true" />Save error log</button>
                     </div>
                   </>
                 )}
               </fieldset>
             </div>
           </div>
-          <footer className="shrink-0 border-t border-white/10 px-5 py-3.5">
+          <footer className="mx-6 shrink-0 border-t border-line py-3.5 max-[600px]:mx-4">
             {error && <p role="alert" className={`scroll-region mb-3 max-h-[14dvh] overflow-y-auto ${ERROR}`}>{error}</p>}
             <div className="flex flex-wrap items-center justify-end gap-2">
-              <p role="status" className="mr-auto flex min-w-0 flex-1 items-center gap-2 text-[13px] text-ink-muted [overflow-wrap:anywhere]">
-                {!busy && notice && !confirmation && <CheckCircle size={17} weight="fill" className="shrink-0 text-crew-mint" />}
+              <p role="status" className="mr-auto flex min-w-0 flex-[1_1_11rem] items-center gap-2 text-[14px] text-ink-muted [overflow-wrap:anywhere] empty:hidden">
+                {!busy && notice && !confirmation && <CheckCircle size={18} aria-hidden="true" className="shrink-0 text-ink" />}
                 {busy || (!confirmation && (notice || (dirty ? "Unsaved changes" : "No unsaved changes")))}
               </p>
               {confirmation ? (
                 <>
                   <button type="button" className={BUTTON} disabled={!!busy} onClick={close}>{confirmation === "discard" ? "Keep editing" : "Back"}</button>
-                  {confirmation === "discard" ? <button type="button" className={`${BUTTON} text-[#ffb4b4]`} onClick={onClose}>Discard changes</button>
+                  {confirmation === "discard" ? <button type="button" className={BUTTON} onClick={onClose}><span className="text-danger">Discard changes</span></button>
                     : confirmation === "save" ? <button type="button" className={PRIMARY} disabled={!!busy || !dirty} onClick={() => void save()}>Save changes</button>
                     : confirmation === "export" ? <button type="button" className={PRIMARY} disabled={!!busy} onClick={() => void run("Saving error log…", async () => { await onSaveErrorLog(); setConfirmation(null); })}>Choose destination</button>
                     : <button type="button" className={PRIMARY} disabled={!!busy || !assigned || sourcesChanged || profileUsesTou} onClick={() => void reinstall()}>Reinstall now</button>}

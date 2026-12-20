@@ -29,10 +29,10 @@ type LobbySessionProps = Omit<LobbyCodeModalProps, "open">;
 type Submission = { code: string };
 type Decoded = { submission: Submission; installed: [string, string][] } & ({ preview: Preview } | { error: string });
 
-const secondaryButton = "ring-focus glass inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 font-medium disabled:cursor-not-allowed disabled:opacity-50";
-const primaryButton = "ring-focus accent-grad inline-flex items-center justify-center gap-2 rounded-lg px-4 py-2 font-semibold text-[#0d0820] disabled:cursor-not-allowed disabled:opacity-50";
-const closeButton = "ring-focus -mr-1 grid size-9 shrink-0 place-items-center rounded-lg text-ink-muted hover:bg-white/10 hover:text-ink";
-const dialog = "glass-strong flex max-h-[calc(100dvh-2.5rem)] max-w-full min-w-0 flex-col rounded-2xl text-[14px] text-ink";
+const secondaryButton = "ring-focus control inline-flex min-h-9 items-center justify-center gap-2 px-4 py-2 font-medium disabled:cursor-not-allowed disabled:opacity-45";
+const primaryButton = "ring-focus primary inline-flex min-h-9 items-center justify-center gap-2 px-4 py-2 font-bold disabled:cursor-not-allowed disabled:opacity-45";
+const closeButton = "ring-focus grid size-9 shrink-0 place-items-center rounded-md text-ink-dim hover:bg-control hover:text-ink";
+const dialog = "panel flex max-h-[calc(100dvh-2rem)] min-w-0 max-w-full flex-col overflow-y-auto text-[15px] wrap-anywhere";
 
 export function LobbyCodeModal({ open, ...props }: LobbyCodeModalProps) {
   return open ? <LobbySession key={props.initialCode} {...props} /> : null;
@@ -112,7 +112,7 @@ function CodeEntry({ value, onChange, error, checking, onReview, onClose }: {
   }, [error]);
 
   return (
-    <div className="fixed inset-0 z-50 grid place-items-center bg-black/60 p-5" onClick={(event) => event.target === event.currentTarget && onClose()}>
+    <div className="fixed inset-0 z-50 grid grid-cols-1 place-items-center bg-black/60 p-4" onClick={(event) => event.target === event.currentTarget && onClose()}>
       <motion.div
         ref={modalRef}
         role="dialog"
@@ -121,17 +121,17 @@ function CodeEntry({ value, onChange, error, checking, onReview, onClose }: {
         tabIndex={-1}
         initial={reduce ? false : { opacity: 0, y: 6 }}
         animate={{ opacity: 1, y: 0 }}
-        transition={{ duration: 0.14 }}
-        className={`${dialog} w-[552px]`}
+        transition={{ duration: 0.18 }}
+        className={`${dialog} w-[600px]`}
       >
-        <header className="flex shrink-0 items-center gap-3 px-6 pt-5">
-          <LinkSimple size={23} weight="bold" className="text-accent" aria-hidden="true" />
-          <h2 id="lobby-title" className="flex-1 text-[22px] font-semibold">Join a lobby</h2>
-          <button type="button" onClick={onClose} aria-label="Close lobby code dialog" className={closeButton}><X size={18} weight="bold" /></button>
+        <header className="mx-5 flex shrink-0 items-center gap-3 border-b border-line py-4">
+          <LinkSimple size={24} className="shrink-0" aria-hidden="true" />
+          <h2 id="lobby-title" className="flex-1 text-[23px] leading-tight font-bold">Join a lobby</h2>
+          <button type="button" onClick={onClose} aria-label="Close lobby code dialog" className={closeButton}><X size={22} aria-hidden="true" /></button>
         </header>
-        <div className="scroll-region min-h-0 overflow-y-auto px-6 pt-3 pb-5">
-          <label htmlFor="lobby-code" className="block text-[13px] font-semibold">Lobby code or link</label>
-          <p id="lobby-hint" className="mt-1 text-[13px] text-ink-muted">Paste what your host sent. You can review every mod before installing.</p>
+        <div className="scroll-region min-h-0 overflow-y-auto p-5 [@media(max-height:440px)]:shrink-0">
+          <label htmlFor="lobby-code" className="block text-lg leading-tight font-bold">Lobby code or link</label>
+          <p id="lobby-hint" className="mt-1 text-ink-dim">Paste what your host sent. You can review every mod before installing.</p>
           <textarea
             id="lobby-code"
             ref={inputRef}
@@ -151,11 +151,11 @@ function CodeEntry({ value, onChange, error, checking, onReview, onClose }: {
             placeholder="PERFECT-…"
             aria-invalid={!!error}
             aria-describedby={error ? "lobby-hint lobby-error" : "lobby-hint"}
-            className="ring-focus scroll-region mt-3 block w-full resize-none rounded-lg border border-white/15 bg-black/20 p-3 font-mono text-[13px] leading-5 break-all text-ink placeholder:text-ink-faint aria-invalid:border-[#ffacae]"
+            className="ring-focus control scroll-region mt-4 block w-full resize-none border border-transparent p-3 font-mono text-sm leading-5 break-all placeholder:text-ink-muted aria-invalid:border-danger"
           />
-          {error && <p id="lobby-error" role="alert" className="mt-2 text-[13px] wrap-anywhere text-[#ffacae]">{error}</p>}
+          {error && <p id="lobby-error" role="alert" className="mt-3 text-sm text-danger">{error}</p>}
         </div>
-        <footer className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-white/10 px-6 py-4">
+        <footer className="mx-5 flex shrink-0 flex-wrap justify-end gap-2 border-t border-line py-4">
           <button type="button" onClick={onClose} className={secondaryButton}>Cancel</button>
           <button type="button" onClick={onReview} disabled={!value.trim() || checking} className={primaryButton}>
             <span role="status">{checking ? "Reading code…" : error ? "Try again" : "Review lobby"}</span>
@@ -247,7 +247,7 @@ function LobbyReview({ code, preview, target, profile, personalMods, personalLoc
   };
 
   return (
-    <div className="fixed inset-0 z-50 grid place-items-center bg-black/60 p-5" onClick={(event) => event.target === event.currentTarget && !confirming && onClose()}>
+    <div className="fixed inset-0 z-50 grid grid-cols-1 place-items-center bg-black/60 p-4" onClick={(event) => event.target === event.currentTarget && !confirming && onClose()}>
       <motion.div
         ref={modalRef}
         role="dialog"
@@ -257,67 +257,70 @@ function LobbyReview({ code, preview, target, profile, personalMods, personalLoc
         tabIndex={-1}
         initial={reduce ? false : { opacity: 0, y: 6 }}
         animate={{ opacity: 1, y: 0 }}
-        transition={{ duration: 0.14 }}
-        className={`${dialog} w-[800px]`}
+        transition={{ duration: 0.18 }}
+        className={`${dialog} w-[840px]`}
       >
-        <header className="shrink-0 border-b border-white/10 px-6 py-4">
-          <div className="flex items-center gap-3">
-            <ProfileMark color="#ffd23f" size={36} />
-            <div className="min-w-0 flex-1">
-              <p className="truncate text-[13px] font-medium text-ink-muted" title={target}>Lobby profile{target && ` · ${target}`}</p>
-              <h2 id="lobby-review-title" className="truncate text-[22px] leading-tight font-semibold" title={preview.name}><span className="sr-only">Review lobby: </span><bdi>{preview.name}</bdi></h2>
-            </div>
-            <button type="button" onClick={onClose} aria-label="Close lobby review" className={closeButton}><X size={18} weight="bold" /></button>
-          </div>
-          <p id="lobby-impact" className="mt-3 text-[13px] leading-5 text-ink-muted">Creates a separate profile or updates the previous import of this code for this game. Your original game and other profiles stay unchanged.</p>
+        <header className="mx-5 flex shrink-0 items-center gap-3 border-b border-line py-4">
+          <ProfileMark color="#ffd23f" size={36} />
+          <h2 id="lobby-review-title" className="min-w-0 flex-1 text-[23px] leading-tight font-bold">Review lobby: <bdi>{preview.name}</bdi></h2>
+          <button type="button" onClick={onClose} aria-label="Close lobby review" className={closeButton}><X size={22} aria-hidden="true" /></button>
         </header>
-        <div data-autofocus tabIndex={0} role="region" aria-label="Compare lobby files" className="ring-focus scroll-region min-h-0 overflow-y-auto px-6 pb-4 focus-visible:-outline-offset-2">
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-4 pb-2">
-            <h3 className="font-semibold">Shared mods <span className="ml-1 font-mono text-[13px] text-ink-muted">{shared.length}</span></h3>
-            <span className="text-[13px] text-ink-muted">{maps.length} LevelImposter map{maps.length === 1 ? "" : "s"}</span>
+        <div data-autofocus tabIndex={0} role="region" aria-label="Compare lobby files" className="ring-focus scroll-region min-h-24 overflow-y-auto px-5 focus-visible:-outline-offset-2 [@media(max-height:440px)]:shrink-0">
+          <div className="space-y-2 border-b border-line py-4">
+            {target && <p className="flex flex-wrap justify-between gap-x-4 gap-y-1"><strong>Lobby profile</strong><bdi className="text-ink-dim">{target}</bdi></p>}
+            <p id="lobby-impact" className="text-sm text-ink-dim">Creates a separate profile or updates the previous import of this code for this game. Your original game and other profiles stay unchanged.</p>
+            {skipPersonalBundle && <p className="text-sm text-warning">Your personal Town of Us bundle is skipped for this lobby so the host’s exact DLL versions are used.</p>}
+            {preview.warnings.map((warning) => <p key={warning} className="text-sm text-warning">{warning}</p>)}
           </div>
-          {skipPersonalBundle && <p className="mb-3 text-[13px] text-[#ffd9a8]">Your personal Town of Us bundle is skipped for this lobby so the host’s exact DLL versions are used.</p>}
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-4 pb-2">
+            <h3 className="text-lg leading-tight font-bold">Shared mods <span className="ml-1 text-base font-normal text-ink-muted">{shared.length}</span></h3>
+            <span className="text-sm text-ink-dim">{maps.length} LevelImposter map{maps.length === 1 ? "" : "s"}</span>
+          </div>
           {shared.length || additions.length ? (
-            <div className="grid grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)_18px_minmax(0,1fr)] items-center gap-3 border-y border-white/10 py-2 text-[12px] font-medium text-ink-muted">
-              <span>Mod and GitHub source</span>
-              <span className="truncate" title={profile.name}>Current: <bdi>{profile.name}</bdi></span>
-              <ArrowRight size={14} aria-hidden="true" />
-              <span className="text-accent">Lobby version and file</span>
+            <div className="grid items-center gap-3 border-b border-line pb-2 text-sm text-ink-muted sm:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_18px_minmax(0,1fr)]">
+              <span className="max-sm:hidden">Mod and GitHub source</span>
+              <span>Current: <bdi>{profile.name}</bdi></span>
+              <ArrowRight size={16} aria-hidden="true" className="max-sm:hidden" />
+              <span className="text-ink-dim max-sm:hidden">Lobby version and file</span>
             </div>
           ) : null}
           {shared.length ? (
-            <ul className="divide-y divide-white/10" aria-label="Shared mods">
+            <ul className="divide-y divide-line" aria-label="Shared mods">
               {shared.map((mod) => <ModRow key={mod.repo ?? mod.name} mod={mod} current={currentMods.get((mod.repo ?? mod.name).toLowerCase())} />)}
             </ul>
-          ) : <p className="py-2 text-[13px] text-ink-muted">This code does not request any mods.</p>}
+          ) : <p className="pb-4 text-ink-muted">This code does not request any mods.</p>}
           {additions.length > 0 && (
-            <section className="mt-2 border-t border-white/10 pt-3">
-              <h3 className="font-semibold">Your additions <span className="ml-1 font-mono text-[13px] text-ink-muted">{additions.length}</span></h3>
-              <p className="mt-0.5 text-[13px] text-ink-muted">From your lobby defaults in Settings. These mods are not shared.</p>
-              <ul className="mt-1 divide-y divide-white/10" aria-label="Personal additions">
+            <section className="border-t border-line pt-4">
+              <h3 className="text-lg leading-tight font-bold">Your additions <span className="ml-1 text-base font-normal text-ink-muted">{additions.length}</span></h3>
+              <p className="mt-1 text-sm text-ink-dim">From your lobby defaults in Settings. These mods are not shared.</p>
+              <ul className="divide-y divide-line" aria-label="Personal additions">
                 {additions.map((mod) => <ModRow key={mod.path ?? mod.repo} mod={mod} current={mod.repo ? currentMods.get(mod.repo.toLowerCase()) : undefined} />)}
               </ul>
             </section>
           )}
           {maps.length > 0 && (
-            <details className="mt-2 border-t border-white/10 pt-3">
-              <summary className="ring-focus cursor-pointer rounded text-[13px] font-medium hover:text-accent">
-                <MapTrifold size={16} className="mx-1.5 inline" aria-hidden="true" />From LevelImposter · {maps.length} map ID{maps.length === 1 ? "" : "s"}
+            <details className="border-t border-line py-1">
+              <summary tabIndex={0} className="ring-focus cursor-pointer rounded-md py-2 font-semibold text-ink-dim hover:text-ink">
+                <MapTrifold size={18} className="mx-1.5 inline" aria-hidden="true" />From LevelImposter · {maps.length} map ID{maps.length === 1 ? "" : "s"}
               </summary>
-              <p className="mt-2 font-mono text-[12px] leading-5 wrap-anywhere whitespace-pre-wrap text-ink-muted">{maps.join("\n")}</p>
+              <p className="pb-3 font-mono text-[13px] leading-5 whitespace-pre-wrap text-ink-muted">{maps.join("\n")}</p>
             </details>
           )}
-          <p className="mt-3 truncate font-mono text-[12px] text-ink-faint" title={code}>{code}</p>
+          <details className="border-t border-line py-1">
+            <summary tabIndex={0} className="ring-focus cursor-pointer rounded-md py-2 font-semibold text-ink-dim hover:text-ink">Lobby code</summary>
+            <p className="select-all pb-3 font-mono text-[13px] break-all text-ink-muted">{code}</p>
+          </details>
         </div>
-        <footer className="shrink-0 border-t border-white/10 px-6 py-4">
-          {preview.warnings.map((warning) => <p key={warning} className="mb-2 text-[13px] text-[#ffd9a8]">{warning}</p>)}
-          {blocked ? <p role="status" className="mb-3 text-[13px] text-[#ffd9a8]">{blocked}</p> : flagged.length > 0 && (
-            <p className="mb-3 flex items-center gap-2 text-[13px] text-[#ffd9a8]"><Warning size={17} weight="fill" aria-hidden="true" />{flagged.length} unverified mod{flagged.length === 1 ? " needs" : "s need"} your approval before installation.</p>
+        <footer className="mx-5 shrink-0 border-t border-line py-4">
+          {blocked ? <p role="status" className="mb-3 text-sm text-warning">{blocked}</p> : flagged.length > 0 && (
+            <p className="mb-3 flex items-center gap-2 text-sm text-warning"><Warning size={18} className="shrink-0" aria-hidden="true" />{flagged.length} unverified mod{flagged.length === 1 ? " needs" : "s need"} your approval before installation.</p>
           )}
-          <div className="flex flex-wrap items-center justify-end gap-2">
-            <button type="button" onClick={onBack} className="ring-focus mr-auto inline-flex items-center gap-1.5 rounded-lg py-2 pr-3 text-ink-muted hover:text-ink"><ArrowLeft size={16} weight="bold" />Edit code</button>
-            <button type="button" disabled={!!blocked} onClick={() => apply(false)} className={secondaryButton}>Apply only</button>
-            <button type="button" disabled={!!blocked} onClick={() => apply(true)} className={primaryButton}><Play size={15} weight="fill" />Apply &amp; launch</button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button type="button" onClick={onBack} className="ring-focus mr-auto inline-flex min-h-9 items-center gap-2 rounded-md px-2 py-2 font-medium text-ink-dim hover:bg-control hover:text-ink"><ArrowLeft size={17} aria-hidden="true" />Edit code</button>
+            <div className="ml-auto flex flex-wrap justify-end gap-2">
+              <button type="button" disabled={!!blocked} onClick={() => apply(false)} className={secondaryButton}>Apply only</button>
+              <button type="button" disabled={!!blocked} onClick={() => apply(true)} className={primaryButton}><Play size={16} weight="fill" aria-hidden="true" />Apply &amp; launch</button>
+            </div>
           </div>
         </footer>
       </motion.div>
@@ -331,38 +334,39 @@ function ModRow({ mod, current }: { mod: LobbyMod; current?: ProfileMod }) {
   const differentFile = !!(current?.asset && mod.asset && current.asset !== mod.asset);
   const bundle = mod.repo && isTou(mod.repo) && mod.version ? touBundleFiles(mod.version) : null;
   return (
-    <li className="grid grid-cols-[minmax(0,1.1fr)_minmax(0,1fr)_18px_minmax(0,1fr)] items-start gap-x-3 gap-y-1.5 py-3 wrap-anywhere">
-      <div className="min-w-0">
-        <p className="font-semibold"><bdi>{mod.name}</bdi></p>
-        {mod.repo && <p className="mt-0.5 font-mono text-[12px] text-ink-muted"><span className="sr-only">GitHub: </span><bdi>{mod.repo}</bdi></p>}
-        <div className="mt-1.5 flex flex-wrap items-center gap-1.5">
+    <li className="grid grid-cols-[minmax(0,1fr)_18px_minmax(0,1fr)] items-start gap-3 py-4 sm:grid-cols-[minmax(0,1.2fr)_minmax(0,1fr)_18px_minmax(0,1fr)]">
+      <div className="min-w-0 max-sm:col-span-full">
+        <p className="text-base leading-tight font-bold"><bdi>{mod.name}</bdi></p>
+        {mod.repo && <p className="mt-1 font-mono text-[13px] text-ink-muted"><span className="sr-only">GitHub: </span><bdi>{mod.repo}</bdi></p>}
+        <div className="mt-1 flex flex-wrap items-center gap-2">
           <TrustBadge trust={mod.trust} />
           {mod.tag && <Pill tag={mod.tag} />}
         </div>
       </div>
-      <div className="text-[13px] text-ink-muted">
-        <span className="sr-only">Current profile: </span>
+      <div className="text-sm text-ink-muted">
+        <span className="mb-1 block text-[13px] sm:sr-only">Current profile: </span>
         {mod.path ? "Local file" : version ? (
           <>
             <p className="font-mono"><bdi>{version}</bdi>{current?.enabled === false && <span className="ml-1 font-sans">(off)</span>}</p>
-            <p className="mt-1 font-mono text-[12px]"><bdi>{current?.asset || (current?.source === "file" ? current.file : null) || "File not recorded"}</bdi></p>
+            <p className="mt-1 font-mono text-[13px]"><bdi>{current?.asset || current?.file || "File not recorded"}</bdi></p>
+            {current?.asset && current.file && current.file !== current.asset && <p className="mt-1 text-[13px]">DLL: <bdi className="font-mono">{current.file}</bdi></p>}
           </>
         ) : "Not installed"}
       </div>
-      <ArrowRight size={16} weight="bold" className="mt-0.5 text-ink-faint" aria-hidden="true" />
-      <div className="text-[13px]">
-        <span className="sr-only">Lobby: </span>
+      <ArrowRight size={18} className="mt-0.5 text-ink-muted" aria-hidden="true" />
+      <div className="text-sm">
+        <span className="mb-1 block text-[13px] text-ink-dim sm:sr-only">Lobby: </span>
         {mod.path ? (
-          <p className="font-mono text-[12px]"><bdi>{displayPath(mod.path)}</bdi></p>
+          <p className="font-mono text-[13px]"><bdi>{displayPath(mod.path)}</bdi></p>
         ) : (
           <>
-            <p className="font-mono font-semibold text-accent"><bdi>{mod.version}</bdi></p>
-            <p className="mt-1 font-mono text-[12px]"><bdi>{mod.asset || "No file pinned"}</bdi></p>
-            {version && version === mod.version && differentFile && <p className="mt-1 text-[12px] font-medium text-[#ffd9a8]">Same version, different file</p>}
+            <p className="font-mono font-bold"><bdi>{mod.version}</bdi></p>
+            <p className="mt-1 font-mono text-[13px]"><bdi>{mod.asset || "No file pinned"}</bdi></p>
+            {version && version === mod.version && differentFile && <p className="mt-1 text-[13px] font-medium text-warning">Same version, different file</p>}
           </>
         )}
       </div>
-      {bundle && <p className="col-span-full text-[12px] text-ink-muted">Included in this release: {bundle.join(", ")}</p>}
+      {bundle && <p className="col-span-full text-sm text-ink-dim">Included in this release: {bundle.join(", ")}</p>}
     </li>
   );
 }
@@ -380,32 +384,39 @@ function ApprovalDialog({ mods, warnings, launch, name, target, onCancel, onConf
   const [acknowledged, setAcknowledged] = useState(false);
   useModalFocus(true, ref, onCancel);
   return (
-    <div className="absolute inset-0 z-10 grid place-items-center bg-black/70 p-5" onClick={(event) => event.target === event.currentTarget && onCancel()}>
-      <div ref={ref} role="alertdialog" aria-modal="true" aria-labelledby="lobby-warning-title" aria-describedby="lobby-warning-body" tabIndex={-1} className={`${dialog} w-[584px]`}>
-        <header className="flex shrink-0 items-center gap-2.5 border-b border-white/10 px-6 py-4">
-          <Warning size={22} weight="fill" className="shrink-0 text-[#ffd9a8]" aria-hidden="true" />
-          <h2 id="lobby-warning-title" className="text-[20px] font-semibold">Review installation risks</h2>
+    <div className="absolute inset-0 z-10 grid grid-cols-1 place-items-center bg-black/60 p-4" onClick={(event) => event.target === event.currentTarget && onCancel()}>
+      <div ref={ref} role="alertdialog" aria-modal="true" aria-labelledby="lobby-warning-title" aria-describedby="lobby-warning-body" tabIndex={-1} className={`${dialog} w-[660px]`}>
+        <header className="mx-5 flex shrink-0 items-center gap-3 border-b border-line py-5">
+          <Warning size={24} className="shrink-0 text-warning" aria-hidden="true" />
+          <h2 id="lobby-warning-title" className="text-[23px] leading-tight font-bold">Review installation risks</h2>
         </header>
-        <div className="scroll-region min-h-0 overflow-y-auto px-6 py-4 wrap-anywhere">
-          <p className="font-medium text-accent"><bdi>{name}</bdi> · {target}</p>
-          <p id="lobby-warning-body" className="mt-2 leading-5 text-ink-muted">These files can run code on your computer when the game starts. Only install them if you trust each source and file.</p>
-          {warnings.map((warning) => <p key={warning} className="mt-3 text-[#ffd9a8]">{warning} Applying keeps the host’s exact versions.</p>)}
-          <ul className="my-3 divide-y divide-white/10 border-y border-white/10">
-            {mods.map((mod) => (
-              <li key={mod.path ?? mod.repo ?? mod.name} className="py-2.5">
-                <p className="text-[12px] font-medium text-[#ffd9a8]">{mod.source === "local" ? "Personal DLL · This device" : mod.source === "personal" ? "Personal mod · GitHub" : "Shared mod · GitHub"}</p>
-                <p className="mt-0.5 font-semibold"><bdi>{mod.repo ?? mod.name}</bdi>{mod.version && <bdi className="ml-2 font-mono text-[13px] text-accent">{mod.version}</bdi>}</p>
-                <p className="mt-0.5 font-mono text-[12px] text-ink-muted"><bdi>{mod.path ? displayPath(mod.path) : mod.asset || "No file pinned. A release file will be selected at install."}</bdi></p>
-              </li>
-            ))}
-          </ul>
-          <label className="flex cursor-pointer items-start gap-2.5 py-1 font-medium">
-            <input type="checkbox" className="ring-focus mt-0.5 size-4 shrink-0 accent-accent" checked={acknowledged} onChange={(event) => setAcknowledged(event.target.checked)} />
+        <div data-autofocus tabIndex={0} role="region" aria-label="Installation risks" className="ring-focus scroll-region min-h-0 overflow-y-auto px-5 focus-visible:-outline-offset-2 [@media(max-height:440px)]:shrink-0">
+          <div className="space-y-2 py-4">
+            <p className="flex flex-wrap justify-between gap-x-4 gap-y-1"><strong><bdi>{name}</bdi></strong><bdi className="text-ink-dim">{target}</bdi></p>
+            <p id="lobby-warning-body" className="text-ink-dim">These files can run code on your computer when the game starts. Only install them if you trust each source and file.</p>
+            {warnings.map((warning) => <p key={warning} className="text-warning">{warning} Applying keeps the host’s exact versions.</p>)}
+          </div>
+          {mods.length > 0 && (
+            <ul className="divide-y divide-line border-t border-line">
+              {mods.map((mod) => (
+                <li key={mod.path ?? mod.repo ?? mod.name} className="space-y-1 py-3">
+                  <p className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
+                    <strong className="text-base"><bdi>{mod.repo ?? mod.name}</bdi></strong>
+                    {mod.version && <bdi className="font-mono text-sm">{mod.version}</bdi>}
+                  </p>
+                  <p className="font-mono text-[13px] text-ink-dim"><bdi>{mod.path ? displayPath(mod.path) : mod.asset || "No file pinned. A release file will be selected at install."}</bdi></p>
+                  <p className="text-sm text-warning">{mod.source === "local" ? "Personal DLL · This device" : mod.source === "personal" ? "Personal mod · GitHub" : "Shared mod · GitHub"}</p>
+                </li>
+              ))}
+            </ul>
+          )}
+          <label className="flex cursor-pointer items-center justify-between gap-4 border-t border-line py-4 font-semibold">
             I trust these files and accept the listed risks.
+            <input type="checkbox" className="ring-focus size-5 shrink-0 accent-accent" checked={acknowledged} onChange={(event) => setAcknowledged(event.target.checked)} />
           </label>
         </div>
-        <footer className="flex shrink-0 flex-wrap justify-end gap-2 border-t border-white/10 px-6 py-4">
-          <button data-autofocus type="button" onClick={onCancel} className={secondaryButton}>Cancel</button>
+        <footer className="mx-5 flex shrink-0 flex-wrap justify-end gap-2 border-t border-line py-4">
+          <button type="button" onClick={onCancel} className={secondaryButton}>Cancel</button>
           <button type="button" onClick={onConfirm} disabled={!acknowledged} className={primaryButton}>{launch ? "Install & launch" : "Install mods"}</button>
         </footer>
       </div>

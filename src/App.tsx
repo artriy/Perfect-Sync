@@ -655,13 +655,13 @@ export function App() {
         <TopBar />
         <main className="grid flex-1 place-items-center p-6">
           {!loaded ? <p role="status">Opening your profiles…</p> : (
-            <section className="glass-strong max-w-lg rounded-2xl p-6">
+            <section className="panel max-w-lg p-6">
               <h1 className="text-xl font-semibold">Could not open Perfect Sync</h1>
               <p role="alert" className="mt-2 break-words text-sm text-ink-dim [overflow-wrap:anywhere]">
                 {startupError ?? "Could not load your profiles."}
               </p>
               <p className="mt-3 text-sm text-ink-muted">Check that your storage drive is connected and writable. Keep the original data in place.</p>
-              <button type="button" onClick={() => location.reload()} className="ring-focus accent-grad mt-5 rounded-lg px-5 py-2 text-sm font-semibold text-[#101222]">Retry</button>
+              <button type="button" onClick={() => location.reload()} className="ring-focus primary mt-5 px-5 py-2">Retry</button>
             </section>
           )}
         </main>
@@ -1993,9 +1993,9 @@ export function App() {
   return (
     <div className="flex h-[100dvh] flex-col max-[720px]:h-auto max-[720px]:min-h-[100dvh]">
       <div className="flex min-h-0 flex-1 flex-col max-[720px]:overflow-visible">
-      <TopBar busy={busy} onJoinLobby={openLobby} onOpenSettings={() => setSettingsOpen(true)} />
+      <TopBar busy={busy} onJoinLobby={openLobby} />
       {(update || updateFailure) && !updateDismissed && (
-        <div className="flex items-center gap-3 border-b border-white/10 bg-[#212942] px-5 py-2 text-[13px] text-ink-dim">
+        <div className="mx-[var(--gutter)] flex flex-wrap items-center gap-3 border-b border-line py-3 text-[15px] text-ink-dim">
           <span role="status" className="scroll-region max-h-14 flex-1 overflow-auto [overflow-wrap:anywhere]">
             {updateFailure ? `Update unavailable: ${updateFailure}` : `Perfect Sync ${update?.version} is available. Close active games before restarting.`}
           </span>
@@ -2003,7 +2003,7 @@ export function App() {
             type="button"
             onClick={() => void openUpdate()}
             disabled={busy || (!!update && !!activeGame && gameStatus !== "stopped")}
-            className="ring-focus accent-grad rounded-lg px-3 py-1.5 text-[12.5px] font-semibold text-[#0d0820] disabled:cursor-not-allowed disabled:opacity-45"
+            className="ring-focus control px-3 py-2 font-semibold disabled:opacity-45"
           >
             {update ? `Install ${update.version} & restart` : "Check again"}
           </button>
@@ -2011,14 +2011,14 @@ export function App() {
             type="button"
             onClick={() => setUpdateDismissed(true)}
             aria-label="Dismiss update"
-            className="ring-focus rounded-lg px-2 py-1 text-ink-faint hover:text-ink"
+            className="ring-focus rounded-lg px-2 py-2 text-ink-muted hover:text-ink"
           >
             Dismiss
           </button>
         </div>
       )}
 
-      <div className="flex min-h-0 min-w-0 flex-1 overflow-hidden max-[720px]:flex-col max-[720px]:overflow-visible">
+      <div className="workspace flex min-h-0 min-w-0 flex-1 overflow-hidden max-[720px]:flex-col max-[720px]:overflow-visible">
           <Sidebar
             profiles={profiles}
             activeId={active.id}
@@ -2026,6 +2026,7 @@ export function App() {
             selectionBlocked={operationBusy}
             onSelect={selectProfile}
             onNewProfile={() => void newProfile()}
+            onOpenSettings={() => setSettingsOpen(true)}
           />
           <MainPanel
             profile={active}

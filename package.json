@@ -1,7 +1,7 @@
 {
   "name": "perfect-sync",
   "private": true,
-  "version": "0.1.7",
+  "version": "0.1.8",
   "description": "Desktop mod manager and launcher for modded Among Us. Installs BepInEx, manages mod profiles, and syncs a lobby's exact mod set between players with shareable codes.",
   "type": "module",
   "packageManager": "pnpm@9.15.9",
@@ -20,7 +20,7 @@
   },
   "dependencies": {
     "@fontsource-variable/jetbrains-mono": "^5.2.8",
-    "@fontsource-variable/outfit": "^5.2.8",
+    "@fontsource-variable/space-grotesk": "^5.3.1",
     "@phosphor-icons/react": "^2.1.10",
     "@tauri-apps/api": "~2.13.0",
     "@tauri-apps/plugin-deep-link": "^2.6.3",

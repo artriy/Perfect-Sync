@@ -141,16 +141,13 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_NOTES: ${{ runner.temp }}/release-notes.md
         run: |
-          cat > "$RELEASE_NOTES" <<'NOTES'
-          IMPORTANT: v0.1.7 migrates managed storage schemas 1 through 5 to the
-          direct-source schema 6 in place. Profiles, personal mod selections,
-          configured original sources, and valid published profile instances are
-          preserved. Obsolete immutable-base data is removed only after canonical
-          containment and reparse checks.
-
-          Experimental release, nothing official or stable yet. Expect rough edges
-          and breaking changes. See CHANGELOG.md for details and known limitations.
-          NOTES
+          awk -v tag="$RELEASE_TAG" '
+            /^## / { if (found) exit; found = $2 == tag; next }
+            found && /^### / { exit }
+            found && (started || NF) { print; started = 1 }
+          ' CHANGELOG.md > "$RELEASE_NOTES"
+          test -s "$RELEASE_NOTES"
+          printf '\n[Full changelog](%s/%s/blob/%s/CHANGELOG.md)\n' "$GITHUB_SERVER_URL" "$GITHUB_REPOSITORY" "$RELEASE_TAG" >> "$RELEASE_NOTES"
 
           if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release edit "$RELEASE_TAG" \

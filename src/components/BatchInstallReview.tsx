@@ -98,6 +98,36 @@ export function BatchInstallReview(props: BatchInstallReviewProps) {
   return <InstallReview key={scope} {...props} />;
 }
 
+function FileChoice({ label, name, value, choices, disabled, onChoose }: {
+  label: string;
+  name: string;
+  value?: string;
+  choices: Iterable<string>;
+  disabled: boolean;
+  onChoose: (value: string) => void;
+}) {
+  return (
+    <label className="min-w-0">
+      <span className="mb-1 block text-[13px] text-ink-dim">{label}</span>
+      <span className="relative block">
+        <select
+          value={value ?? ""}
+          onChange={(event) => onChoose(event.target.value)}
+          disabled={disabled}
+          aria-label={name}
+          className="peer absolute inset-0 size-full cursor-pointer opacity-0 disabled:cursor-not-allowed"
+        >
+          {!value && <option value="" disabled>Choose a version</option>}
+          {Array.from(choices, (choice) => <option key={choice} value={choice}>{choice}</option>)}
+        </select>
+        <span aria-hidden="true" className="control pointer-events-none flex min-h-9 items-center justify-between gap-3 px-3 py-2 font-mono text-[13px] after:mb-1 after:size-2 after:shrink-0 after:rotate-45 after:border-r after:border-b peer-hover:bg-hover peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-focus-visible:outline-accent peer-disabled:opacity-45">
+          <bdi>{value ?? "Choose a version"}</bdi>
+        </span>
+      </span>
+    </label>
+  );
+}
+
 function InstallReview({
   profileId,
   profileName,
@@ -205,10 +235,10 @@ function InstallReview({
 
   return (
     <motion.div
-      className="fixed inset-0 z-50 grid place-items-center bg-[rgba(6,4,18,0.72)] p-4"
+      className="fixed inset-0 z-50 grid grid-cols-1 place-items-center bg-black/60 p-4"
       initial={reduce ? false : { opacity: 0 }}
       animate={{ opacity: 1 }}
-      transition={{ duration: 0.14 }}
+      transition={{ duration: 0.16 }}
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) close();
       }}
@@ -221,109 +251,117 @@ function InstallReview({
         aria-describedby="install-review-description"
         aria-busy={locked}
         tabIndex={-1}
-        className="glass-strong flex max-h-[calc(100dvh-2rem)] w-[770px] max-w-full flex-col overflow-hidden rounded-2xl text-sm text-ink"
+        className="panel flex max-h-[calc(100dvh-2rem)] w-[820px] min-w-0 max-w-full flex-col overflow-y-auto text-[15px] wrap-anywhere"
       >
-        <header className="flex shrink-0 items-start gap-3 border-b border-white/10 px-5 py-4">
-          <DownloadSimple size={23} weight="bold" className="mt-1 shrink-0 text-accent" aria-hidden="true" />
-          <div className="min-w-0 flex-1">
-            <h2 id="install-review-title" className="text-xl font-semibold">Review your mods</h2>
-            <p id="install-review-description" className="mt-0.5 line-clamp-2 text-[13px] text-ink-muted [overflow-wrap:anywhere]" title={profileName}>
-              Install in <strong className="font-semibold text-accent">{profileName}</strong>. Perfect Sync adds the BepInEx loader if needed.
-            </p>
-          </div>
-          <button type="button" onClick={close} disabled={locked} aria-label="Close install review" className="ring-focus grid h-9 w-9 shrink-0 place-items-center rounded-lg text-ink-muted hover:bg-white/10 hover:text-ink disabled:opacity-45">
-            <X size={17} aria-hidden="true" />
+        <header className="mx-5 flex shrink-0 items-center gap-3 border-b border-line py-4">
+          <DownloadSimple size={24} className="shrink-0" aria-hidden="true" />
+          <h2 id="install-review-title" className="flex-1 text-[23px] leading-tight font-bold">Review your mods</h2>
+          <button type="button" onClick={close} disabled={locked} aria-label="Close install review" className="ring-focus grid size-9 shrink-0 place-items-center rounded-md text-ink-dim hover:bg-control hover:text-ink disabled:opacity-45">
+            <X size={22} aria-hidden="true" />
           </button>
         </header>
-        <div className="scroll-region min-h-0 overflow-y-auto [overflow-wrap:anywhere]">
-          {reviewReason && <p role="status" className="border-b border-white/10 bg-amber-200/5 px-5 py-3 text-[13px] text-amber-200">{reviewReason}</p>}
+        <div className="scroll-region min-h-0 overflow-y-auto px-5 [@media(max-height:440px)]:shrink-0">
+          <div className="space-y-1.5 border-b border-line py-4 text-ink-dim">
+            <p id="install-review-description">
+              Install in <strong className="text-ink"><bdi>{profileName}</bdi></strong>. Perfect Sync adds the BepInEx loader if needed.
+            </p>
+            {!errors.length && <p className="text-sm">Mods run code on your computer. Catalog labels describe the source, not a safety check of the files.</p>}
+            {reviewReason && <p role="status" className="text-warning">{reviewReason}</p>}
+            {!errors.length && notes.map((note) => <p key={note} className="text-sm text-warning">{note}</p>)}
+          </div>
           {errors.length > 0 ? (
-            <div role="alert" className="space-y-2 px-5 py-4 text-[#ffabab]">
+            <div role="alert" className="space-y-2 py-4 text-danger">
               {errors.map((message) => <p key={message}>{message}</p>)}
             </div>
           ) : (
-            <>
-              <div className="space-y-1.5 border-b border-white/10 px-5 py-3 text-[13px] text-ink-muted">
-                <p>Mods run code on your computer. Catalog labels describe the source, not a safety check of the files.</p>
-                {notes.map((note) => <p key={note} className="text-[#ffd9a8]">{note}</p>)}
-              </div>
-              <ul className="divide-y divide-white/10" aria-label="Mods and required files">
+            <ul className="divide-y divide-line" aria-label="Mods and required files">
                 {rows.map((row) => {
                   const { item, managed, installed, requiredBy, requirements, existingRequirements } = row;
                   const state = states[item.id];
                   const option = state?.chosen;
                   const tags = new Set(state?.options.map((candidate) => candidate.tag));
-                  const assets = state?.options.filter((candidate) => candidate.tag === option?.tag);
+                  const assets = state?.options.filter((candidate) => candidate.tag === option?.tag).map((candidate) => candidate.assetName);
                   const included = option && isTou(item.repo) ? touBundleFiles(option.tag) : item.included;
                   const trust = state && needsApproval(item, state) ? "flagged" : item.trust ?? "flagged";
                   return (
-                    <li key={item.id} className={`space-y-2 px-5 py-3.5 ${managed ? "bg-accent/[0.04]" : ""}`}>
-                      <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
-                        {managed && <span className="text-xs font-semibold text-accent">Required</span>}
-                        <h3 className="text-[15px] font-semibold">{item.name}</h3>
-                        <TrustBadge trust={trust} />
-                        <bdi className="ml-auto font-mono text-xs text-ink-muted">{item.repo}</bdi>
+                    <li key={item.id} className="grid gap-x-5 gap-y-2 py-4 md:grid-cols-[minmax(0,1fr)_minmax(0,1.6fr)]">
+                      <div className="space-y-1">
+                        <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                          <h3 className="text-lg leading-tight font-bold"><bdi>{item.name}</bdi></h3>
+                          <TrustBadge trust={trust} />
+                          {managed && <span className="text-[13px] font-semibold text-ink-dim">Required</span>}
+                        </div>
+                        <p className="font-mono text-[13px] text-ink-muted"><bdi>{item.repo}</bdi></p>
+                        {requiredBy.length > 0 && (
+                          <p className="text-sm text-ink-dim">
+                            Needed by {requiredBy.join(", ")}{requirements.length ? ` · ${requirements.join(" and ")}` : ""}
+                          </p>
+                        )}
+                        {installed && (
+                          <p className="text-sm text-warning">
+                            {installed.enabled ? "Replaces" : "Replaces and turns on"} the installed copy (<bdi>{installed.version}</bdi>).
+                            {installed.file && <> <bdi className="font-mono text-[13px]">{installed.file}</bdi></>}
+                          </p>
+                        )}
                       </div>
-                      {requiredBy.length > 0 && (
-                        <p className="text-[13px] text-ink-muted">
-                          Needed by {requiredBy.join(", ")}{requirements.length ? ` · ${requirements.join(" and ")}` : ""}
-                        </p>
-                      )}
-                      {installed && (
-                        <p className="text-[13px] text-[#ffd9a8]">
-                          {installed.enabled ? "Replaces" : "Replaces and turns on"} the installed copy ({installed.version}).
-                        </p>
-                      )}
                       {!state || (state.loading && !state.options.length) ? (
-                        <p className="text-[13px] text-ink-muted">Finding releases…</p>
+                        <p role="status" className="self-center text-ink-muted md:text-right">Finding releases…</p>
                       ) : (
                         <>
+                          <div className="space-y-2">
+                            {state.options.length > 0 && (
+                              <div className="grid gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">
+                                <FileChoice
+                                  label="Version"
+                                  name={`${item.name} version`}
+                                  value={option?.tag}
+                                  choices={tags}
+                                  disabled={locked || !!state.loading}
+                                  onChoose={(tag) => {
+                                    const first = state.options.find((candidate) => candidate.tag === tag);
+                                    if (first) choose(item.id, first);
+                                  }}
+                                />
+                                <FileChoice
+                                  label={option ? `Mod file · ${formatSize(option.size)}` : "Mod file"}
+                                  name={`${item.name} mod file`}
+                                  value={option?.assetName}
+                                  choices={assets ?? []}
+                                  disabled={locked || !!state.loading || !option}
+                                  onChoose={(name) => {
+                                    const asset = state.options.find((candidate) => candidate.tag === option?.tag && candidate.assetName === name);
+                                    if (asset) choose(item.id, asset);
+                                  }}
+                                />
+                              </div>
+                            )}
+                            {state.error && <p className="text-sm text-danger" role="alert">{state.options.length ? "Could not load older versions: " : ""}{state.error}</p>}
+                            {(!state.fullyLoaded || state.error) && (
+                              <button
+                                type="button"
+                                onClick={() => void refresh(row)}
+                                disabled={locked || state.loading}
+                                className="ring-focus ml-auto block min-h-9 rounded-md px-2 text-sm font-semibold text-ink-dim hover:bg-control hover:text-ink disabled:opacity-45"
+                              >
+                                {state.loading ? "Loading…" : state.error ? "Retry" : "Load older versions"}
+                                <span className="sr-only"> for {item.name}</span>
+                              </button>
+                            )}
+                          </div>
                           {state.options.length > 0 && (
                             <>
-                              <div className="grid min-w-0 gap-3 sm:grid-cols-[minmax(0,1fr)_minmax(0,2fr)]">
-                                <label className="min-w-0">
-                                  <span className="mb-1 block text-xs font-medium text-ink-muted">Version</span>
-                                  <select
-                                    value={option?.tag ?? ""}
-                                    onChange={(event) => {
-                                      const first = state.options.find((candidate) => candidate.tag === event.target.value);
-                                      if (first) choose(item.id, first);
-                                    }}
-                                    disabled={locked || state.loading}
-                                    aria-label={`${item.name} version`}
-                                    className="ring-focus glass w-full min-w-0 rounded-lg px-2.5 py-2 font-mono text-[13px] text-ink disabled:opacity-45"
-                                  >
-                                    {!option && <option value="" disabled>Choose a version</option>}
-                                    {Array.from(tags, (tag) => <option key={tag} value={tag}>{tag}</option>)}
-                                  </select>
-                                </label>
-                                <label className="min-w-0">
-                                  <span className="mb-1 block text-xs font-medium text-ink-muted">Mod file{option && ` · ${formatSize(option.size)}`}</span>
-                                  <select
-                                    value={option?.assetName ?? ""}
-                                    onChange={(event) => {
-                                      const asset = assets?.find((candidate) => candidate.assetName === event.target.value);
-                                      if (asset) choose(item.id, asset);
-                                    }}
-                                    disabled={locked || state.loading || !option}
-                                    aria-label={`${item.name} mod file`}
-                                    className="ring-focus glass w-full min-w-0 rounded-lg px-2.5 py-2 font-mono text-[13px] text-ink disabled:opacity-45"
-                                  >
-                                    {assets?.map((candidate) => <option key={candidate.assetName} value={candidate.assetName}>{candidate.assetName}</option>)}
-                                  </select>
-                                </label>
-                              </div>
-                              {!option && <p role="alert" className="text-[13px] text-[#ffd9a8]">No file selected. Choose a version to review its file.</p>}
+                              {!option && <p role="alert" className="col-span-full text-sm text-warning">No file selected. Choose a version to review its file.</p>}
                               {option && existingRequirements.map(({ name, version }) => !satisfiesRequirement(option.tag, version) && (
-                                <p key={name} className="text-[13px] text-[#ffd9a8]">Conflict: {name} needs {item.name} {version}. This version may stop it from working.</p>
+                                <p key={name} className="col-span-full text-sm text-warning">Conflict: {name} needs {item.name} {version}. This version may stop it from working.</p>
                               ))}
                               {!!included?.length && (
-                                <p className="text-[13px] text-ink-muted">
+                                <p className="col-span-full text-sm text-ink-dim">
                                   {isTou(item.repo) ? "Bundle includes the server config, cosmetics and " : "Includes "}{included.join(", ")}
                                 </p>
                               )}
                               {option && trust === "flagged" && (
-                                <label className="flex cursor-pointer items-start gap-2.5 py-1 text-[13px] text-[#ffd9a8]">
+                                <label className="col-span-full flex min-h-9 cursor-pointer items-center justify-between gap-4 text-warning">
+                                  <span>I trust <bdi>{item.repo}</bdi> and allow this unverified file to run code on my computer: <bdi className="font-mono text-[13px]">{option.tag} / {option.assetName}</bdi>.</span>
                                   <input
                                     type="checkbox"
                                     disabled={locked || state.loading}
@@ -332,47 +370,33 @@ function InstallReview({
                                       const approved = event.target.checked;
                                       setStates((current) => ({ ...current, [item.id]: { ...current[item.id], approved } }));
                                     }}
-                                    className="ring-focus mt-0.5 h-4 w-4 shrink-0 accent-accent"
+                                    className="ring-focus size-5 shrink-0 accent-accent"
                                   />
-                                  <span>I trust <bdi>{item.repo}</bdi> and allow this unverified file to run code on my computer: <bdi className="font-mono">{option.tag} / {option.assetName}</bdi>.</span>
                                 </label>
                               )}
                             </>
-                          )}
-                          {state.error && <p className="text-[13px] text-[#ffabab]" role="alert">{state.options.length ? "Could not load older versions: " : ""}{state.error}</p>}
-                          {(!state.fullyLoaded || state.error) && (
-                            <button
-                              type="button"
-                              onClick={() => void refresh(row)}
-                              disabled={locked || state.loading}
-                              className="ring-focus rounded-lg py-1 text-[13px] font-semibold text-accent hover:underline disabled:opacity-45"
-                            >
-                              {state.loading ? "Loading…" : state.error ? "Retry" : "Load older versions"}
-                              <span className="sr-only"> for {item.name}</span>
-                            </button>
                           )}
                         </>
                       )}
                     </li>
                   );
                 })}
-              </ul>
-            </>
+            </ul>
           )}
         </div>
-        <footer className="shrink-0 border-t border-white/10 px-5 py-3.5">
+        <footer className="mx-5 shrink-0 border-t border-line py-4">
           {(error || conflicts.length > 0) && (
-            <div role="alert" className="scroll-region mb-2 max-h-20 overflow-y-auto text-[13px] text-[#ffabab] [overflow-wrap:anywhere]">
+            <div role="alert" tabIndex={0} className="ring-focus scroll-region mb-2 max-h-20 overflow-y-auto text-sm text-danger">
               {error && <p>{error}</p>}
               {conflicts.map((message) => <p key={message}>{message}</p>)}
             </div>
           )}
-          <div className="flex flex-wrap items-center justify-end gap-3">
-            <button type="button" onClick={close} disabled={locked} className="ring-focus glass mr-auto flex items-center gap-1.5 rounded-lg px-4 py-2 disabled:opacity-45">
-              <ArrowLeft size={15} aria-hidden="true" /> Back
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <p role="status" className="mr-auto text-sm text-ink-dim max-sm:w-full">{status}</p>
+            <button type="button" onClick={close} disabled={locked} className="ring-focus control flex min-h-9 items-center gap-2 px-4 py-2 font-medium disabled:opacity-45">
+              <ArrowLeft size={17} aria-hidden="true" /> Back
             </button>
-            <p role="status" className="text-[13px] text-ink-muted">{status}</p>
-            <button type="button" onClick={() => void install()} disabled={!ready || locked} className="ring-focus accent-grad rounded-lg px-4 py-2 font-semibold text-[#0d0820] disabled:cursor-not-allowed disabled:opacity-45">
+            <button type="button" onClick={() => void install()} disabled={!ready || locked} className="ring-focus primary min-h-9 px-4 py-2 font-bold disabled:cursor-not-allowed disabled:opacity-45">
               {pending ? "Installing…" : errors.length ? "Install mods" : `Install ${rows.length} mod${rows.length === 1 ? "" : "s"}`}
             </button>
           </div>

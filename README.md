@@ -1,156 +1,73 @@
 <div align="center">
 
-<img src="docs/assets/banner.svg" alt="Perfect Sync" width="100%">
+<img src="docs/assets/logo-mark.svg" width="96" alt="">
 
-<br>
+# Perfect Sync
 
-[![Platform](https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-9b7bff?style=flat-square)](#platform-support)
-[![Version](https://img.shields.io/badge/version-0.1.7%20experimental-7a5bff?style=flat-square)](https://github.com/artriy/Perfect-Sync/releases)
-[![Built with Tauri](https://img.shields.io/badge/built%20with-Tauri%202-5bc0ff?style=flat-square)](https://tauri.app)
-[![License](https://img.shields.io/badge/license-MIT-5bc0ff?style=flat-square)](LICENSE)
+**Set up modded Among Us once. Share the exact mod versions with your lobby.**
 
-**An experimental desktop mod manager and launcher for modded Among Us.** It installs
-BepInEx, keeps Perfect Sync-managed mods in named profiles, and lets friends preview
-and apply a shared lobby mod set.
+[**Download Perfect Sync**](https://github.com/artriy/Perfect-Sync/releases/latest) · [First launch](#first-launch) · [Play with friends](#play-with-friends) · [Build](BUILD.md) · [Changelog](CHANGELOG.md)
+
+<img src="docs/assets/profiles.png" width="100%" alt="An example Perfect Sync profile with a game source, mod versions, on and off controls, and separate modded and vanilla launch options">
 
 </div>
 
+Perfect Sync gives each profile a separate copy of the game. Switch between mod sets without swapping DLLs or editing your original installation. Share a code with friends, or check exactly what a host is asking you to install before joining.
+
 > [!NOTE]
-> **Disclaimer.** Perfect Sync is an unofficial, fan-made tool. It is not affiliated with,
-> endorsed by, or sponsored by Innersloth LLC. Among Us is a trademark of Innersloth LLC.
-> Use modded clients only in private and modded lobbies. Do not use mods to disrupt public
-> or vanilla games. See the [Among Us mod policy](https://www.innersloth.com/among-us-mod-policy/).
+> Perfect Sync is an **experimental**, unofficial fan project. It is not affiliated with, endorsed by or sponsored by Innersloth LLC. Among Us is a trademark of Innersloth LLC. Use mods only in private, modded lobbies. Follow the [Among Us mod policy](https://www.innersloth.com/among-us-mod-policy/).
 
-<img src="docs/assets/divider.svg" alt="" width="100%">
+## Download
 
-## Features
+Use [the latest release](https://github.com/artriy/Perfect-Sync/releases/latest) for your computer. You need your own working Windows copy of Among Us, including when playing through a compatibility layer.
 
-<table>
-  <tr>
-    <td align="center" width="33%" valign="top">
-      <img src="docs/assets/glyph-bepinex.svg" width="56" alt=""><br>
-      <b>One-click BepInEx</b><br>
-      <sub>Installs and verifies the mod loader in a writable game copy, with rollback-safe replacement.</sub>
-    </td>
-    <td align="center" width="33%" valign="top">
-      <img src="docs/assets/glyph-profiles.svg" width="56" alt=""><br>
-      <b>Mod profiles</b><br>
-      <sub>Keep multiple named mod sets, toggle mods, swap versions, and resume the last one you used.</sub>
-    </td>
-    <td align="center" width="33%" valign="top">
-      <img src="docs/assets/glyph-lobby.svg" width="56" alt=""><br>
-      <b>Lobby codes</b><br>
-      <sub>Export a profile as a short PERFECT- code. Friends preview its requested mod set before applying it.</sub>
-    </td>
-  </tr>
-  <tr>
-    <td align="center" width="33%" valign="top">
-      <img src="docs/assets/glyph-trust.svg" width="56" alt=""><br>
-      <b>Trust tiers</b><br>
-      <sub>Distinguishes curated catalog metadata, community listings, and unknown sources before installation.</sub>
-    </td>
-    <td align="center" width="33%" valign="top">
-      <img src="docs/assets/glyph-catalog.svg" width="56" alt=""><br>
-      <b>Catalog and any repo</b><br>
-      <sub>Add popular mods from the built-in catalog, or paste any GitHub repo and pick the exact release.</sub>
-    </td>
-    <td align="center" width="33%" valign="top">
-      <img src="docs/assets/glyph-launch.svg" width="56" alt=""><br>
-      <b>One-click launch</b><br>
-      <sub>Publishes the selected managed profile, verifies BepInEx, and starts the modded game in a single click.</sub>
-    </td>
-  </tr>
-</table>
+| Computer | Package | Game runtime |
+| --- | --- | --- |
+| Windows 10 or 11, x64 | `x64-setup.exe` or `.msi` | Steam, Epic, Microsoft Store / Game Pass or a manual source |
+| Linux x86_64 or Steam Deck | `.AppImage`, `.deb` or `.rpm` | Steam or Flatpak Steam with Proton, Wine or Bottles |
+| Mac with Apple Silicon | `aarch64.dmg` | CrossOver, Whisky or Wine |
+| Mac with Intel | `x64.dmg` | CrossOver, Whisky or Wine |
 
-Plus architecture detection (x86 or x64 from the game executable), a global list of
-named installations with one assigned independently to each profile, and optional
-personal GitHub mods or local DLLs added when you apply a lobby. Personal additions
-and local DLLs stay on this device when you share the resulting profile.
+Windows is the primary target. Linux and macOS game launches are experimental. Install the native manager for your system, not the Windows manager inside Wine. [Platform limits and CrossOver setup](#platform-support)
 
-> [!TIP]
-> **The selected Among Us folder is a read-only source.** Perfect Sync never installs
-> BepInEx, mods, configs, or compatibility files into it. Before the first import, the
-> app rejects known existing mod-loader artifacts instead of silently omitting them.
-> Perfect Sync records the files and their SHA-256 digests. It builds each profile
-> directly from that source in a separate managed folder. Leave enough free space for
-> a full copy per profile and a temporary copy while rebuilding.
+Windows installers are unsigned, so SmartScreen may warn you. On macOS, drag the app into Applications. The app is ad-hoc signed, not Apple-notarized. Only open a package if you trust its source.
 
-<img src="docs/assets/divider.svg" alt="" width="100%">
+> [!IMPORTANT]
+> **Updating?** Close the game, finish any edits and use **Install & restart** in Perfect Sync. If the update check fails, retry or install the release over the existing version. Back up your profiles first. A full uninstall with the Windows setup EXE removes local settings, profiles and managed game data.
 
-## How it works
+## First launch
 
-1. **Choose a fresh source.** On first run the wizard auto-detects only supported
-   Steam, Epic, Microsoft Store, or Game Pass locations without known mod-loader
-   artifacts. You can also inspect a folder containing `Among Us.exe`, then add and
-   name other read-only game sources later in Settings.
-2. **Confirm the game.** Check the store, game build, executable architecture and
-   runtime. Select the exact folder for this profile, even when other installations
-   have the same name. Use the default storage location or an empty folder on another
-   drive. Source files, mods and settings have separate locations.
-3. **Add mods.** Combine search terms with who needs the mod, category, trust and
-   profile status. Sort by name, release date or downloads. The dated GitHub
-   snapshot counts downloads of all files in each latest stable release, not
-   players. Entries without release data sort last.
-   **Install** adds a trusted recommendation and its required dependencies to the
-   named profile. **Versions** lets you choose files instead. Check several mods
-   and choose **Review selection** to install together. Conflicts, uncertain file
-   choices and community entries need review. Unknown repositories and assets
-   require explicit approval. You can still paste an HTTPS GitHub URL or choose
-   a local DLL.
-4. **Manage.** Toggle mods, change versions, create or switch profiles, and assign a
-   game source to each profile. Profile-owned DLLs and mutable BepInEx configuration
-   live under application data, never in the selected source.
-5. **Prepare mods.** Perfect Sync checks the selected source, stages the game and
-   adds the loader, selected plugins, maps, cosmetics and profile config. It checks
-   the copy before replacing the current workspace. A valid, unchanged workspace can
-   start with its source drive disconnected. A new build or repair needs the original
-   files. If the game has updated, keep the old profile and use a new profile for the
-   new build. Perfect Sync does not download old game builds.
-6. **Share or join.** Use **Share lobby** to copy a `PERFECT-` code or link. In
-   **Join lobby**, review the repositories, release tags, selected files, map IDs
-   and separate personal additions. Applying the same code again refreshes its
-   lobby profile for the chosen installation. A different installation gets its own
-   profile. A valid checksum is not evidence that a mod is safe.
-7. **Launch.** Start the selected managed copy, or use **Play vanilla** to start it
-   without mods. **Stop** targets this profile, not another installation. A running
-   process does not prove that all plugins loaded. Check the game menu and join a
-   private lobby before relying on a particular combination.
+1. **Choose your game.** Select a detected installation or the original folder containing `Among Us.exe`. Confirm the store, build, architecture and runtime. Setup rejects known loader files in the original game. Reserve space for one full copy per profile and a temporary copy during rebuilds.
+2. **Set up a profile.** Choose a loader or record just the game. Each profile remembers its own source. Add other installations in **Settings > Game sources**.
+3. **Open Add mod.** Search by mod or author. Combine category, trust, profile status and who needs the mod. **Install** adds a trusted recommendation and required dependencies. Use **Versions** to pick a specific file, or select several mods and choose **Review selection**. You can also add a GitHub URL or a local DLL.
+4. **Prepare and launch.** Turn mods on or off, then prepare the profile. Perfect Sync verifies the copy before publishing it. Launch the profile or choose **Play vanilla** for a separate unmodded copy. **Stop** targets the selected profile. Check the game menu to confirm the plugins loaded.
 
-<img src="docs/assets/divider.svg" alt="" width="100%">
+<details>
+<summary><strong>Browse the catalog and settings</strong></summary>
+
+![Example catalog with combined search filters, trust labels and install actions](docs/assets/catalog.png)
+
+Release dates and downloads come from a dated GitHub snapshot. Counts cover all files in the latest stable release, not unique players. Entries without release data sort last.
+
+![Perfect Sync settings showing the sections for game sources, lobby defaults, storage and support](docs/assets/settings.png)
+
+</details>
+
+## Play with friends
+
+**Hosting:** Open **Share lobby**. Send a `PERFECT-` code or web link to your group. Personal additions and local DLLs stay on your device. For a regular Discord message, use **Web link**, not the bot format.
+
+**Joining:** Open the link or paste the code into **Join lobby**. Check the destination game, repositories, release tags, files and map IDs. Review any personal additions separately. Applying the same code again refreshes its lobby profile for that installation. Choosing a different game creates a separate profile.
+
+A valid code checks for corruption. It does not prove that the mods are safe. Mods run native code on your computer.
 
 ## Mod source classifications
 
-| Tier | Meaning |
+| Label | What to check |
 | --- | --- |
-| **Trusted** | Metadata curated in Perfect Sync's trusted catalog. This is not a publisher signature or a verification of the downloaded native code. |
-| **Community** | Catalog-listed metadata that is not in the curated trusted tier. |
-| **Flagged / Unverified** | An unknown direct repository, asset, or lobby mod. Explicit confirmation is required; install only if you trust the source. |
-
-## Install and run
-
-Download the bundle for your host from
-[Releases](https://github.com/artriy/Perfect-Sync/releases). The desktop app checks
-for signed updates at startup. Close game sessions and finish edits before choosing
-**Install & restart**. If the check fails, retry or download the package for your
-host from Releases.
-
-| Perfect Sync host | Package and first-run restriction |
-| --- | --- |
-| Windows 10/11 x64 | Windows installer; unsigned, so SmartScreen can require **More info → Run anyway**. |
-| Linux x86_64 | Native Linux bundle; the Windows game still runs through a supported Proton, Wine, or Bottles setup. |
-| macOS Apple Silicon | Native `aarch64` bundle; ad-hoc signed but not Apple-notarized, so Gatekeeper can block the download. |
-| macOS Intel | Native `x64` bundle; ad-hoc signed but not Apple-notarized, so Gatekeeper can block the download. |
-
-On macOS, drag the app to Applications. Ad-hoc signing checks bundle consistency but
-does not establish a trusted developer identity. If you trust the download and
-Gatekeeper quarantines it, you may remove that quarantine:
-
-```sh
-xattr -dr com.apple.quarantine "/Applications/Perfect Sync.app"
-```
-
-Running the Windows `app.exe` itself under Wine/Proton is not supported; use the native
-Perfect Sync build for the host.
+| **Trusted** | Catalog metadata has been curated. This is not a publisher signature or code review. |
+| **Community** | A listed mod outside the curated tier. Review the chosen release and files. |
+| **Flagged / Unverified** | An unknown repository, file or lobby mod. Explicit approval is required. Install only if you trust the source. |
 
 ## Storage locations
 
@@ -164,8 +81,7 @@ Perfect Sync keeps small user state separate from large managed game data:
 | Each runnable profile workspace | `%LOCALAPPDATA%\Perfect-Sync\managed-games\workspace\<profile-id>\current\` |
 | Downloaded package caches | `%APPDATA%\Perfect-Sync\cache\` |
 
-Steam, Epic and other installations can have separate workspaces. Store clients
-may restrict simultaneous sessions. Town of Us and BepInEx downloads share a cache.
+A verified, unchanged workspace can launch while the original drive is disconnected. Building or repairing it needs the original files. If Among Us updates, keep your old profile and create one for the new build. Perfect Sync does not download older game builds. Store clients may limit simultaneous sessions.
 
 To move storage, close your games and choose an empty folder in Settings. Perfect
 Sync copies and verifies the source records, profile workspaces and package caches
@@ -195,20 +111,9 @@ Stack: Tauri 2, React 19, TypeScript, Vite, Tailwind v4, with a Rust core crate.
 
 ## Platform support
 
-| Perfect Sync host | Windows Among Us runtime | Status |
-| --- | --- | --- |
-| Windows 10/11 x64 | Native Steam, Epic, Microsoft Store / Game Pass, or manual source | **Primary supported target**; sources are imported into private managed storage and never modified |
-| Linux x86_64 / Steam Deck | Steam/Flatpak Steam + Proton, Wine, or Bottles | **Experimental**; the private workspace launches through the source's compatibility context |
-| macOS Intel or Apple Silicon | CrossOver, Whisky, or Wine | **Experimental**; select the game inside its working bottle or prefix |
-| Windows Perfect Sync executable under Wine/Proton | Any | **Unsupported**; use the native host build |
-| Android, iOS, BSD, ChromeOS, Linux ARM64, Windows ARM64 | Any | **Unsupported** |
-
-Release CI builds Windows x64, Linux x86_64, macOS Intel, and macOS Apple Silicon
-packages and runs the locked workspace tests on every build host before bundling.
-Its filesystem/runtime tests and bundle checks validate build portability, host-gated
-behavior, command construction, and package structure only. They do **not** establish
-that a package launches and modifies the game correctly on real hardware, under a
-particular store client, or through every compatibility frontend.
+Android, iOS, BSD, ChromeOS, Linux ARM64 and Windows ARM64 are not supported.
+The release checks build the packages and run the workspace tests on each host.
+They cannot verify every storefront, mod combination or game launch on real hardware.
 
 For CrossOver, install and sign in to Steam or Epic in the same bottle as the game.
 Start the unmodified game there once. Select its original `Among Us.exe` folder in
@@ -255,7 +160,7 @@ before sending it to anyone.
 ## Credits
 
 Built on [BepInEx](https://github.com/BepInEx/BepInEx). Type set in
-[Outfit](https://github.com/Outfitio/Outfit-Fonts) and
+[Space Grotesk](https://github.com/floriankarsten/space-grotesk) and
 [JetBrains Mono](https://github.com/JetBrains/JetBrainsMono). Mods are created by their
 respective authors and downloaded at runtime under their own licenses. Full third-party
 notices are in [NOTICE](NOTICE).
