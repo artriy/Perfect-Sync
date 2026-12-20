@@ -721,24 +721,26 @@ fn lsof_process_ids(
     output: &[u8],
     candidates: &[u32],
 ) -> io::Result<Vec<u32>> {
-    let invalid = || io::Error::other("lsof could not verify the executable's process owners");
     if !matches!(status, Some(0 | 1)) {
-        return Err(invalid());
+        return Err(io::Error::other("lsof failed to query file owners"));
     }
+    let invalid = |reason| io::Error::new(io::ErrorKind::InvalidData, reason);
     let mut fields = std::str::from_utf8(output)
-        .map_err(|_| invalid())?
+        .map_err(|_| invalid("lsof returned invalid text"))?
         .lines()
         .peekable();
     if fields.peek().is_none() && status != Some(1) {
-        return Err(invalid());
+        return Err(invalid("lsof returned an incomplete owner list"));
     }
     let mut process_ids = Vec::new();
     while let Some(line) = fields.next() {
         let pid = line
             .strip_prefix('p')
             .and_then(|value| value.parse::<u32>().ok())
-            .filter(|pid| candidates.contains(pid))
-            .ok_or_else(invalid)?;
+            .ok_or_else(|| invalid("lsof returned an invalid process record"))?;
+        if !candidates.contains(&pid) {
+            return Err(invalid("lsof returned an unrelated process"));
+        }
         let mut mapped = false;
         let mut seen_file = false;
         while let Some(field) = fields.next_if(|line| line.starts_with('f')) {
@@ -750,11 +752,11 @@ fn lsof_process_ids(
                 fd if fd.len() == 4
                     && fd.starts_with('*')
                     && fd[1..].bytes().all(|byte| byte.is_ascii_digit()) => {}
-                _ => return Err(invalid()),
+                _ => return Err(invalid("lsof returned an unknown file descriptor")),
             }
         }
         if !seen_file {
-            return Err(invalid());
+            return Err(invalid("lsof returned a process without a file descriptor"));
         }
         if mapped && !process_ids.contains(&pid) {
             process_ids.push(pid);
@@ -944,8 +946,14 @@ fn unix_process_output(columns: &str) -> io::Result<Vec<u8>> {
     let mut ps = command("/bin/ps");
     ps.args(["-axww", "-o", columns]);
     let (status, output) = unix_query_output(ps, Duration::from_secs(3))?;
-    if !status.success() || !valid_process_snapshot(&output) {
+    if !status.success() {
         return Err(io::Error::other("ps could not enumerate processes"));
+    }
+    if !valid_process_snapshot(&output) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ps returned an incomplete process list",
+        ));
     }
     Ok(output)
 }
