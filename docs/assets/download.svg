@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="314" height="60" viewBox="0 0 314 60" role="img" aria-label="Download Perfect Sync">
+  <defs>
+    <linearGradient id="signal" x1="0" x2="1">
+      <stop stop-color="#64e5ff"/>
+      <stop offset=".5" stop-color="#8cbfff"/>
+      <stop offset="1" stop-color="#bc91ff"/>
+    </linearGradient>
+  </defs>
+  <rect width="314" height="60" rx="12" fill="url(#signal)"/>
+  <path d="M35 19v15m-7-7 7 7 7-7M24 34v7h22v-7" stroke="#101018" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <text x="176" y="37" text-anchor="middle" font-family="Segoe UI, Helvetica, Arial, sans-serif" font-size="21" font-weight="700" fill="#101018">Download Perfect Sync</text>
+</svg>

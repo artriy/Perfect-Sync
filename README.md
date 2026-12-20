@@ -9,7 +9,7 @@
 </div>
 
 <p align="center">
-  <a href="https://github.com/artriy/Perfect-Sync/releases/latest"><img src="docs/assets/download.png" width="260" alt="Download Perfect Sync"></a>
+  <a href="https://github.com/artriy/Perfect-Sync/releases/latest"><img src="docs/assets/download.svg" alt="Download Perfect Sync"></a>
   <br>
   <strong>Windows</strong> · Linux &amp; Steam Deck · macOS
 </p>
@@ -24,10 +24,9 @@
 
 Each profile gets its own game copy. Switch mod sets or **Play vanilla** without changing your original installation.
 
-<p align="center">
-  <a href="docs/assets/catalog.png"><img src="docs/assets/catalog.png" width="49%" alt="Browse the mod catalog and filter by who needs each mod"></a>
-  <a href="docs/assets/settings.png"><img src="docs/assets/settings.png" width="49%" alt="Manage game sources and profile settings"></a>
-</p>
+![Browse the mod catalog and filter by who needs each mod](docs/assets/catalog.png)
+
+![Manage game sources and profile settings](docs/assets/settings.png)
 
 You’ll need a Windows copy of Among Us. Linux and macOS support is experimental. [Platform guide](BUILD.md) · [What’s new](CHANGELOG.md) · [Report a bug](https://github.com/artriy/Perfect-Sync/issues)
 
