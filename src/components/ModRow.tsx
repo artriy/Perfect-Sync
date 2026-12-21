@@ -91,14 +91,14 @@ export function ModRow({
 
   return (
     <>
-      <div aria-busy={removing || togglePending} className="surface-row flex min-w-0 flex-wrap items-center gap-3 py-4">
+      <div aria-busy={removing || togglePending} className="group-row flex min-h-[84px] flex-wrap items-center gap-3 py-3 first:rounded-t-xl last:rounded-b-xl">
         <div className="min-w-[min(10rem,100%)] flex-1 max-[620px]:basis-full">
           <div className="flex items-center gap-2">
-            <span className={`truncate text-[18px] font-bold tracking-[-0.015em] ${mod.enabled ? "text-ink" : "text-ink-muted"}`} title={mod.name}>{mod.name}</span>
+            <span className={`truncate text-[17px] leading-6 font-bold tracking-[-0.015em] ${mod.enabled ? "text-ink" : "text-ink-muted"}`} title={mod.name}>{mod.name}</span>
             {trust && <TrustBadge trust={trust} compact />}
             {togglePending && <span role="status" className="flex items-center gap-1 text-[13px] text-ink-muted"><CircleNotch size={15} className="animate-spin" aria-hidden="true" /> Saving<span className="sr-only"> {mod.name}</span></span>}
           </div>
-          <div className="mt-0.5 truncate text-[15px] text-ink-dim" title={[mod.repo, mod.asset, mod.file].filter(Boolean).join(" · ")}>
+          <div className="mt-0.5 truncate text-[14px] leading-5 text-ink-dim" title={[mod.repo, mod.asset, mod.file].filter(Boolean).join(" · ")}>
             {mod.personal || mod.source === "file" ? "Device only · " : tag ? `${TAG_LABEL[tag]} · ` : ""}
             {mod.asset || mod.file || mod.repo || mod.packageId}
           </div>
@@ -124,7 +124,7 @@ export function ModRow({
             <button type="button" disabled={unavailable} onClick={onPickRelease}
               aria-label={`Choose version and file for ${mod.name}; current version ${mod.version}${mod.update ? `; update available ${mod.update}` : ""}`}
               title={`${mod.version}${mod.asset ? ` · ${mod.asset}` : ""}${mod.update ? ` · Update to ${mod.update}` : ""}`}
-              className="ring-focus control flex h-9 w-[clamp(144px,13vw,192px)] min-w-0 items-center gap-1.5 px-2.5 text-[15px] font-semibold tabular-nums disabled:opacity-60">
+              className="ring-focus control flex h-9 w-[clamp(146px,13vw,192px)] min-w-0 items-center gap-1.5 px-2 text-[15px] font-semibold tabular-nums disabled:opacity-60">
               {mod.update && <ArrowUp size={15} className="shrink-0" weight="bold" aria-hidden="true" />}
               <span className="flex-1 truncate">{mod.version}</span>
               <CaretDown size={15} className="shrink-0" aria-hidden="true" />
@@ -148,7 +148,7 @@ export function ModRow({
                 disabled={unavailable}
                 aria-label={`Remove ${mod.name}`}
                 title={`Remove ${mod.name}`}
-                className="ring-focus grid size-9 shrink-0 place-items-center rounded-lg text-ink-muted hover:bg-danger/10 hover:text-danger disabled:opacity-50"
+                className="ring-focus -mx-1 grid size-9 shrink-0 place-items-center rounded-lg text-ink-muted enabled:hover:bg-danger/10 enabled:hover:text-danger disabled:opacity-50"
               >
                 <TrashSimple size={19} aria-hidden="true" />
               </button>

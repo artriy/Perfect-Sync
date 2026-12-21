@@ -126,8 +126,8 @@ export function MainPanel(props: MainPanelProps) {
   };
 
   return (
-    <main aria-label="Active profile" className="active-profile flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden max-[720px]:overflow-visible">
-      <header className="flex min-w-0 shrink-0 flex-wrap items-center gap-2.5 border-b border-line pb-4 max-[720px]:pt-4">
+    <main aria-label="Active profile" className="active-profile -my-1 flex min-h-0 min-w-0 flex-1 flex-col overflow-hidden py-1 max-[720px]:overflow-visible">
+      <header className="flex min-h-10 min-w-0 shrink-0 flex-wrap items-center gap-2.5 max-[720px]:mt-4">
         <div className="min-w-0 flex-1 max-[520px]:basis-full">
           {renaming ? (
             <input
@@ -142,7 +142,7 @@ export function MainPanel(props: MainPanelProps) {
               }}
               onBlur={commitRename}
               aria-label="Profile name"
-              className="control w-full max-w-[36rem] px-2 text-[24px] leading-8 font-bold disabled:opacity-60"
+              className="control h-10 w-full max-w-[36rem] px-2 text-[26px] leading-8 font-bold tracking-[-0.02em] disabled:opacity-60"
             />
           ) : (
             <button
@@ -150,8 +150,8 @@ export function MainPanel(props: MainPanelProps) {
               disabled={busy}
               onClick={beginRename}
               aria-label={`Rename profile ${profile.name}`}
-              title="Rename profile"
-              className="ring-focus group flex max-w-full items-center gap-2.5 rounded text-left text-[clamp(22px,2.2vw,30px)] leading-tight font-bold tracking-[-0.03em] disabled:opacity-60"
+              title={`Rename profile ${profile.name}`}
+              className="ring-focus group flex h-10 max-w-full items-center gap-2.5 rounded text-left text-[26px] leading-8 font-bold tracking-[-0.02em] disabled:opacity-60"
             >
               <span className="truncate">{profile.name}</span>
               <PencilSimple
@@ -161,7 +161,6 @@ export function MainPanel(props: MainPanelProps) {
               />
             </button>
           )}
-          <p className="mt-0.5 text-[15px] text-ink-muted">{enabled} of {userMods.length} mods enabled</p>
         </div>
         <button type="button" disabled={busy} onClick={props.onShare} className="ring-focus control flex h-10 items-center gap-2 px-3.5 text-[16px] font-semibold disabled:opacity-50">
           <ShareNetwork size={19} aria-hidden="true" /> Share lobby
@@ -223,25 +222,30 @@ export function MainPanel(props: MainPanelProps) {
           </AnimatePresence>
         </div>
       </header>
-      <div key={profile.id} className="scroll-region -mr-4 flex flex-1 flex-col overflow-y-auto pr-4 pb-4 max-[720px]:overflow-visible">
-        <div className="flex min-w-0 shrink-0 flex-wrap items-center justify-between gap-x-5 gap-y-3 border-b border-line py-4">
-          <div className="min-w-0 flex-1 max-[610px]:basis-full">
-            <h2 className="text-[18px] font-bold">Among Us <span className="ml-1 text-[15px] font-normal text-ink-muted">{selectedGame?.build}</span></h2>
-            {selectedGame ? (
-              <p className="mt-0.5 truncate text-[15px] text-ink-dim" title={displayPath(selectedGame.path)}>
-                {props.gameInstancePending ? <span role="status">Saving game selection…</span> : displayPath(selectedGame.path)}
-              </p>
-            ) : <p className="text-[15px] text-ink-muted">Assign a game before installing mods.</p>}
+      <div key={profile.id} className="scroll-region -mr-4 -ml-1 flex flex-1 flex-col overflow-y-auto pt-4 pr-4 pb-2 pl-1 max-[720px]:overflow-visible">
+        <div className="group-surface group-row flex min-h-[76px] shrink-0 flex-wrap items-center justify-between gap-x-5 gap-y-3 py-3">
+          <div className="flex min-w-[min(14rem,100%)] flex-1 items-center gap-3.5 max-[610px]:basis-full">
+            <GameController size={27} className="shrink-0 text-ink-dim" aria-hidden="true" />
+            <div className="min-w-0">
+              <h2 className="flex flex-wrap items-center gap-x-2 text-[17px] leading-6 font-bold">
+                Among Us
+                {selectedGame?.build && <span className="text-[14px] font-normal tracking-normal wrap-anywhere text-ink-muted">{selectedGame.build}</span>}
+              </h2>
+              {selectedGame ? (
+                <p className="mt-1 truncate text-[14px] leading-5 text-ink-muted" title={displayPath(selectedGame.path)}>
+                  {props.gameInstancePending ? <span role="status">Saving game selection…</span> : displayPath(selectedGame.path)}
+                </p>
+              ) : <p className="mt-1 text-[14px] leading-5 text-ink-muted">Assign a game before installing mods.</p>}
+            </div>
           </div>
-          <label className="control relative flex min-w-0 items-center gap-2 px-3 text-[15px]">
-            <GameController size={20} className="shrink-0" aria-hidden="true" />
+          <label className="control relative flex min-w-[min(204px,100%)] max-w-full items-center text-[15px] max-[610px]:w-full">
             <select
               aria-label="Original Among Us source for this profile"
               value={selectedGame?.id ?? ""}
               disabled={props.quickActionsBlocked || !!props.pendingModIds.size || !props.gameInstances.length}
               onChange={(event) => props.onSelectGameInstance(event.target.value)}
               aria-busy={props.gameInstancePending}
-              className="ring-focus h-10 min-w-0 max-w-[clamp(180px,29vw,400px)] appearance-none truncate bg-transparent pr-5 font-semibold disabled:opacity-60"
+              className="ring-focus h-10 min-w-0 max-w-[clamp(204px,29vw,400px)] flex-auto appearance-none truncate rounded-lg bg-transparent pr-9 pl-3 font-semibold disabled:opacity-60 max-[610px]:max-w-full"
               title={selectedGame ? `${selectedGame.name} · ${selectedGame.store} · ${selectedGame.arch} · ${runtimeName(selectedGame.runtime)}` : "Choose an original game"}
             >
               {!selectedGame && <option value="" disabled>Choose original game</option>}
@@ -291,16 +295,19 @@ export function MainPanel(props: MainPanelProps) {
             <button type="button" disabled={busy} onClick={props.onCheckUpdates} className="ring-focus rounded px-2 font-semibold underline">Retry</button>
           </div>
         )}
-        <div className="flex shrink-0 flex-wrap items-center gap-2 border-b border-line py-3.5">
-          <h2 className="mr-auto text-[18px] font-bold">Mods</h2>
-          {updates > 0 && (
-            <button type="button" disabled={editsBlocked || !selectedGame} onClick={props.onReviewUpdates} className="ring-focus flex min-h-9 items-center gap-2 rounded-lg px-3 text-[15px] font-medium text-ink-dim hover:bg-control hover:text-ink disabled:opacity-50">
-              <ArrowsClockwise size={18} aria-hidden="true" /> Review {updates} update{updates === 1 ? "" : "s"}
+        <div className="section-heading mt-6 shrink-0">
+          <h2>Mods</h2>
+          <span className="text-[15px] text-ink-muted">{enabled} of {userMods.length} enabled</span>
+          <div className="ml-auto flex flex-wrap items-center justify-end gap-2">
+            {updates > 0 && (
+              <button type="button" disabled={editsBlocked || !selectedGame} onClick={props.onReviewUpdates} className="ring-focus flex min-h-10 items-center gap-2 rounded-lg px-3 text-[15px] font-medium text-ink-dim enabled:hover:bg-control enabled:hover:text-ink disabled:opacity-50">
+                <ArrowsClockwise size={18} aria-hidden="true" /> Review {updates} update{updates === 1 ? "" : "s"}
+              </button>
+            )}
+            <button type="button" disabled={editsBlocked || !selectedGame} onClick={props.onAddMod} className="ring-focus control flex h-10 items-center gap-2 px-4 text-[16px] font-semibold disabled:opacity-50">
+              <Plus size={18} weight="bold" aria-hidden="true" /> Add mod
             </button>
-          )}
-          <button type="button" disabled={editsBlocked || !selectedGame} onClick={props.onAddMod} className="ring-focus control flex h-10 items-center gap-2 px-4 text-[16px] font-semibold disabled:opacity-50">
-            <Plus size={18} weight="bold" aria-hidden="true" /> Add mod
-          </button>
+          </div>
         </div>
         {!userMods.length && (
           <div className="grid shrink-0 grow place-items-center py-8 text-center">
@@ -312,7 +319,7 @@ export function MainPanel(props: MainPanelProps) {
           </div>
         )}
         {!!userMods.length && (
-          <div className="mod-list">
+          <div className="mod-list group-surface shrink-0">
             {userMods.map((mod) => (
               <ModRow
                 key={mod.packageId}
@@ -330,13 +337,16 @@ export function MainPanel(props: MainPanelProps) {
           </div>
         )}
         {(supplied.length > 0 || town) && (
-          <details className="mt-1 shrink-0 text-[15px] text-ink-muted">
-            <summary className="ring-focus w-fit rounded py-3 font-medium hover:text-ink">Loader and dependencies</summary>
-            <ul className="divide-y divide-line bg-row px-4">
+          <details className="group mt-2 shrink-0 text-[15px] text-ink-muted">
+            <summary className="ring-focus flex min-h-10 w-fit max-w-full list-none items-center gap-1.5 rounded-lg px-3 font-medium hover:bg-row hover:text-ink">
+              <CaretDown size={14} weight="bold" className="shrink-0 -rotate-90 group-open:rotate-0" aria-hidden="true" />
+              Loader and dependencies
+            </summary>
+            <ul className="group-disclosure mx-4 text-[14px]">
               {supplied.map((mod) => (
                 <li key={mod.packageId} className="flex items-baseline justify-between gap-3 py-2">
-                  <span className="min-w-0 break-words">{mod.name} · {mod.tags.includes("loader") ? "Loader" : "Dependency"}{!mod.enabled && " · Disabled"}</span>
-                  <span className="truncate font-mono text-[12px]">{mod.version}</span>
+                  <span className="min-w-0 wrap-anywhere">{mod.name} · {mod.tags.includes("loader") ? "Loader" : "Dependency"}{!mod.enabled && " · Disabled"}</span>
+                  <span className="max-w-1/2 wrap-anywhere text-right font-mono text-[13px]">{mod.version}</span>
                 </li>
               ))}
               {town && <li className="py-2 [overflow-wrap:anywhere]">Included with {town.name}: {touBundleFiles(town.version).slice(1).join(", ")}</li>}

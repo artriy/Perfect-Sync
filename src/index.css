@@ -6,6 +6,7 @@
   --color-ground: #0e0e0e;
   --color-surface: #191919;
   --color-row: #222;
+  --color-row-hover: #2b2b2b;
   --color-control: #353535;
   --color-hover: #4e4e4e;
   --color-line: #444;
@@ -28,6 +29,8 @@
 :root {
   color-scheme: dark;
   --gutter: clamp(20px, 2.5vw, 44px);
+  --group-line: #383838;
+  --group-inset: 16px;
 }
 
 html, body, #root {
@@ -67,7 +70,7 @@ option {
   background: var(--color-row);
 }
 
-h1, h2, h3 {
+h1, h2, h3, h4 {
   letter-spacing: -0.02em;
 }
 
@@ -91,6 +94,52 @@ h1, h2, h3 {
 }
 
 @layer components {
+  .section-heading {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 8px 12px;
+    margin-bottom: 10px;
+  }
+
+  .section-heading > :is(h2, h3, h4) {
+    color: var(--color-ink);
+    font-size: 21px;
+    line-height: 28px;
+    font-weight: 700;
+  }
+
+  .group-surface {
+    min-width: 0;
+    background-color: var(--color-row);
+    border-radius: var(--radius-xl);
+  }
+
+  .group-row {
+    position: relative;
+    min-width: 0;
+    padding-inline: var(--group-inset);
+  }
+
+  .group-row + .group-row::before {
+    content: "";
+    position: absolute;
+    inset-inline: var(--group-inset);
+    top: 0;
+    border-top: 1px solid var(--group-line);
+    pointer-events: none;
+  }
+
+  .group-disclosure {
+    min-width: 0;
+    padding-inline-start: 10px;
+    border-inline-start: 2px solid var(--color-line);
+  }
+
+  .mod-list .group-row {
+    transition: background-color 120ms var(--ease-out);
+  }
+
   .panel {
     background: var(--color-surface);
     color: var(--color-ink);
@@ -153,6 +202,10 @@ h1, h2, h3 {
     .surface-row:hover {
       background-color: var(--color-row);
     }
+
+    .mod-list .group-row:hover {
+      background-color: var(--color-row-hover);
+    }
   }
 
   .primary:not(:disabled):active {
@@ -182,11 +235,6 @@ h1, h2, h3 {
 
 .native-toggle:not(:disabled):hover {
   background-color: var(--color-hover);
-}
-
-.mod-list .surface-row {
-  border-bottom: 1px solid var(--color-line);
-  transition: background-color 120ms;
 }
 
 html :is(button, summary, input, a, select, textarea, [tabindex]:not([tabindex="-1"]), .ring-focus):focus-visible {
@@ -243,6 +291,7 @@ html[data-input-modality="pointer"] .ring-focus:focus {
 @media (max-width: 720px) {
   :root {
     --gutter: 16px;
+    --group-inset: 12px;
   }
 
   .title-bar {
@@ -268,9 +317,15 @@ html[data-input-modality="pointer"] .ring-focus:focus {
 @media (prefers-contrast: more) {
   :root {
     --color-line: #aaa;
+    --group-line: var(--color-line);
     --color-ink-dim: #fff;
     --color-ink-muted: #eee;
     --color-ink-faint: #eee;
+  }
+
+  .group-surface {
+    outline: 1px solid var(--color-line);
+    outline-offset: -1px;
   }
 
   .control, .segment, .primary {
@@ -319,6 +374,15 @@ html[data-input-modality="pointer"] .ring-focus:focus {
 }
 
 @media (forced-colors: active) {
+  :root {
+    --group-line: CanvasText;
+  }
+
+  .group-surface {
+    outline: 1px solid CanvasText;
+    outline-offset: -1px;
+  }
+
   .panel, .surface-row, .tag-pill, .launch-bar {
     background: Canvas;
     color: CanvasText;
