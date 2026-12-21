@@ -30,6 +30,24 @@ pub enum Runtime {
     Crossover,
     Whisky,
     Bottles,
+    Metalsharp,
+    #[serde(rename = "metalsharp-fex")]
+    MetalsharpFex,
+    #[serde(rename = "metalsharp-rosetta")]
+    MetalsharpRosetta,
+}
+
+impl Runtime {
+    pub fn is_metalsharp(self) -> bool {
+        matches!(
+            self,
+            Self::Metalsharp | Self::MetalsharpFex | Self::MetalsharpRosetta
+        )
+    }
+
+    pub fn uses_mac_wine_supervisor(self) -> bool {
+        self == Self::Crossover || self.is_metalsharp()
+    }
 }
 
 /// How vetted a mod is. Drives the trust badge and warns on unknown mods pulled

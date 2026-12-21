@@ -7,7 +7,8 @@ import {
 import logo from "../../docs/assets/logo-mark.svg";
 import { inspectGame, loaderStatus, pickFolder, pickLocalDll, reinstallLoader, type LoaderStatus } from "../lib/bridge";
 import { displayPath } from "../lib/displayPath";
-import { gamePathKey } from "../lib/gamePath";
+import { gamePathKey, runtimeName } from "../lib/gamePath";
+import { RuntimeSelect } from "./RuntimeSelect";
 import { parseGithubUrl } from "../lib/github";
 import type { GameInstance, GithubTokenAction, PersonalLocalMod, PersonalMod, Settings, Store, Trust } from "../lib/types";
 import { useModalFocus } from "../lib/useModalFocus";
@@ -118,7 +119,7 @@ function LoaderDetails({ instance, profileId }: { instance: GameInstance; profil
     [".NET runtime", status.dotnet],
   ];
   if (instance.store === "steam") checks.push(["Steam launch fix", status.steamAppid, "Absent"]);
-  if (status.runtime !== "native") checks.push([`${status.runtime} winhttp override`, status.runtimeReady]);
+  if (status.runtime !== "native") checks.push([`${runtimeName(status.runtime)} winhttp override`, status.runtimeReady]);
   return (
     <div className="mt-3 space-y-2">
       {!status.gameFound && <p className={WARNING}>The original game is unavailable. Reconnect its drive before repairing.</p>}
@@ -276,7 +277,7 @@ function SettingsSession({
     const refreshed: GameInstance = {
       ...game,
       id: target?.id ?? `game-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
-      name, store, runtime: game.runtime,
+      name, store, runtime: existing && game.runtimeOptions?.includes(existing.runtime) ? existing.runtime : game.runtime,
       sourceFingerprint: undefined, sourceByteCount: undefined, sourceFileCount: undefined,
     };
     setSourceDraft(target ? instances.map((instance) => instance.id === target.id ? refreshed : instance) : [...instances, refreshed]);
@@ -399,7 +400,7 @@ function SettingsSession({
                         if (before === game) return null;
                         return (
                           <div key={game.id}>
-                            <p>{!before ? "Add" : before.path !== game.path ? "Change folder for" : !game.sourceFingerprint ? "Refresh" : "Rename"} {before && before.name !== game.name ? `“${before.name}” to ` : ""}“{game.name.trim()}” · {STORE_NAMES[game.store]} · {game.arch} · {game.runtime} · {game.build ?? "Unknown build"}</p>
+                            <p>{!before ? "Add" : before.path !== game.path ? "Change folder for" : before.runtime !== game.runtime ? "Change runtime for" : !game.sourceFingerprint ? "Refresh" : "Rename"} {before && before.name !== game.name ? `“${before.name}” to ` : ""}“{game.name.trim()}” · {STORE_NAMES[game.store]} · {game.arch} · {runtimeName(game.runtime)} · {game.build ?? "Unknown build"}</p>
                             {before && before.path !== game.path && <span className={PATH}>From: {displayPath(before.path)}</span>}
                             <span className={PATH}>{displayPath(game.path)}</span>
                           </div>
@@ -425,7 +426,7 @@ function SettingsSession({
                 ) : reviewingLoader && assigned ? (
                   <div className="space-y-4">
                     <p>Reinstall {confirmation === "experimental" ? "the latest experimental BepInEx build" : "BepInEx be.753"} for <strong className="text-ink">{profileName ?? profileId}</strong>.</p>
-                    <p>{assigned.name} · {assigned.arch} · {assigned.runtime}<span className={PATH}>{displayPath(assigned.path)}</span></p>
+                    <p>{assigned.name} · {assigned.arch} · {runtimeName(assigned.runtime)}<span className={PATH}>{displayPath(assigned.path)}</span></p>
                     <p className={WARNING}>Stop the game first. This rebuilds the isolated copy immediately. Canceling settings later won’t undo it. The original game is untouched.</p>
                     {confirmation === "experimental" && <p>Experimental builds can break mods that work with the pinned loader.</p>}
                   </div>
@@ -447,7 +448,7 @@ function SettingsSession({
                               <GameController size={21} aria-hidden="true" className="shrink-0 text-ink-dim" />
                               <span className="min-w-0 flex-1">
                                 <span className="flex items-center gap-2"><span className="truncate text-[16px] font-bold text-ink" title={instance.name}>{instance.name || "Unnamed instance"}</span>{inUse && <span className="shrink-0 text-[13px]">This profile</span>}</span>
-                                <span className="block text-[14px]">{STORE_NAMES[instance.store]} · {instance.arch} · {instance.runtime} · {instance.build ?? "Build unknown"}</span>
+                                <span className="block text-[14px]">{STORE_NAMES[instance.store]} · {instance.arch} · {runtimeName(instance.runtime)} · {instance.build ?? "Build unknown"}</span>
                               </span>
                               {active && <CheckCircle aria-hidden="true" size={21} className="shrink-0 text-ink" />}
                             </button>
@@ -475,6 +476,11 @@ function SettingsSession({
                             }} />
                         </label>
                         {selectedNameError && <p id="instance-name-error" className={ERROR}>{selectedNameError}</p>}
+                        <RuntimeSelect value={selected.runtime} options={selected.runtimeOptions ?? settings.runtimeOptions?.[selected.id]}
+                          onChange={(runtime) => {
+                            setSourceDraft(instances.map((game) => game === selected ? { ...game, runtime } : game));
+                            setError("");
+                          }} />
                         <div className={`${ROW} border-t border-line pt-3`}>
                           <div className="min-w-0 flex-[1_1_15rem]"><p className={LABEL}>Original folder</p><span className={PATH}>{displayPath(selected.path)}</span></div>
                           <div className="ml-auto flex flex-wrap justify-end gap-2">
@@ -596,7 +602,7 @@ function SettingsSession({
                 ) : section === "BepInEx" ? (
                   !assigned ? <p>No game assigned to this profile. Run setup under Game sources first.</p> : (
                     <>
-                      <p className="text-ink-dim">{assigned.name} · {assigned.arch} · {assigned.runtime}<span className={PATH}>{displayPath(assigned.path)}</span></p>
+                      <p className="text-ink-dim">{assigned.name} · {assigned.arch} · {runtimeName(assigned.runtime)}<span className={PATH}>{displayPath(assigned.path)}</span></p>
                       {sourcesChanged ? <p className={`${WARNING} mt-4`}>Save or discard game source changes before checking or reinstalling the loader.</p> : (
                         <>
                           <LoaderDetails key={assigned.path} instance={assigned} profileId={profileId} />

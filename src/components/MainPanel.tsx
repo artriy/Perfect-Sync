@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
+import { runtimeName } from "../lib/gamePath";
 import { AnimatePresence, motion, useReducedMotion } from "motion/react";
 import { ArrowsClockwise, CaretDown, DotsThree, GameController, PencilSimple, Plus, ShareNetwork, Stack, TrashSimple, Warning } from "@phosphor-icons/react";
 import { ModRow } from "./ModRow";
@@ -241,12 +242,12 @@ export function MainPanel(props: MainPanelProps) {
               onChange={(event) => props.onSelectGameInstance(event.target.value)}
               aria-busy={props.gameInstancePending}
               className="ring-focus h-10 min-w-0 max-w-[clamp(180px,29vw,400px)] appearance-none truncate bg-transparent pr-5 font-semibold disabled:opacity-60"
-              title={selectedGame ? `${selectedGame.name} · ${selectedGame.store} · ${selectedGame.arch} · ${selectedGame.runtime}` : "Choose an original game"}
+              title={selectedGame ? `${selectedGame.name} · ${selectedGame.store} · ${selectedGame.arch} · ${runtimeName(selectedGame.runtime)}` : "Choose an original game"}
             >
               {!selectedGame && <option value="" disabled>Choose original game</option>}
               {props.gameInstances.map((instance) => (
                 <option key={instance.id} value={instance.id}>
-                  {instance.name} · {instance.arch} · {instance.runtime}
+                  {instance.name} · {instance.arch} · {runtimeName(instance.runtime)}
                 </option>
               ))}
             </select>

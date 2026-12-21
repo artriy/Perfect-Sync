@@ -23,7 +23,7 @@ import {
 import * as bridge from "./lib/bridge";
 import { CREW } from "./lib/palette";
 import { parseGithubUrl } from "./lib/github";
-import { gamePathKey } from "./lib/gamePath";
+import { gamePathKey, runtimeName } from "./lib/gamePath";
 import { isTou } from "./lib/bundles";
 import { profileCatalogIndex } from "./lib/catalogDiscovery";
 import { afterDialogsClose } from "./lib/useModalFocus";
@@ -556,7 +556,7 @@ export function App() {
     gameInstances.find((instance) => instance.id === profile?.gameInstanceId) ?? null;
   const activeGame = gameForProfile(active);
   const profileUsesTou = active?.mods.some((mod) => mod.enabled && isTou(mod.packageId)) ?? false;
-  const gameDescription = activeGame ? `${activeGame.name} · ${activeGame.arch} · ${activeGame.runtime}` : "";
+  const gameDescription = activeGame ? `${activeGame.name} · ${activeGame.arch} · ${runtimeName(activeGame.runtime)}` : "";
   const busy = operationBusy || profileMutationCount > 0;
   const activePendingModIds = useMemo(() => {
     if (!active) return new Set<string>();
@@ -1840,7 +1840,7 @@ export function App() {
           if (gamePath) {
             const inspected = await bridge.inspectGame(gamePath);
             if (inspected.sourceClean === false || inspected.arch !== selectedArch ||
-              (inspected.runtime ?? "native") !== (runtime ?? "native") ||
+              ((inspected.runtime ?? "native") !== (runtime ?? "native") && !(runtime && inspected.runtimeOptions?.includes(runtime))) ||
               (inspected.store !== "manual" && inspected.store !== store)) {
               throw new Error("The game or runtime changed during setup. Select the original folder again and review the target.");
             }
@@ -1855,7 +1855,7 @@ export function App() {
                 name: instance.name,
                 store: instanceStore,
                 arch: inspected.arch,
-                runtime: inspected.runtime ?? "native",
+                runtime: runtime ?? inspected.runtime ?? "native",
                 sourceFingerprint: undefined,
               };
               instances[instances.findIndex((candidate) => candidate.id === instance!.id)] = instance;
@@ -1868,7 +1868,7 @@ export function App() {
                 name: storeCount === 0 ? name : `${name} ${storeCount + 1}`,
                 store: instanceStore,
                 arch: inspected.arch,
-                runtime: inspected.runtime ?? "native",
+                runtime: runtime ?? inspected.runtime ?? "native",
                 sourceFingerprint: undefined,
               };
               instances.push(instance);
@@ -2202,6 +2202,7 @@ export function App() {
         profileUsesTou={profileUsesTou}
         storageWarning={settings.storageWarning}
         detected={games}
+        savedGames={settings.gameInstances}
         activeStoragePath={settings.activeStoragePath}
         defaultStoragePath={settings.defaultStoragePath}
         onMoveStorage={moveStorage}

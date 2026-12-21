@@ -2,34 +2,39 @@ import { mockIPC, mockWindows } from "@tauri-apps/api/mocks";
 import { emit } from "@tauri-apps/api/event";
 import { CATALOG, PROFILES } from "../src/data/mock";
 
-const scenario = new URLSearchParams(location.search).get("fixture");
+const query = new URLSearchParams(location.search);
+const scenario = query.get("fixture");
+const metalSharp = scenario === "metalsharp";
+const needsSetup = scenario === "setup" || metalSharp;
+const runtimes = metalSharp ? ["wine", "metalsharp-fex", "metalsharp-rosetta"] : ["native"];
+const storagePath = metalSharp ? "/Users/Player/Library/Application Support/Perfect Sync" : "C:/Storage";
 const profiles = structuredClone(PROFILES);
 const [first, second] = profiles;
 const game = {
   id: first.gameInstanceId,
   name: "Steam",
-  path: "C:/Games/Among Us",
+  path: metalSharp ? "/Users/Player/Games/steam/drive_c/Program Files (x86)/Steam/steamapps/common/Among Us" : "C:/Games/Among Us",
   store: "steam",
   arch: "x86",
-  runtime: "native",
+  runtime: runtimes[0],
   build: first.gameBuild,
   sourceFingerprint: "a".repeat(64),
   sourceFileCount: 25,
   sourceByteCount: 32768,
 };
 const settings = {
-  setupComplete: scenario !== "setup",
-  freshSourceSetupComplete: scenario !== "setup",
-  gameInstances: scenario === "setup" ? [] : [game, { ...game, name: "Other Steam", id: "other", path: "D:/家/Among Us" }],
+  setupComplete: !needsSetup,
+  freshSourceSetupComplete: !needsSetup,
+  gameInstances: needsSetup ? [] : [game, { ...game, name: "Other Steam", id: "other", path: "D:/家/Among Us" }],
   activeProfile: first.id,
   personalMods: [],
   personalLocalMods: [],
   supportLogging: false,
   hasGithubToken: false,
-  activeStoragePath: "C:/Storage",
-  defaultStoragePath: "C:/Storage",
+  activeStoragePath: storagePath,
+  defaultStoragePath: storagePath,
 };
-if (scenario === "setup") {
+if (needsSetup) {
   first.name = "First crew";
   first.mods = [];
   first.gameInstanceId = undefined;
@@ -72,8 +77,22 @@ const holds = (name) => {
   return gate;
 };
 const updateCheck = !scenario && holds("check_mod_updates");
-const touRelease = { tag: "1.7.3", assetName: "TouMira.v1.7.3-x86-steam-itch.zip", preferred: true, size: 67000000 };
-const supportsTou = (target) => target?.arch === game.arch && target.store === game.store && target.runtime === game.runtime;
+const touRelease = {
+  tag: "1.7.3",
+  assetName: metalSharp ? "TouMira.v1.7.3-x86-macOS-linux.zip" : "TouMira.v1.7.3-x86-steam-itch.zip",
+  preferred: true,
+  size: 67000000,
+};
+const supportsTou = (target) => target?.arch === game.arch && target.store === game.store && runtimes.includes(target.runtime);
+const detectedGame = (path) => ({
+  ...game, path, sourceClean: true, sourceModArtifacts: [], writable: true,
+  ...(metalSharp && { runtimeOptions: [...runtimes] }),
+});
+const settingsResponse = () => {
+  const response = clone(settings);
+  if (metalSharp) response.runtimeOptions = Object.fromEntries(response.gameInstances.map(({ id }) => [id, [...runtimes]]));
+  return response;
+};
 const prepared = new Set(settings.setupComplete ? profiles.map((profile) => profile.id) : []);
 
 async function setupTransfer(channel, phase, message, bytesTotal) {
@@ -112,13 +131,18 @@ mockIPC(async (cmd, args = {}) => {
       if (!busyAfterDownload) throw new Error("Offline during update");
       blockedUpdate = true;
       return 52;
-    case "get_settings": return clone(settings);
-    case "inspect_game": return { ...game, path: args.gamePath, sourceClean: true, sourceModArtifacts: [], writable: true };
+    case "get_settings": return settingsResponse();
+    case "inspect_game":
+      if (metalSharp && (args.gamePath !== game.path || Object.keys(args).length !== 1)) throw new Error("Inspect only the original game path");
+      return detectedGame(args.gamePath);
     case "save_settings":
+      if (metalSharp && (args.settings.runtimeOptions !== undefined || args.settings.gameInstances.some((instance) => instance.runtimeOptions !== undefined))) {
+        throw new Error("Runtime options are not persistent settings");
+      }
       Object.assign(settings, args.settings);
       settings.gameInstances = settings.gameInstances.map((instance) =>
         instance.path === game.path ? { ...instance, sourceFingerprint: game.sourceFingerprint } : instance);
-      return clone(settings);
+      return settingsResponse();
     case "list_tou_setup_options": return supportsTou(args) ? [touRelease] : [];
     case "list_install_options":
       if (args.repo === "AstralKitsune/AUnlocker") {
@@ -175,13 +199,13 @@ mockIPC(async (cmd, args = {}) => {
       return null;
     case "loader_status": {
       const ready = prepared.has(args.profileId);
-      return { gameFound: !!source, winhttp: ready, current: ready, preloader: ready, dotnet: ready, steamAppid: ready, profilePlugins: 0, gamePlugins: 0, runtime: "native", runtimeReady: true, workspaceReady: ready };
+      return { gameFound: !!source, winhttp: ready, current: ready, preloader: ready, dotnet: ready, steamAppid: ready, profilePlugins: 0, gamePlugins: 0, runtime: source?.runtime ?? game.runtime, runtimeReady: true, workspaceReady: ready };
     }
     case "list_profiles": return clone(profiles);
     case "get_catalog": return clone(CATALOG);
     case "list_levelimposter_maps":
     case "search_levelimposter_maps": return [];
-    case "detect_games": return [{ ...game, sourceClean: true, sourceModArtifacts: [], writable: true }];
+    case "detect_games": return [detectedGame(game.path)];
     case "refresh_catalog":
       if (scenario === "offline") throw new Error("Catalog unavailable (HTTP 403)");
       return CATALOG.length;
@@ -393,6 +417,78 @@ async function exerciseCatalog() {
   await until(() => button("Add mod") && !document.querySelector('[role="dialog"]'), "Catalog remained open");
 }
 
+async function exerciseMetalSharp() {
+  const fex = "MetalSharp Wine (FEX)";
+  const savedSource = () => settings.gameInstances.find((instance) => instance.id === first.gameInstanceId);
+  const targetedGame = (command) => calls.some(([cmd, args]) =>
+    cmd === command && args.profileId === first.id && args.gamePath === game.path);
+  const runWith = async (expected, next) => {
+    const picker = await until(() => Array.from(document.querySelectorAll("select")).find((node) =>
+      !node.closest("[inert]") && node.getClientRects().length && node.matches(":enabled") &&
+      (node.getAttribute("aria-label") === "Run with" || Array.from(node.labels).some((label) => label.innerText.includes("Run with")))),
+      "Missing Run with selector");
+    const options = Array.from(picker.options).filter((option) => !option.disabled);
+    assert(options.length === 3 && ["Wine", fex, "MetalSharp Wine (Rosetta)"].every((label) =>
+      options.some((option) => option.label === label)), "Wrong runtimes offered for the standalone prefix");
+    assert(picker.selectedOptions[0]?.label === expected, `Expected Run with to show ${expected}`);
+    if (!next) return;
+    picker.focus();
+    picker.value = options.find((option) => option.label === next).value;
+    picker.dispatchEvent(new Event("change", { bubbles: true }));
+    await frame();
+  };
+
+  const steam = await until(() => Array.from(document.querySelectorAll('[role="dialog"] button')).find((node) =>
+    !node.disabled && node.innerText.includes(game.path)), "Missing detected Steam prefix");
+  steam.click();
+  await runWith("Wine", fex);
+  const tou = await until(() => Array.from(document.querySelectorAll('input[type="radio"]:enabled')).find((node) =>
+    Array.from(node.labels).some((label) => label.innerText.includes("Town of Us: Mira"))), "Missing Town of Us setup choice");
+  tou.click();
+  await until(() => calls.some(([cmd, args]) => cmd === "list_tou_setup_options" && args.runtime === "metalsharp-fex" &&
+    args.arch === "x86" && args.store === "steam"), "Release lookup did not use the selected FEX runtime");
+  await click("Review setup");
+  const install = await until(() => button("Install Town of Us"), "Missing Town of Us review");
+  const review = install.closest('[role="dialog"]').innerText;
+  assert(review.includes(fex) && review.includes("TouMira.v1.7.3-x86-macOS-linux.zip"), "Review lost FEX or the Mac release");
+  const staging = holds("sync_profile");
+  install.click();
+  await until(() => !gates.has("sync_profile"), "Town of Us was not staged");
+  assert(targetedGame("sync_profile") && savedSource()?.runtime === "metalsharp-fex", "Staging did not use the saved FEX source");
+  assert(calls.some(([cmd, args]) => cmd === "install_asset" && args.profileId === first.id &&
+    args.assetName === touRelease.assetName && args.confirmed), "The reviewed Mac release was not installed");
+  staging.resolve();
+  await click(`Launch ${first.name}`);
+  await click(`Stop ${first.name}`);
+  await until(() => session === "stopped" && button(`Launch ${first.name}`), "Profile did not stop");
+  assert(settings.setupComplete && targetedGame("launch_profile") && savedSource()?.path === game.path &&
+    savedSource().runtime === "metalsharp-fex", "Launch lost the FEX profile assignment");
+
+  const setupWrites = count("save_settings");
+  await click("Settings");
+  await click("Game sources");
+  await runWith(fex, "Wine");
+  await click("Review changes");
+  const save = await until(() => button("Save changes"), "Missing runtime change review");
+  const changes = save.closest('[role="dialog"]').innerText;
+  assert(changes.includes(game.path) && /\bWine\b(?!\s*\()/.test(changes), "Review omitted the new Wine runtime or original folder");
+  assert(count("save_settings") === setupWrites, "Runtime changed before approval");
+  const denied = holds("save_settings");
+  save.click();
+  await until(() => !gates.has("save_settings"), "Missing settings save");
+  denied.reject(new Error("Settings are read-only"));
+  await until(() => button("Save changes")?.closest('[role="dialog"]').innerText.includes("Settings are read-only"),
+    "Failed runtime save did not offer a retry");
+  assert(savedSource()?.runtime === "metalsharp-fex", "Failed save changed the persisted runtime");
+  await click("Save changes");
+  await until(() => button("Settings") && !document.querySelector('[role="dialog"]'), "Saving Wine did not close settings");
+  assert(savedSource()?.path === game.path && savedSource().runtime === "wine", "Settings did not persist Wine for this profile");
+  await click("Settings");
+  await click("Game sources");
+  await runWith("Wine");
+  await dismiss();
+}
+
 async function exercise() {
   await until(() => button("Apply only"), "Cold link missing");
   assert(count("preview_code") === 1, "Cold link replayed");
@@ -549,8 +645,9 @@ async function exercise() {
 
 try {
   await import("../src/main.tsx");
-  if (!scenario) {
-    await exercise();
+  if (!scenario || (metalSharp && query.get("run") === "1")) {
+    if (metalSharp) await exerciseMetalSharp();
+    else await exercise();
     document.title = "PASS: renderer checks";
     console.info(document.title);
   }

@@ -1736,7 +1736,7 @@ pub fn install_tou_package(
         crate::tou_cosmetics::validate_package_files(|name| {
             regular_nonempty(&package_root.join("BepInEx").join(name))
         })?;
-        if runtime == Runtime::Crossover {
+        if runtime.uses_mac_wine_supervisor() {
             let patcher = package_root.join(THETA_SPLASH_PATCHER);
             if patcher.try_exists()? {
                 fs::remove_file(patcher)?;
@@ -3854,7 +3854,7 @@ mod tests {
     }
 
     #[test]
-    fn current_tou_package_owns_cosmetics_and_suppresses_only_the_crossover_splash_patcher() {
+    fn current_tou_package_owns_cosmetics_and_suppresses_only_the_mac_wine_splash_patcher() {
         let tmp = tempfile::tempdir().unwrap();
         let game = tmp.path().join("game");
         fs::create_dir(&game).unwrap();
@@ -3885,6 +3885,10 @@ mod tests {
         assert!(!game.join("TouMira-x64-Release").exists());
         let log = game.join("BepInEx/patchers/ThetaHalo.SplashScreen/splash.log");
         fs::write(&log, b"local log").unwrap();
+        install_tou_package(&zip, &game, "b1", "be.999", Runtime::MetalsharpFex).unwrap();
+        assert!(!splash.exists());
+        assert!(gc.is_file());
+        assert!(tou_package_is_current(&game, "b1").unwrap());
         install_tou_package(&zip, &game, "a2", "be.999", Runtime::Crossover).unwrap();
         assert!(!splash.exists());
         assert!(gc.is_file());

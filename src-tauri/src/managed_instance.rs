@@ -849,12 +849,18 @@ fn instance_slot(id: &str) -> String {
     digest[..32].to_string()
 }
 
-fn source_record_id_parts(fingerprint: &str, path: &str) -> String {
-    sha256_bytes(format!("{fingerprint}\0{path}").as_bytes())
+fn source_record_id_parts(fingerprint: &str, path: &str, runtime: Runtime) -> String {
+    let engine = match runtime {
+        Runtime::Metalsharp => "\0metalsharp",
+        Runtime::MetalsharpFex => "\0metalsharp-fex",
+        Runtime::MetalsharpRosetta => "\0metalsharp-rosetta",
+        _ => "",
+    };
+    sha256_bytes(format!("{fingerprint}\0{path}{engine}").as_bytes())
 }
 
 fn source_record_id(record: &SourceRecord) -> String {
-    source_record_id_parts(&record.fingerprint, &record.path)
+    source_record_id_parts(&record.fingerprint, &record.path, record.runtime)
 }
 
 fn legacy_source_record_path(instance_id: &str) -> PathBuf {
@@ -1019,7 +1025,7 @@ fn managed_source(record: SourceRecord) -> ManagedSource {
 fn load_source_record(instance: &GameInstance) -> Result<Option<ManagedSource>, String> {
     let records = load_instance_source_records(&instance.id)?;
     let selected = if let Some(fingerprint) = instance.source_fingerprint.as_deref() {
-        let record_id = source_record_id_parts(fingerprint, &instance.path);
+        let record_id = source_record_id_parts(fingerprint, &instance.path, instance.runtime);
         records
             .into_iter()
             .find(|record| source_record_id(record) == record_id)
@@ -3535,6 +3541,33 @@ mod tests {
             record.fingerprint = manifest_digest(&record.files).unwrap();
             assert!(validate_source_record(&record).is_err(), "{path}");
         }
+    }
+
+    #[test]
+    fn switching_metalsharp_engines_preserves_each_saved_source() {
+        with_managed_root(|_| {
+            let game = game_tree();
+            let mut instance = game_instance(game.path(), "source", None);
+            instance.runtime = Runtime::Wine;
+            let original = record_source(&instance).unwrap();
+            instance.source_fingerprint = Some(original.record.fingerprint.clone());
+            let choices = [
+                Runtime::MetalsharpFex,
+                Runtime::MetalsharpRosetta,
+                Runtime::Metalsharp,
+            ];
+            for engine in choices {
+                instance.runtime = engine;
+                assert!(saved_source(&instance).unwrap().is_none());
+                record_source(&instance).unwrap();
+            }
+            for engine in choices.into_iter().chain([Runtime::Wine]) {
+                instance.runtime = engine;
+                let saved = saved_source(&instance).unwrap().unwrap();
+                assert_eq!(saved.record.runtime, engine);
+                assert_eq!(saved.record.fingerprint, original.record.fingerprint);
+            }
+        });
     }
 
     #[test]

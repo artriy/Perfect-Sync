@@ -461,10 +461,17 @@ mod tests {
     #[test]
     fn selects_only_matching_store_and_runtime_before_size_lookup() {
         let mut release = resolver::parse_release(RELEASE).unwrap();
-        let proton = select_release_asset(&release, "x86", Store::Steam, Runtime::Proton)
-            .unwrap()
-            .unwrap();
-        assert_eq!(proton.name, "TouMirav1.6.3b2-x86-macOS-linux.zip");
+        for runtime in [
+            Runtime::Proton,
+            Runtime::Metalsharp,
+            Runtime::MetalsharpFex,
+            Runtime::MetalsharpRosetta,
+        ] {
+            let asset = select_release_asset(&release, "x86", Store::Steam, runtime)
+                .unwrap()
+                .unwrap();
+            assert_eq!(asset.name, "TouMirav1.6.3b2-x86-macOS-linux.zip");
+        }
         assert!(matches!(
             select_release_asset(&release, "x86", Store::Epic, Runtime::Native),
             Err(CosmeticsError::MissingPack { .. })
@@ -555,6 +562,9 @@ mod tests {
                 Runtime::Wine,
                 Runtime::Proton,
                 Runtime::Crossover,
+                Runtime::Metalsharp,
+                Runtime::MetalsharpFex,
+                Runtime::MetalsharpRosetta,
             ] {
                 assert_eq!(
                     select_release_asset(&release, "x64", store, runtime)

@@ -6,6 +6,7 @@ use perfect_sync_core::types::{Arch, Runtime, Store};
 use perfect_sync_core::{compat, game, process};
 use secrecy::{ExposeSecret, SecretString};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -111,6 +112,8 @@ pub enum TokenAction {
 pub struct SettingsView {
     #[serde(flatten)]
     pub settings: Settings,
+    #[serde(skip_serializing_if = "HashMap::is_empty")]
+    pub runtime_options: HashMap<String, Vec<Runtime>>,
     pub has_github_token: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub recovery_warning: Option<String>,
@@ -789,6 +792,18 @@ fn make_view(settings: Settings, has_github_token: bool) -> SettingsView {
     let active = managed_data_dir();
     let default = default_managed_data_dir();
     SettingsView {
+        runtime_options: settings
+            .game_instances
+            .iter()
+            .filter_map(|instance| {
+                let options = compat::runtime_options(
+                    Path::new(&instance.path),
+                    instance.store,
+                    instance.runtime,
+                );
+                (options.len() > 1).then(|| (instance.id.clone(), options))
+            })
+            .collect(),
         settings,
         has_github_token,
         recovery_warning: None,
@@ -1296,6 +1311,7 @@ mod tests {
     fn settings_view_exposes_only_credential_presence() {
         let view = SettingsView {
             settings: Settings::default(),
+            runtime_options: HashMap::new(),
             has_github_token: true,
             recovery_warning: None,
             active_storage_path: "C:\\Perfect-Sync".into(),

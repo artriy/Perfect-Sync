@@ -7,12 +7,14 @@
 //! discovery so every host branch can be tested on every build machine.
 
 use crate::process::{LaunchSpec, GAME_EXE};
-use crate::types::Runtime;
+use crate::types::{Runtime, Store};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+pub(crate) mod metalsharp;
 
 /// Among Us Steam app id (its Proton prefix lives at `compatdata/<id>/pfx`).
 pub const STEAM_APP_ID: &str = "945360";
@@ -92,7 +94,16 @@ pub fn classify_runtime(
     // Nonexistent paths (including pure test fixtures) keep their original form.
     let canonical = fs::canonicalize(game_dir).ok();
     let structural = canonical.as_deref().unwrap_or(game_dir);
-    if let Some(prefix) = wine_prefix_from_game(structural) {
+    let prefix = wine_prefix_from_game(structural);
+    if host == HostPlatform::Macos {
+        if let Some(selected) = hint.filter(|runtime| runtime.is_metalsharp()) {
+            return (selected, prefix);
+        }
+        if hint.is_none() && prefix.as_deref().is_some_and(metalsharp::is_managed_prefix) {
+            return (Runtime::Metalsharp, prefix);
+        }
+    }
+    if let Some(prefix) = prefix {
         let detected = runtime_from_bottle_path(structural);
         let runtime = hint.filter(|r| is_bottle_runtime(*r)).unwrap_or(detected);
         return (runtime, Some(prefix));
@@ -131,7 +142,38 @@ pub fn resolve_for_host(
     host: HostPlatform,
     hint: Option<Runtime>,
 ) -> RuntimeContext {
-    let (runtime, mut prefix) = classify_runtime(game_dir, host, hint);
+    resolve_install(game_dir, host, hint, Store::Manual)
+}
+
+pub fn resolve_source(game_dir: &Path, store: Store, runtime: Runtime) -> RuntimeContext {
+    resolve_install(game_dir, current_host(), Some(runtime), store)
+}
+
+fn resolve_install(
+    game_dir: &Path,
+    host: HostPlatform,
+    hint: Option<Runtime>,
+    store: Store,
+) -> RuntimeContext {
+    let (mut runtime, mut prefix) = classify_runtime(game_dir, host, hint);
+    if host == HostPlatform::Macos
+        && (runtime.is_metalsharp()
+            || runtime == Runtime::Wine && (hint.is_none() || prefix.is_none()))
+    {
+        let store = if store == Store::Manual {
+            crate::game::store_for_path(game_dir, store)
+        } else {
+            store
+        };
+        if let Some((selected, selected_prefix)) =
+            metalsharp::select(game_dir, store, runtime, prefix.as_deref())
+        {
+            if hint.is_none() {
+                runtime = selected;
+            }
+            prefix = selected_prefix;
+        }
+    }
     if runtime == Runtime::Wine && prefix.is_none() {
         prefix = default_wine_prefix();
     }
@@ -255,6 +297,32 @@ fn find_binary(names: &[&str]) -> Option<PathBuf> {
         }
     }
     None
+}
+
+pub fn source_store(game_dir: &Path, context: &RuntimeContext) -> Store {
+    let store = crate::game::store_for_path(game_dir, Store::Manual);
+    if store == Store::Manual && context.host == HostPlatform::Macos {
+        if let Some(prefix) = &context.prefix {
+            if let Some(managed) = metalsharp::managed_store(prefix) {
+                return managed;
+            }
+            if (context.runtime.is_metalsharp() || context.runtime == Runtime::Wine)
+                && crate::game::metalsharp::registered(prefix, Store::Epic, game_dir)
+            {
+                return Store::Epic;
+            }
+        }
+    }
+    store
+}
+
+pub fn runtime_options(game_dir: &Path, store: Store, current: Runtime) -> Vec<Runtime> {
+    if current_host() != HostPlatform::Macos
+        || !(current == Runtime::Wine || current.is_metalsharp())
+    {
+        return Vec::new();
+    }
+    metalsharp::options(game_dir, store, current)
 }
 
 fn find_flatpak() -> Option<PathBuf> {
@@ -392,6 +460,9 @@ fn find_launcher(
         Runtime::Native => (None, Vec::new()),
         Runtime::Proton => (prefix.and_then(proton_launcher), vec!["run".into()]),
         Runtime::Wine => (find_binary(&["wine", "wine64"]), Vec::new()),
+        Runtime::Metalsharp | Runtime::MetalsharpFex | Runtime::MetalsharpRosetta => {
+            (metalsharp::launcher(runtime), Vec::new())
+        }
         Runtime::Crossover => {
             let mut args = Vec::new();
             if let Some(name) = bottle_name(prefix) {
@@ -430,8 +501,11 @@ fn runtime_fallback(runtime: Runtime) -> &'static str {
     match runtime {
         Runtime::Native => GAME_EXE,
         Runtime::Proton => "proton",
-        Runtime::Wine => "wine",
-        Runtime::Crossover => "wine",
+        Runtime::Wine
+        | Runtime::Crossover
+        | Runtime::Metalsharp
+        | Runtime::MetalsharpFex
+        | Runtime::MetalsharpRosetta => "wine",
         Runtime::Whisky => "wine64",
         Runtime::Bottles => "bottles-cli",
     }
@@ -490,6 +564,9 @@ fn wine_environment(
         if matches!(ctx.runtime, Runtime::Wine | Runtime::Whisky) {
             env.push(("WINEPREFIX".into(), prefix.as_os_str().to_owned()));
         }
+    }
+    if ctx.runtime.is_metalsharp() {
+        env.extend(metalsharp::environment(ctx, false));
     }
     if ctx.runtime == Runtime::Proton {
         if let Some(compatdata) = ctx.prefix.as_deref().and_then(Path::parent) {
@@ -554,11 +631,19 @@ pub fn build_program_spec(program: &Path, cwd: &Path, ctx: &RuntimeContext) -> L
                 error,
             }
         }
-        Runtime::Wine | Runtime::Crossover | Runtime::Whisky | Runtime::Bottles => {
+        Runtime::Wine
+        | Runtime::Crossover
+        | Runtime::Whisky
+        | Runtime::Bottles
+        | Runtime::Metalsharp
+        | Runtime::MetalsharpFex
+        | Runtime::MetalsharpRosetta => {
             let mut env = wine_environment(ctx, std::env::var_os("WINEDLLOVERRIDES"));
             let mut args = ctx.launcher_args.clone();
             args.push(program.as_os_str().to_owned());
-            let error = if ctx.launcher.is_none() {
+            let error = if ctx.runtime.is_metalsharp() {
+                validate_metalsharp(ctx).err()
+            } else if ctx.launcher.is_none() {
                 Some(match ctx.runtime {
                     Runtime::Crossover => "Could not find CrossOver's command-line Wine launcher. Install CrossOver in the system or user Applications folder, then retry.".to_string(),
                     Runtime::Whisky => "Could not find Whisky's Wine launcher. Install the Whisky runtime, then retry.".to_string(),
@@ -596,6 +681,37 @@ pub fn build_program_spec(program: &Path, cwd: &Path, ctx: &RuntimeContext) -> L
             }
         }
     }
+}
+
+pub fn validate_metalsharp(ctx: &RuntimeContext) -> Result<(), String> {
+    if ctx.host != HostPlatform::Macos || !ctx.runtime.is_metalsharp() {
+        return Err("MetalSharp Wine requires macOS on Apple silicon.".into());
+    }
+    if ctx.launcher.is_none() {
+        return Err(match ctx.runtime {
+            Runtime::MetalsharpFex => "Could not find MetalSharp-Wine.app. Install the FEX build in Applications or choose a different runtime in Game sources.",
+            Runtime::MetalsharpRosetta => "Could not find MetalSharp-Wine-x86_64.app. Install the Rosetta build in Applications or choose a different runtime in Game sources.",
+            _ => "Could not find MetalSharp’s active Wine runtime. Finish setup in MetalSharp and start your store there first.",
+        }.into());
+    }
+    if !ctx.prefix.as_deref().is_some_and(metalsharp::initialized) {
+        return Err("No initialized MetalSharp Wine prefix was found for this game. Start the game in its store first, then select the original game inside that prefix or its registered library.".into());
+    }
+    Ok(())
+}
+
+pub fn metalsharp_steam_spec(steam: &Path, ctx: &RuntimeContext) -> Result<LaunchSpec, String> {
+    validate_metalsharp(ctx)?;
+    Ok(LaunchSpec {
+        program: ctx
+            .launcher
+            .clone()
+            .ok_or("Missing MetalSharp Wine launcher")?,
+        args: vec![steam.as_os_str().to_owned(), "-silent".into()],
+        cwd: steam.parent().ok_or("Missing Steam folder")?.to_path_buf(),
+        env: metalsharp::environment(ctx, true),
+        error: None,
+    })
 }
 
 /// Build the concrete launch invocation for Among Us.

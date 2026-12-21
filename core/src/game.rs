@@ -9,6 +9,8 @@ use serde::Serialize;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+pub(crate) mod metalsharp;
+
 /// Steam application id for Among Us.
 pub const STEAM_APP_ID: &str = "945360";
 
@@ -646,6 +648,22 @@ fn locate_wine_prefixes(found: &mut Vec<GameInstall>, home: &Path, explicit_pref
     }
 }
 
+fn locate_metalsharp(found: &mut Vec<GameInstall>) {
+    for (prefix, store, runtime) in crate::compat::metalsharp::prefixes() {
+        let before = found.len();
+        metalsharp::locate(&prefix, store, runtime, found);
+        if found.len() != before {
+            continue;
+        }
+        if let Some(game_dir) = find_exe_dir(&prefix.join("drive_c"), 5) {
+            let detected = store_for_path(&game_dir, store);
+            if store == Store::Manual || store == detected {
+                metalsharp::add_game(&game_dir, detected, runtime, found);
+            }
+        }
+    }
+}
+
 /// Detection beyond Steam: Epic on Windows; Wine/CrossOver/Whisky/Bottles off it.
 fn locate_other() -> Vec<GameInstall> {
     let mut found = Vec::new();
@@ -672,6 +690,9 @@ fn locate_other() -> Vec<GameInstall> {
         }
         return found;
     };
+    if cfg!(target_os = "macos") {
+        locate_metalsharp(&mut found);
+    }
     locate_wine_prefixes(&mut found, &home, explicit_prefix.as_deref());
     if cfg!(target_os = "macos") {
         locate_bottles(
@@ -697,11 +718,16 @@ fn locate_other() -> Vec<GameInstall> {
 /// Best-effort detection across stores + runtimes on the current machine.
 pub fn locate_all() -> Vec<GameInstall> {
     let mut found = Vec::new();
+    if cfg!(target_os = "macos") {
+        found = locate_other();
+    }
     for (install, _) in steam_installs() {
         push_unique_install(&mut found, install);
     }
-    for install in locate_other() {
-        push_unique_install(&mut found, install);
+    if !cfg!(target_os = "macos") {
+        for install in locate_other() {
+            push_unique_install(&mut found, install);
+        }
     }
     found
 }

@@ -1,7 +1,8 @@
 
 export type Arch = "x86" | "x64";
 export type Store = "steam" | "epic" | "itch" | "msstore" | "manual";
-export type Runtime = "native" | "proton" | "wine" | "crossover" | "whisky" | "bottles";
+export type Runtime = "native" | "proton" | "wine" | "crossover" | "whisky" | "bottles"
+  | "metalsharp" | "metalsharp-fex" | "metalsharp-rosetta";
 export type Trust = "trusted" | "community" | "flagged";
 export type GithubTokenAction =
   | { kind: "unchanged" }
@@ -128,6 +129,7 @@ export interface GameInstall {
   arch: Arch;
   /** how the game runs: native (Windows) or via Proton/Wine/CrossOver */
   runtime?: Runtime;
+  runtimeOptions?: Runtime[];
   /** detected Among Us build/version when readable */
   build?: string;
   /** legacy writability diagnostic; Perfect Sync never writes to the original source */
@@ -176,6 +178,7 @@ export interface PersonalMod {
 
 export interface Settings {
   gameInstances: GameInstance[];
+  runtimeOptions?: Record<string, Runtime[]>;
   personalMods: PersonalMod[];
   /** local DLLs that should be installed into every profile */
   personalLocalMods?: PersonalLocalMod[];

@@ -714,6 +714,7 @@ let browserSettings: Settings = {
 
 function settingsPayload(settings: Settings) {
   const {
+    runtimeOptions: _runtimeOptions,
     hasGithubToken: _hasGithubToken,
     recoveryWarning: _recoveryWarning,
     activeStoragePath: _activeStoragePath,
@@ -721,6 +722,9 @@ function settingsPayload(settings: Settings) {
     storageWarning: _storageWarning,
     ...payload
   } = settings;
+  if (payload.gameInstances.some((instance) => instance.runtimeOptions)) {
+    payload.gameInstances = payload.gameInstances.map(({ runtimeOptions: _options, ...instance }) => instance);
+  }
   return payload;
 }
 

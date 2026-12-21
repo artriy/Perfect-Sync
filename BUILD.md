@@ -85,7 +85,7 @@ the packaging command.
 | Windows x64 | MSI and NSIS installers | Primary target; launches the Windows game natively |
 | Linux x64 | DEB, RPM, and AppImage | Experimental; native Perfect Sync app launches the Windows game through Proton, Wine, or Bottles |
 | macOS x64 | DMG | Experimental; native Perfect Sync app launches the Windows game through CrossOver, Whisky, or Wine |
-| macOS arm64 | DMG | Experimental; native Perfect Sync app launches the Windows game through CrossOver, Whisky, or Wine |
+| macOS arm64 | DMG | Experimental; launches the Windows game through MetalSharp, CrossOver, Whisky, or Wine |
 
 These packages compiling, passing tests, and having valid container/file structure in
 CI is **build validation**, not proof of correct behavior on real hardware or with a
@@ -93,6 +93,26 @@ particular game version, store client, prefix, bottle, or compatibility runtime.
 Linux/macOS game integration still requires representative real-host end-to-end
 validation. A protected native Microsoft Store / Game Pass copy under `WindowsApps`
 must be copied to a normal writable folder before Perfect Sync can manage that copy.
+
+### MetalSharp on Apple silicon
+
+Install the Windows version of Among Us through Steam or Epic and launch it once
+before setup. Close the game, then choose its original folder in Perfect Sync.
+
+- **MetalSharp app:** Perfect Sync uses the app’s active Wine runtime and store
+  prefix under `~/.metalsharp` or `METALSHARP_HOME`, including registered external
+  libraries. Switch engines in MetalSharp.
+- **[Standalone MetalSharp Wine](https://github.com/metalsharp/MetalSharp-Wine):**
+  Put `MetalSharp-Wine.app` (FEX, no Rosetta required) or
+  `MetalSharp-Wine-x86_64.app` (Rosetta) in `/Applications` or `~/Applications`.
+  Perfect Sync looks for initialized prefixes in `~/Games`, `~/.wine`, and the
+  `WINEPREFIX` passed to Perfect Sync. For a custom prefix, select the game under
+  its `drive_c` manually. If multiple engines are available, choose **Run with**
+  during setup or in **Settings → Game sources**.
+
+Close the store and game before changing Wine engines. Perfect Sync starts the
+Windows Steam client in the selected prefix if needed. Epic launches use
+EpicGamesStarter. The BepInEx override applies to the game launch, not Steam.
 
 ## Release workflow
 

@@ -1371,6 +1371,23 @@ mod query_tests {
     }
 
     #[test]
+    fn metalsharp_dispatch_and_other_prefixes_do_not_own_the_managed_game() {
+        let game = Path::new("/Users/player/Perfect Sync/current/Among Us.exe");
+        let output = concat!(
+            "51 S /bin/sh /Users/player/.metalsharp/runtime/wine/bin/wine /Users/player/Perfect Sync/current/Among Us.exe\n",
+            "52 S /Applications/MetalSharp-Wine.app/Contents/MacOS/wine Z:\\Users\\player\\Perfect Sync\\current\\Among Us.exe\n",
+            "53 S /Applications/MetalSharp-Wine-x86_64.app/Contents/MacOS/wine Z:\\Other\\Among Us.exe\n",
+            "54 S /Applications/MetalSharp-Wine.app/Contents/MacOS/wine Among Us.exe.backup\n",
+        );
+        let candidates = unix_game_candidates(output.as_bytes(), game);
+        assert_eq!(candidates, [51, 52, 53]);
+        assert_eq!(
+            lsof_process_ids(Some(0), b"p51\nf1\np52\nfmem\n", &candidates).unwrap(),
+            [52]
+        );
+    }
+
+    #[test]
     fn unix_process_matching_accepts_exact_crossover_path_forms() {
         let game = Path::new("/Users/u/Perfect Sync/Main/current/Among Us.exe");
         let output = concat!(

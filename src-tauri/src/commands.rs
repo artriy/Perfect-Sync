@@ -83,12 +83,12 @@ const MAX_PROFILE_RECOVERY_JOURNAL_BYTES: u64 = 1_024;
 const MAX_RECURSIVE_COPY_FILES: usize = 200_000;
 const MAX_RECURSIVE_COPY_BYTES: u64 = 32 * 1024 * 1024 * 1024;
 const MAX_ERROR_LOG_BYTES: u64 = 256 * 1024 * 1024;
-const CROSSOVER_GAME_START_TIMEOUT: Duration = Duration::from_secs(300);
-const CROSSOVER_GAME_STABILITY: Duration = Duration::from_secs(3);
-const CROSSOVER_STEAM_STABILITY: Duration = Duration::from_secs(10);
-const CROSSOVER_STEAM_START_TIMEOUT: Duration = Duration::from_secs(60);
-const CROSSOVER_OUTPUT_BYTES_PER_STREAM: usize = 8 * 1024;
-const CROSSOVER_OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+const MAC_WINE_GAME_START_TIMEOUT: Duration = Duration::from_secs(300);
+const MAC_WINE_GAME_STABILITY: Duration = Duration::from_secs(3);
+const MAC_WINE_STEAM_STABILITY: Duration = Duration::from_secs(10);
+const MAC_WINE_STEAM_START_TIMEOUT: Duration = Duration::from_secs(60);
+const MAC_WINE_OUTPUT_BYTES_PER_STREAM: usize = 8 * 1024;
+const MAC_WINE_OUTPUT_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_SUPPORT_EVENT_BYTES: usize = 64 * 1024;
 static MUTATION_LOCK: Mutex<()> = Mutex::new(());
 static LAUNCH_PENDING: LazyLock<Mutex<HashSet<String>>> =
@@ -348,7 +348,7 @@ fn spawn_launch(
     outcome
 }
 
-fn wait_for_crossover_process(
+fn wait_for_mac_wine_process(
     executable: &Path,
     process_name: &str,
     timeout: Duration,
@@ -364,7 +364,7 @@ fn wait_for_crossover_process(
         || {
             poll_launcher()?;
             readiness(executable).map_err(|error| {
-                format!("Could not verify whether CrossOver started {process_name}: {error}")
+                format!("Could not verify whether Wine started {process_name}: {error}")
             })
         },
         || started.elapsed(),
@@ -394,7 +394,7 @@ fn wait_for_readiness(
             }
             interval = Duration::from_millis(100);
         } else if ready_since.is_some() {
-            return Err(format!("{process_name} stopped meeting launch readiness before remaining ready for {} during startup.", crossover_timeout_label(stability)));
+            return Err(format!("{process_name} stopped meeting launch readiness before remaining ready for {} during startup.", mac_wine_timeout_label(stability)));
         }
         sleep(interval.min(timeout - now));
         if !ready {
@@ -405,35 +405,35 @@ fn wait_for_readiness(
 }
 
 #[derive(Default)]
-struct CrossoverOutputStream {
+struct MacWineOutputStream {
     bytes: Vec<u8>,
     truncated: bool,
     closed: bool,
     read_error: Option<String>,
 }
 
-struct CrossoverOutputCapture {
-    stdout: Option<Arc<Mutex<CrossoverOutputStream>>>,
-    stderr: Option<Arc<Mutex<CrossoverOutputStream>>>,
+struct MacWineOutputCapture {
+    stdout: Option<Arc<Mutex<MacWineOutputStream>>>,
+    stderr: Option<Arc<Mutex<MacWineOutputStream>>>,
 }
 
-impl CrossoverOutputCapture {
+impl MacWineOutputCapture {
     fn new(launcher: &mut std::process::Child) -> Self {
         Self {
-            stdout: launcher.stdout.take().map(drain_crossover_output),
-            stderr: launcher.stderr.take().map(drain_crossover_output),
+            stdout: launcher.stdout.take().map(drain_mac_wine_output),
+            stderr: launcher.stderr.take().map(drain_mac_wine_output),
         }
     }
 
     fn snapshot(&self) -> String {
         let mut diagnostic = String::new();
-        append_crossover_output(&mut diagnostic, "stdout", self.stdout.as_ref());
-        append_crossover_output(&mut diagnostic, "stderr", self.stderr.as_ref());
+        append_mac_wine_output(&mut diagnostic, "stdout", self.stdout.as_ref());
+        append_mac_wine_output(&mut diagnostic, "stderr", self.stderr.as_ref());
         diagnostic
     }
 
     fn finish(self) -> String {
-        let deadline = Instant::now() + CROSSOVER_OUTPUT_DRAIN_TIMEOUT;
+        let deadline = Instant::now() + MAC_WINE_OUTPUT_DRAIN_TIMEOUT;
         while !self.is_closed() {
             let now = Instant::now();
             if now >= deadline {
@@ -453,10 +453,10 @@ impl CrossoverOutputCapture {
     }
 }
 
-fn drain_crossover_output(
+fn drain_mac_wine_output(
     mut reader: impl Read + Send + 'static,
-) -> Arc<Mutex<CrossoverOutputStream>> {
-    let stream = Arc::new(Mutex::new(CrossoverOutputStream::default()));
+) -> Arc<Mutex<MacWineOutputStream>> {
+    let stream = Arc::new(Mutex::new(MacWineOutputStream::default()));
     let writer = Arc::clone(&stream);
     std::thread::spawn(move || {
         let mut chunk = [0_u8; 4096];
@@ -467,16 +467,16 @@ fn drain_crossover_output(
                     let Ok(mut output) = writer.lock() else {
                         return;
                     };
-                    if read >= CROSSOVER_OUTPUT_BYTES_PER_STREAM {
+                    if read >= MAC_WINE_OUTPUT_BYTES_PER_STREAM {
                         output.bytes.clear();
                         output.bytes.extend_from_slice(
-                            &chunk[read - CROSSOVER_OUTPUT_BYTES_PER_STREAM..read],
+                            &chunk[read - MAC_WINE_OUTPUT_BYTES_PER_STREAM..read],
                         );
                         output.truncated = true;
                         continue;
                     }
                     let overflow = (output.bytes.len() + read)
-                        .saturating_sub(CROSSOVER_OUTPUT_BYTES_PER_STREAM);
+                        .saturating_sub(MAC_WINE_OUTPUT_BYTES_PER_STREAM);
                     if overflow > 0 {
                         output.bytes.drain(..overflow);
                         output.truncated = true;
@@ -511,7 +511,7 @@ fn redact_user_paths_and_tokens(mut text: String) -> String {
         .into_owned()
 }
 
-fn redact_crossover_text(text: String) -> String {
+fn redact_mac_wine_text(text: String) -> String {
     if settings::cache_dir_if_initialized().is_some() {
         if let Ok(saved) = settings::load() {
             return redact_sensitive(text, &saved);
@@ -544,17 +544,17 @@ pub fn record_support_event(level: String, message: String) -> Result<(), String
         "error" => log::Level::Error,
         _ => return Err("Unsupported support log level.".into()),
     };
-    let message = redact_crossover_text(support_log_message(message));
+    let message = redact_mac_wine_text(support_log_message(message));
     if !message.trim().is_empty() {
         log::log!(target: "perfect_sync::support", level, "{message}");
     }
     Ok(())
 }
 
-fn append_crossover_output(
+fn append_mac_wine_output(
     diagnostic: &mut String,
     name: &str,
-    stream: Option<&Arc<Mutex<CrossoverOutputStream>>>,
+    stream: Option<&Arc<Mutex<MacWineOutputStream>>>,
 ) {
     let Some(stream) = stream else {
         return;
@@ -566,7 +566,7 @@ fn append_crossover_output(
         .chars()
         .filter(|character| !character.is_control() || matches!(character, '\n' | '\r' | '\t'))
         .collect();
-    let text = redact_crossover_text(text);
+    let text = redact_mac_wine_text(text);
     let text = if stream.truncated {
         text.split_once('\n')
             .map_or("<partial line omitted>", |(_, complete)| complete)
@@ -577,7 +577,7 @@ fn append_crossover_output(
     if text.is_empty() && stream.read_error.is_none() {
         return;
     }
-    diagnostic.push_str("\nCrossOver ");
+    diagnostic.push_str("\nWine ");
     diagnostic.push_str(name);
     diagnostic.push_str(" (recent output, capped at 8 KiB");
     if stream.truncated {
@@ -594,25 +594,25 @@ fn append_crossover_output(
     }
 }
 
-fn with_crossover_output(mut message: String, diagnostic: String) -> String {
+fn with_mac_wine_output(mut message: String, diagnostic: String) -> String {
     if !diagnostic.is_empty() {
         message.push_str(&diagnostic);
     }
     message
 }
 
-fn crossover_exit_error(status: std::process::ExitStatus, diagnostic: String) -> String {
+fn mac_wine_exit_error(status: std::process::ExitStatus, diagnostic: String) -> String {
     let message = if status.success() {
-        "CrossOver's attached wrapper exited successfully before the exact managed Among Us process presented a usable game window. Verify the selected bottle and CrossOver installation, then retry.".to_string()
+        "Wine's attached wrapper exited successfully before the exact managed Among Us process presented a usable game window. Verify the selected prefix and Wine installation, then retry.".to_string()
     } else {
         format!(
-            "CrossOver's attached wrapper exited with {status} before the exact managed Among Us process presented a usable game window. Verify the selected bottle and CrossOver installation, then retry."
+            "Wine's attached wrapper exited with {status} before the exact managed Among Us process presented a usable game window. Verify the selected prefix and Wine installation, then retry."
         )
     };
-    with_crossover_output(message, diagnostic)
+    with_mac_wine_output(message, diagnostic)
 }
 
-fn crossover_timeout_label(timeout: Duration) -> String {
+fn mac_wine_timeout_label(timeout: Duration) -> String {
     if timeout.as_millis().is_multiple_of(60_000) {
         let minutes = timeout.as_secs() / 60;
         format!(
@@ -630,8 +630,9 @@ fn crossover_timeout_label(timeout: Duration) -> String {
     }
 }
 
-fn crossover_command(
+fn mac_wine_command(
     specification: &process::LaunchSpec,
+    runtime: Runtime,
     interactive: bool,
 ) -> io::Result<std::process::Command> {
     if let Some(message) = &specification.error {
@@ -654,24 +655,37 @@ fn crossover_command(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .args(&specification.args);
+    if runtime.is_metalsharp() {
+        for key in [
+            "WINELOADER",
+            "WINESERVER",
+            "WINEDLLPATH",
+            "WINEDLLOVERRIDES",
+            "CX_BOTTLE",
+            "CX_BOTTLE_PATH",
+            "CX_ROOT",
+        ] {
+            command.env_remove(key);
+        }
+    }
     for (key, value) in &specification.env {
         command.env(key, value);
     }
     Ok(command)
 }
 
-fn crossover_steam_client(
+fn mac_wine_steam_client(
     source_game_dir: &Path,
     context: &compat::RuntimeContext,
 ) -> Result<PathBuf, String> {
     let prefix = context
         .prefix
         .as_deref()
-        .ok_or("The selected CrossOver Steam source has no bottle prefix.")?;
+        .ok_or("The selected Steam source has no Wine prefix.")?;
     let drive = prefix.join("drive_c");
     storage::validate_directory_chain(&drive)?;
-    let canonical_drive =
-        fs::canonicalize(&drive).map_err(|_| "The selected bottle's drive_c is unavailable.")?;
+    let canonical_drive = fs::canonicalize(&drive)
+        .map_err(|_| "The selected Wine prefix’s drive_c is unavailable.")?;
     let adjacent = source_game_dir
         .ancestors()
         .find(|path| {
@@ -680,26 +694,29 @@ fn crossover_steam_client(
                 .is_some_and(|name| name.eq_ignore_ascii_case("steamapps"))
         })
         .and_then(Path::parent)
-        .map(|path| path.join("steam.exe"));
+        .map(Path::to_path_buf);
     adjacent.into_iter().chain([
-        drive.join("Program Files (x86)/Steam/steam.exe"),
-        drive.join("Program Files/Steam/steam.exe"),
-    ]).find(|candidate| {
+        drive.join("Program Files (x86)/Steam"),
+        drive.join("Program Files/Steam"),
+    ]).flat_map(|dir| [dir.join("steam.exe"), dir.join("Steam.exe")]).find(|candidate| {
         candidate.starts_with(&drive)
             && candidate.parent().is_some_and(|dir| storage::validate_directory_chain(dir).is_ok())
             && fs::symlink_metadata(candidate).is_ok_and(|meta| meta.is_file() && !is_reparse(&meta))
             && fs::canonicalize(candidate).is_ok_and(|path| path.starts_with(&canonical_drive))
     })
         .ok_or_else(|| {
-            "Could not find steam.exe in the selected CrossOver bottle. Repair the bottle's Steam installation, then retry."
+            "Could not find steam.exe in the selected Wine prefix. Repair Steam in that prefix, then retry."
                 .to_string()
         })
 }
 
-fn crossover_steam_launch_spec(
+fn mac_wine_steam_launch_spec(
     steam_client: &Path,
     context: &compat::RuntimeContext,
 ) -> Result<process::LaunchSpec, String> {
+    if context.runtime.is_metalsharp() {
+        return compat::metalsharp_steam_spec(steam_client, context);
+    }
     let program = context.launcher.clone().ok_or(
         "Could not find CrossOver's command-line Wine launcher. Install CrossOver in the system or user Applications folder, then retry.",
     )?;
@@ -733,7 +750,7 @@ fn crossover_steam_launch_spec(
     })
 }
 
-fn poll_crossover_steam_wrapper(
+fn poll_mac_wine_steam_wrapper(
     launcher: &mut std::process::Child,
     wrapper_exit: &mut Option<std::process::ExitStatus>,
 ) -> Result<(), String> {
@@ -742,57 +759,55 @@ fn poll_crossover_steam_wrapper(
             Ok(())
         } else {
             Err(format!(
-                "CrossOver's Steam wrapper exited with {status} before Steam became ready."
+                "Wine's Steam wrapper exited with {status} before Steam became ready."
             ))
         };
     }
     *wrapper_exit = launcher
         .try_wait()
-        .map_err(|error| format!("Could not verify CrossOver's Steam startup: {error}"))?;
+        .map_err(|error| format!("Could not verify Wine's Steam startup: {error}"))?;
     match wrapper_exit.as_ref() {
         Some(status) if !status.success() => Err(format!(
-            "CrossOver's Steam wrapper exited with {status} before Steam became ready."
+            "Wine's Steam wrapper exited with {status} before Steam became ready."
         )),
         _ => Ok(()),
     }
 }
 
-fn ensure_crossover_steam_ready(
+fn ensure_mac_wine_steam_ready(
     source_game_dir: &Path,
     context: &compat::RuntimeContext,
 ) -> Result<(), String> {
-    let steam_client = crossover_steam_client(source_game_dir, context)?;
+    let steam_client = mac_wine_steam_client(source_game_dir, context)?;
     if process::try_is_executable_running(&steam_client)
-        .map_err(|error| format!("Could not check CrossOver's Steam client: {error}"))?
+        .map_err(|error| format!("Could not check Wine's Steam client: {error}"))?
     {
         log::info!(
             target: "perfect_sync::support",
-            "CrossOver Steam client already running"
+            "Wine Steam client already running"
         );
         return Ok(());
     }
 
-    let specification = crossover_steam_launch_spec(&steam_client, context)?;
-    let mut launcher = crossover_command(&specification, false)
+    let specification = mac_wine_steam_launch_spec(&steam_client, context)?;
+    let mut launcher = mac_wine_command(&specification, context.runtime, false)
         .and_then(|mut cmd| cmd.spawn())
-        .map_err(|error| {
-            format!("Could not start Steam in the selected CrossOver bottle: {error}")
-        })?;
+        .map_err(|error| format!("Could not start Steam in the selected Wine prefix: {error}"))?;
     let wrapper_pid = launcher.id();
     log::info!(
         target: "perfect_sync::support",
-        "CrossOver Steam startup started; wrapper_pid={wrapper_pid}; timeout_ms={}",
-        CROSSOVER_STEAM_START_TIMEOUT.as_millis()
+        "Wine Steam startup started; wrapper_pid={wrapper_pid}; timeout_ms={}",
+        MAC_WINE_STEAM_START_TIMEOUT.as_millis()
     );
-    let output = CrossoverOutputCapture::new(&mut launcher);
+    let output = MacWineOutputCapture::new(&mut launcher);
     let mut wrapper_exit = None;
-    let ready = wait_for_crossover_process(
+    let ready = wait_for_mac_wine_process(
         &steam_client,
         "Steam",
-        CROSSOVER_STEAM_START_TIMEOUT,
-        CROSSOVER_STEAM_STABILITY,
+        MAC_WINE_STEAM_START_TIMEOUT,
+        MAC_WINE_STEAM_STABILITY,
         process::try_is_executable_running,
-        || poll_crossover_steam_wrapper(&mut launcher, &mut wrapper_exit),
+        || poll_mac_wine_steam_wrapper(&mut launcher, &mut wrapper_exit),
     );
 
     match ready {
@@ -801,34 +816,32 @@ fn ensure_crossover_steam_ready(
             if !startup_diagnostic.is_empty() {
                 log::debug!(
                     target: "perfect_sync::support",
-                    "CrossOver Steam startup output: {}",
-                    redact_crossover_text(support_log_message(startup_diagnostic))
+                    "Wine Steam startup output: {}",
+                    redact_mac_wine_text(support_log_message(startup_diagnostic))
                 );
             }
             let observed_exit = match wrapper_exit.take() {
                 Some(status) => Some(status),
-                None => launcher.try_wait().map_err(|error| {
-                    format!("Could not verify CrossOver's Steam startup: {error}")
-                })?,
+                None => launcher
+                    .try_wait()
+                    .map_err(|error| format!("Could not verify Wine's Steam startup: {error}"))?,
             };
             match observed_exit {
-                Some(status) if !status.success() => Err(with_crossover_output(
-                    format!(
-                        "CrossOver's Steam wrapper exited with {status} after Steam readiness."
-                    ),
+                Some(status) if !status.success() => Err(with_mac_wine_output(
+                    format!("Wine's Steam wrapper exited with {status} after Steam readiness."),
                     output.finish(),
                 )),
                 Some(status) => {
                     let diagnostic = output.finish();
                     log::info!(
                         target: "perfect_sync::support",
-                        "CrossOver Steam client ready; wrapper_pid={wrapper_pid}; status={status}"
+                        "Wine Steam client ready; wrapper_pid={wrapper_pid}; status={status}"
                     );
                     if !diagnostic.is_empty() {
                         log::debug!(
                             target: "perfect_sync::support",
-                            "CrossOver Steam final output: {}",
-                            redact_crossover_text(support_log_message(diagnostic))
+                            "Wine Steam final output: {}",
+                            redact_mac_wine_text(support_log_message(diagnostic))
                         );
                     }
                     Ok(())
@@ -838,25 +851,25 @@ fn ensure_crossover_steam_ready(
                         match launcher.wait() {
                             Ok(status) => log::info!(
                                 target: "perfect_sync::support",
-                                "CrossOver Steam wrapper exited; wrapper_pid={wrapper_pid}; status={status}"
+                                "Wine Steam wrapper exited; wrapper_pid={wrapper_pid}; status={status}"
                             ),
                             Err(error) => log::warn!(
                                 target: "perfect_sync::support",
-                                "Could not reap CrossOver's Steam wrapper; wrapper_pid={wrapper_pid}; error={error}"
+                                "Could not reap Wine's Steam wrapper; wrapper_pid={wrapper_pid}; error={error}"
                             ),
                         }
                         let diagnostic = output.finish();
                         if !diagnostic.is_empty() {
                             log::debug!(
                                 target: "perfect_sync::support",
-                                "CrossOver Steam final output: {}",
-                                redact_crossover_text(support_log_message(diagnostic))
+                                "Wine Steam final output: {}",
+                                redact_mac_wine_text(support_log_message(diagnostic))
                             );
                         }
                     });
                     log::info!(
                         target: "perfect_sync::support",
-                        "CrossOver Steam client ready; wrapper_pid={wrapper_pid}"
+                        "Wine Steam client ready; wrapper_pid={wrapper_pid}"
                     );
                     Ok(())
                 }
@@ -865,13 +878,13 @@ fn ensure_crossover_steam_ready(
         Ok(false) => {
             let wrapper_evidence = wrapper_exit
                 .as_ref()
-                .map(|status| format!(" CrossOver's Steam wrapper exited with {status}."))
+                .map(|status| format!(" Wine's Steam wrapper exited with {status}."))
                 .unwrap_or_default();
-            let cleanup_result = stop_crossover_launcher(&mut launcher);
-            let message = with_crossover_output(
+            let cleanup_result = stop_mac_wine_launcher(&mut launcher);
+            let message = with_mac_wine_output(
                 format!(
-                    "Steam did not become ready in the selected CrossOver bottle within {}.{wrapper_evidence}",
-                    crossover_timeout_label(CROSSOVER_STEAM_START_TIMEOUT)
+                    "Steam did not become ready in the selected Wine prefix within {}.{wrapper_evidence}",
+                    mac_wine_timeout_label(MAC_WINE_STEAM_START_TIMEOUT)
                 ),
                 output.finish(),
             );
@@ -879,51 +892,51 @@ fn ensure_crossover_steam_ready(
             Err(message)
         }
         Err(error) => {
-            let cleanup_result = stop_crossover_launcher(&mut launcher);
-            let message = with_crossover_output(error, output.finish());
+            let cleanup_result = stop_mac_wine_launcher(&mut launcher);
+            let message = with_mac_wine_output(error, output.finish());
             cleanup_result.map_err(|cleanup_error| format!("{message} {cleanup_error}"))?;
             Err(message)
         }
     }
 }
 
-fn submit_crossover_enter(launcher: &mut std::process::Child) -> Result<(), String> {
+fn submit_mac_wine_enter(launcher: &mut std::process::Child) -> Result<(), String> {
     let Some(mut input) = launcher.stdin.take() else {
         return Ok(());
     };
     match input.write_all(b"\n") {
         Ok(()) => input
             .flush()
-            .map_err(|error| format!("Could not finish CrossOver helper input: {error}")),
+            .map_err(|error| format!("Could not finish Wine helper input: {error}")),
         Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
-        Err(error) => Err(format!("Could not submit CrossOver helper input: {error}")),
+        Err(error) => Err(format!("Could not submit Wine helper input: {error}")),
     }
 }
 
-fn stop_crossover_launcher(launcher: &mut std::process::Child) -> Result<(), String> {
+fn stop_mac_wine_launcher(launcher: &mut std::process::Child) -> Result<(), String> {
     if launcher
         .try_wait()
-        .map_err(|error| format!("Could not verify CrossOver's launch result: {error}"))?
+        .map_err(|error| format!("Could not verify Wine's launch result: {error}"))?
         .is_some()
     {
         return Ok(());
     }
     launcher.kill().map_err(|error| {
-        format!("CrossOver's launcher was still running and could not be closed: {error}")
+        format!("Wine's launcher was still running and could not be closed: {error}")
     })?;
     launcher
         .wait()
-        .map_err(|error| format!("Could not finish closing CrossOver's launcher: {error}"))?;
+        .map_err(|error| format!("Could not finish closing Wine's launcher: {error}"))?;
     Ok(())
 }
-fn stop_crossover_attempt(
+fn stop_mac_wine_attempt(
     launcher: &mut std::process::Child,
     game_dir: &Path,
 ) -> Result<bool, String> {
-    let input_result = submit_crossover_enter(launcher);
-    let launcher_result = stop_crossover_launcher(launcher);
+    let input_result = submit_mac_wine_enter(launcher);
+    let launcher_result = stop_mac_wine_launcher(launcher);
     let game_result = process::terminate_game_dir(game_dir).map_err(|error| {
-        format!("Could not stop the exact managed CrossOver process after launch failure: {error}")
+        format!("Could not stop the exact managed Wine process after launch failure: {error}")
     });
     match (input_result, launcher_result, game_result) {
         (Ok(()), Ok(()), Ok(stopped)) => Ok(stopped),
@@ -937,60 +950,62 @@ fn stop_crossover_attempt(
     }
 }
 
-fn supervise_crossover_launch(
+fn supervise_mac_wine_launch(
     launcher: std::process::Child,
     game_dir: &Path,
+    runtime: Runtime,
     timeout: Duration,
 ) -> Result<(), String> {
-    supervise_crossover_launch_with_readiness(
+    supervise_mac_wine_launch_with_readiness(
         launcher,
         game_dir,
+        runtime,
         timeout,
         process::try_has_usable_window,
     )
 }
 
-fn supervise_crossover_launch_with_readiness(
+fn supervise_mac_wine_launch_with_readiness(
     mut launcher: std::process::Child,
     game_dir: &Path,
+    runtime: Runtime,
     timeout: Duration,
     readiness: impl FnMut(&Path) -> io::Result<bool>,
 ) -> Result<(), String> {
     let started = Instant::now();
     log::info!(
         target: "perfect_sync::support",
-        "CrossOver supervision started; wrapper_pid={}; timeout_ms={}",
+        "{runtime:?} supervision started; wrapper_pid={}; timeout_ms={}",
         launcher.id(),
         timeout.as_millis()
     );
-    let output = CrossoverOutputCapture::new(&mut launcher);
+    let output = MacWineOutputCapture::new(&mut launcher);
     let mut wrapper_exit = None;
     let mut wrapper_observed_alive = false;
-    let launch_result = wait_for_crossover_process(
+    let launch_result = wait_for_mac_wine_process(
         &game_dir.join(process::GAME_EXE),
         "Among Us",
         timeout,
-        CROSSOVER_GAME_STABILITY,
+        MAC_WINE_GAME_STABILITY,
         readiness,
         || {
             wrapper_exit = launcher
                 .try_wait()
-                .map_err(|error| format!("Could not verify CrossOver's launch result: {error}"))?;
-            if wrapper_exit.is_some() {
-                Err("CrossOver's attached wrapper exited during startup.".into())
-            } else {
-                wrapper_observed_alive = true;
-                Ok(())
+                .map_err(|error| format!("Could not verify Wine's launch result: {error}"))?;
+            if wrapper_exit.is_some_and(|status| !runtime.is_metalsharp() || !status.success()) {
+                return Err("Wine's attached wrapper exited during startup.".into());
             }
+            wrapper_observed_alive = wrapper_exit.is_none();
+            Ok(())
         },
     );
 
     match launch_result {
         Ok(true) => {
-            if let Err(error) = submit_crossover_enter(&mut launcher) {
-                let cleanup_error = stop_crossover_attempt(&mut launcher, game_dir).err();
-                let message = with_crossover_output(
-                    format!("Among Us started, but Perfect Sync could not release CrossOver's interactive helper: {error}"),
+            if let Err(error) = submit_mac_wine_enter(&mut launcher) {
+                let cleanup_error = stop_mac_wine_attempt(&mut launcher, game_dir).err();
+                let message = with_mac_wine_output(
+                    format!("Among Us started, but Perfect Sync could not release Wine's interactive helper: {error}"),
                     output.finish(),
                 );
                 return Err(match cleanup_error {
@@ -1002,17 +1017,17 @@ fn supervise_crossover_launch_with_readiness(
             if !startup_diagnostic.is_empty() {
                 log::debug!(
                     target: "perfect_sync::support",
-                    "CrossOver startup output: {}",
-                    redact_crossover_text(support_log_message(startup_diagnostic))
+                    "Wine startup output: {}",
+                    redact_mac_wine_text(support_log_message(startup_diagnostic))
                 );
             }
             let wrapper_pid = launcher.id();
             let status = match launcher.try_wait() {
                 Ok(status) => status,
                 Err(error) => {
-                    let cleanup = stop_crossover_attempt(&mut launcher, game_dir);
-                    let message = with_crossover_output(
-                        format!("Could not verify CrossOver's launch result: {error}"),
+                    let cleanup = stop_mac_wine_attempt(&mut launcher, game_dir);
+                    let message = with_mac_wine_output(
+                        format!("Could not verify Wine's launch result: {error}"),
                         output.finish(),
                     );
                     cleanup.map_err(|error| format!("{message} {error}"))?;
@@ -1021,13 +1036,13 @@ fn supervise_crossover_launch_with_readiness(
             };
             match status {
                 Some(status) if !status.success() => {
-                    let cleanup = stop_crossover_attempt(&mut launcher, game_dir);
-                    let error = crossover_exit_error(status, output.finish());
+                    let cleanup = stop_mac_wine_attempt(&mut launcher, game_dir);
+                    let error = mac_wine_exit_error(status, output.finish());
                     cleanup.map_err(|failure| format!("{error} {failure}"))?;
                     log::error!(
                         target: "perfect_sync::support",
-                        "CrossOver supervision failed after readiness: {}",
-                        redact_crossover_text(support_log_message(error.clone()))
+                        "Wine supervision failed after readiness: {}",
+                        redact_mac_wine_text(support_log_message(error.clone()))
                     );
                     return Err(error);
                 }
@@ -1035,13 +1050,13 @@ fn supervise_crossover_launch_with_readiness(
                     let diagnostic = output.finish();
                     log::info!(
                         target: "perfect_sync::support",
-                        "CrossOver wrapper exited after readiness; wrapper_pid={wrapper_pid}; status={status}"
+                        "Wine wrapper exited after readiness; wrapper_pid={wrapper_pid}; status={status}"
                     );
                     if !diagnostic.is_empty() {
                         log::debug!(
                             target: "perfect_sync::support",
-                            "CrossOver final output: {}",
-                            redact_crossover_text(support_log_message(diagnostic))
+                            "Wine final output: {}",
+                            redact_mac_wine_text(support_log_message(diagnostic))
                         );
                     }
                 }
@@ -1050,19 +1065,19 @@ fn supervise_crossover_launch_with_readiness(
                         match launcher.wait() {
                             Ok(status) => log::info!(
                                 target: "perfect_sync::support",
-                                "CrossOver wrapper exited; wrapper_pid={wrapper_pid}; status={status}"
+                                "Wine wrapper exited; wrapper_pid={wrapper_pid}; status={status}"
                             ),
                             Err(error) => log::warn!(
                                 target: "perfect_sync::support",
-                                "Could not reap CrossOver's attached wrapper; wrapper_pid={wrapper_pid}; error={error}"
+                                "Could not reap Wine's attached wrapper; wrapper_pid={wrapper_pid}; error={error}"
                             ),
                         }
                         let diagnostic = output.finish();
                         if !diagnostic.is_empty() {
                             log::debug!(
                                 target: "perfect_sync::support",
-                                "CrossOver final output: {}",
-                                redact_crossover_text(support_log_message(diagnostic))
+                                "Wine final output: {}",
+                                redact_mac_wine_text(support_log_message(diagnostic))
                             );
                         }
                     });
@@ -1070,7 +1085,7 @@ fn supervise_crossover_launch_with_readiness(
             }
             log::info!(
                 target: "perfect_sync::support",
-                "CrossOver usable game window confirmed after {} ms",
+                "Wine usable game window confirmed after {} ms",
                 started.elapsed().as_millis()
             );
             Ok(())
@@ -1079,9 +1094,9 @@ fn supervise_crossover_launch_with_readiness(
             let status = match launcher.try_wait() {
                 Ok(status) => status,
                 Err(error) => {
-                    let cleanup = stop_crossover_attempt(&mut launcher, game_dir);
-                    let message = with_crossover_output(
-                        format!("Could not verify CrossOver after timeout: {error}"),
+                    let cleanup = stop_mac_wine_attempt(&mut launcher, game_dir);
+                    let message = with_mac_wine_output(
+                        format!("Could not verify Wine after timeout: {error}"),
                         output.finish(),
                     );
                     cleanup.map_err(|error| format!("{message} {error}"))?;
@@ -1089,21 +1104,21 @@ fn supervise_crossover_launch_with_readiness(
                 }
             };
             if let Some(status) = status {
-                let cleanup_result = stop_crossover_attempt(&mut launcher, game_dir);
-                let message = crossover_exit_error(status, output.finish());
+                let cleanup_result = stop_mac_wine_attempt(&mut launcher, game_dir);
+                let message = mac_wine_exit_error(status, output.finish());
                 cleanup_result.map_err(|error| format!("{message} {error}"))?;
                 return Err(message);
             }
-            let cleanup_result = stop_crossover_attempt(&mut launcher, game_dir);
+            let cleanup_result = stop_mac_wine_attempt(&mut launcher, game_dir);
             let scoped_result = match &cleanup_result {
                 Ok(true) => "The exact managed process was stopped.",
                 Ok(false) => "No exact managed process remained.",
                 Err(_) => "Perfect Sync could not verify complete launch cleanup.",
             };
-            let message = with_crossover_output(
+            let message = with_mac_wine_output(
                 format!(
-                    "Perfect Sync did not detect a usable window owned by the exact managed Among Us process within {}. CrossOver's attached wrapper remained alive until the readiness timeout and was stopped. {scoped_result} The launch is no longer pending; retry it once.",
-                    crossover_timeout_label(timeout)
+                    "Perfect Sync did not detect a usable window owned by the exact managed Among Us process within {}. Wine's attached wrapper remained alive until the readiness timeout and was stopped. {scoped_result} The launch is no longer pending; retry it once.",
+                    mac_wine_timeout_label(timeout)
                 ),
                 output.finish(),
             );
@@ -1111,20 +1126,24 @@ fn supervise_crossover_launch_with_readiness(
             Err(message)
         }
         Err(error) => {
-            if let Some(status) = wrapper_exit {
-                let cleanup_result = stop_crossover_attempt(&mut launcher, game_dir);
-                let message = crossover_exit_error(status, output.finish());
+            if let Some(status) =
+                wrapper_exit.filter(|status| !runtime.is_metalsharp() || !status.success())
+            {
+                let cleanup_result = stop_mac_wine_attempt(&mut launcher, game_dir);
+                let message = mac_wine_exit_error(status, output.finish());
                 cleanup_result.map_err(|cleanup_error| format!("{message} {cleanup_error}"))?;
                 return Err(message);
             }
-            let wrapper_evidence = if wrapper_observed_alive {
-                " CrossOver's attached wrapper remained alive when readiness checking failed."
+            let wrapper_evidence = if wrapper_exit.is_some() {
+                " MetalSharp handed off the game and exited successfully."
+            } else if wrapper_observed_alive {
+                " Wine's attached wrapper remained alive when readiness checking failed."
             } else {
-                " CrossOver's attached wrapper state could not be verified."
+                " Wine's attached wrapper state could not be verified."
             };
-            let cleanup_result = stop_crossover_attempt(&mut launcher, game_dir);
+            let cleanup_result = stop_mac_wine_attempt(&mut launcher, game_dir);
             let message =
-                with_crossover_output(format!("{error}{wrapper_evidence}"), output.finish());
+                with_mac_wine_output(format!("{error}{wrapper_evidence}"), output.finish());
             cleanup_result.map_err(|cleanup_error| format!("{message} {cleanup_error}"))?;
             Err(message)
         }
@@ -2592,7 +2611,7 @@ fn refresh_game_instance(
     instance.executable_identity = game_executable_identity(canonical);
     instance.arch = game::exe_arch(&canonical.join(process::GAME_EXE))
         .ok_or("Among Us executable architecture is unsupported")?;
-    instance.runtime = compat::resolve_with_hint(canonical, Some(instance.runtime)).runtime;
+    instance.runtime = compat::resolve_source(canonical, instance.store, instance.runtime).runtime;
     if path_changed {
         instance.source_fingerprint = None;
         instance.source_file_count = None;
@@ -2715,6 +2734,9 @@ fn configure_runtime_override(ctx: &compat::RuntimeContext) -> Result<(), String
     if ctx.runtime == Runtime::Native {
         return Ok(());
     }
+    if ctx.runtime.is_metalsharp() {
+        return compat::validate_metalsharp(ctx);
+    }
     let prefix = ctx.prefix.as_ref().ok_or_else(|| {
         "No Wine prefix could be derived for this game folder. Select the real folder inside the Wine/CrossOver/Whisky/Bottles prefix.".to_string()
     })?;
@@ -2740,6 +2762,9 @@ fn launch_err_msg(ctx: &compat::RuntimeContext, e: &std::io::Error) -> String {
         ),
         Runtime::Wine => format!(
             "Couldn't run Wine ({e}). The isolated workspace is still ready; verify the configured Wine runtime, then retry."
+        ),
+        Runtime::Metalsharp | Runtime::MetalsharpFex | Runtime::MetalsharpRosetta => format!(
+            "Couldn't start MetalSharp Wine ({e}). Check the runtime in Game sources and open the store in that prefix, then retry."
         ),
         Runtime::Crossover => format!(
             "Couldn't run CrossOver's Wine launcher ({e}). The isolated workspace is still ready; verify the selected bottle and CrossOver installation, then retry."
@@ -2808,7 +2833,8 @@ fn ensure_or_refresh_source(
     refreshed.source_fingerprint = None;
     refreshed.source_file_count = None;
     refreshed.source_byte_count = None;
-    refreshed.runtime = compat::resolve_with_hint(&canonical, Some(instance.runtime)).runtime;
+    refreshed.runtime =
+        compat::resolve_source(&canonical, instance.store, instance.runtime).runtime;
     refreshed.build = build;
     refreshed.writable = game::is_writable_game_dir(&canonical);
     let source = managed_instance::record_source(&refreshed)?;
@@ -2928,6 +2954,8 @@ fn resolve_loader(http: &dyn Http, arch: &str) -> Result<(String, String), Strin
 pub struct GameInstallView {
     #[serde(flatten)]
     install: game::GameInstall,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    runtime_options: Vec<Runtime>,
     source_clean: bool,
     source_mod_artifacts: Vec<String>,
 }
@@ -2935,6 +2963,7 @@ pub struct GameInstallView {
 fn game_install_view(install: game::GameInstall) -> Result<GameInstallView, String> {
     let artifacts = managed_instance::source_mod_artifacts(&install.path)?;
     Ok(GameInstallView {
+        runtime_options: compat::runtime_options(&install.path, install.store, install.runtime),
         install,
         source_clean: artifacts.is_empty(),
         source_mod_artifacts: artifacts,
@@ -2960,10 +2989,11 @@ pub async fn inspect_game(game_path: String) -> Result<GameInstallView, String> 
     blocking(move || {
         let _guard = lock_mutations()?;
         let canonical = canonical_game_path(Path::new(&game_path))?;
-        let store = game::store_for_path(&canonical, Store::Manual);
         let arch = game::exe_arch(&canonical.join(process::GAME_EXE))
             .ok_or("Among Us executable architecture is unsupported")?;
-        let runtime = compat::resolve(&canonical).runtime;
+        let context = compat::resolve(&canonical);
+        let store = compat::source_store(&canonical, &context);
+        let runtime = context.runtime;
         game_install_view(game::GameInstall {
             path: canonical.clone(),
             store,
@@ -3102,12 +3132,23 @@ pub async fn save_settings(
             if game::exe_arch(&canonical.join(process::GAME_EXE)) != Some(instance.arch) {
                 return Err("The selected architecture does not match Among Us.exe. Inspect the source again before saving.".into());
             }
-            instance.runtime =
-                compat::resolve_with_hint(&canonical, Some(instance.runtime)).runtime;
             let detected_store = game::store_for_path(&canonical, Store::Manual);
             if detected_store != Store::Manual {
                 instance.store = detected_store;
             }
+            let runtime = instance.runtime;
+            let previous = previous_settings.game_instances.iter().find(|old| old.id == instance.id && old.path == instance.path);
+            if runtime.is_metalsharp() || previous.is_some_and(|old| old.runtime.is_metalsharp() && old.runtime != runtime) {
+                let detected = compat::resolve(&canonical).runtime;
+                if !compat::runtime_options(&canonical, instance.store, detected).contains(&runtime) {
+                    return Err("This Wine runtime is no longer available for this source. Check the original folder and choose an installed runtime in Game sources.".into());
+                }
+            }
+            let context = compat::resolve_source(&canonical, instance.store, runtime);
+            if runtime.is_metalsharp() {
+                compat::validate_metalsharp(&context)?;
+            }
+            instance.runtime = context.runtime;
             instance.build = game::detect_build(&canonical);
             instance.writable = game::is_writable_game_dir(&canonical);
             let source = managed_instance::record_source(instance)?;
@@ -7298,12 +7339,16 @@ pub async fn loader_status(game_path: String, profile_id: String) -> Result<Load
             Ok(count)
         };
         let source = Path::new(&instance.path);
-        let context = compat::resolve_with_hint(source, Some(instance.runtime));
-        let runtime_ready = context.runtime == Runtime::Native
-            || context
-                .prefix
-                .as_deref()
-                .is_some_and(compat::has_winhttp_override);
+        let context = compat::resolve_source(source, instance.store, instance.runtime);
+        let runtime_ready = if context.runtime.is_metalsharp() {
+            compat::validate_metalsharp(&context).is_ok()
+        } else {
+            context.runtime == Runtime::Native
+                || context
+                    .prefix
+                    .as_deref()
+                    .is_some_and(compat::has_winhttp_override)
+        };
         let (revision, material_revision) = managed_instance::profile_revisions(&profile_root)?;
         let workspace = managed_instance::workspace_game_dir(&profile_id)?;
         let workspace_ready = cached_profile_ready(
@@ -7571,7 +7616,7 @@ fn prepare_profile_with_guard(
             0,
         );
         let warning = fs::canonicalize(&instance.path).ok().and_then(|source| {
-            let context = compat::resolve_with_hint(&source, Some(instance.runtime));
+            let context = compat::resolve_source(&source, instance.store, instance.runtime);
             configure_runtime_override(&context).err()
         });
         return Ok(warning);
@@ -7696,7 +7741,8 @@ fn prepare_profile_with_guard(
             &material_revision,
             profile_id,
         )?;
-        let context = compat::resolve_with_hint(&source_record.source_dir, Some(instance.runtime));
+        let context =
+            compat::resolve_source(&source_record.source_dir, instance.store, instance.runtime);
         Ok(configure_runtime_override(&context).err())
     })();
     if result.is_err() && stage.exists() {
@@ -8060,7 +8106,7 @@ fn supervise_game_child(
             });
             return Ok(());
         }
-        Ok(false) => format!("No stable managed game was detected within {}. Check the selected store and runtime, then retry.", crossover_timeout_label(timeout)),
+        Ok(false) => format!("No stable managed game was detected within {}. Check the selected store and runtime, then retry.", mac_wine_timeout_label(timeout)),
         Err(error) => error,
     };
     let launcher = child.kill().and_then(|()| child.wait());
@@ -8080,16 +8126,21 @@ fn launch_runtime_game(
     game_dir: &Path,
     epic: bool,
 ) -> Result<(), String> {
-    let launcher = if context.runtime == Runtime::Crossover {
-        crossover_command(specification, epic).and_then(process::spawn_launcher)
+    let launcher = if context.runtime.uses_mac_wine_supervisor() {
+        mac_wine_command(specification, context.runtime, epic).and_then(process::spawn_launcher)
     } else if epic {
         process::launch_interactive(specification)
     } else {
         process::launch(specification)
     }
     .map_err(|error| launch_err_msg(context, &error))?;
-    let result = if context.runtime == Runtime::Crossover {
-        supervise_crossover_launch(launcher.child, game_dir, CROSSOVER_GAME_START_TIMEOUT)
+    let result = if context.runtime.uses_mac_wine_supervisor() {
+        supervise_mac_wine_launch(
+            launcher.child,
+            game_dir,
+            context.runtime,
+            MAC_WINE_GAME_START_TIMEOUT,
+        )
     } else {
         let timeout = if epic {
             Duration::from_secs(300)
@@ -8119,7 +8170,8 @@ fn launch_prepared_game(
     workspace_is_stopped(workspace_id)?;
     validate_managed_launch_target(game_dir, workspace_id)?;
     let store = instance.store;
-    let context = compat::resolve_with_hint(Path::new(&instance.path), Some(instance.runtime));
+    let context =
+        compat::resolve_source(Path::new(&instance.path), instance.store, instance.runtime);
     let launcher = context
         .launcher
         .as_deref()
@@ -8135,9 +8187,13 @@ fn launch_prepared_game(
         context.host,
         context.prefix.is_some(),
     );
-    if context.runtime == Runtime::Crossover && context.host == compat::HostPlatform::Macos {
-        loader::disable_splash_screen(game_dir)
-            .map_err(|error| format!("couldn't disable the CrossOver splash screen: {error}"))?;
+    if instance.runtime.is_metalsharp() {
+        compat::validate_metalsharp(&context)?;
+    }
+    if context.runtime.uses_mac_wine_supervisor() && context.host == compat::HostPlatform::Macos {
+        loader::disable_splash_screen(game_dir).map_err(|error| {
+            format!("couldn't disable the Wine-incompatible splash screen: {error}")
+        })?;
     }
     if store == Store::Epic {
         let starter = ensure_epic_starter(&http()?, game_dir, workspace_id)?;
@@ -8186,10 +8242,10 @@ fn launch_prepared_game(
     }
     spawn_launch(workspace_id, || {
         if store == Store::Steam
-            && context.runtime == Runtime::Crossover
+            && context.runtime.uses_mac_wine_supervisor()
             && context.host == compat::HostPlatform::Macos
         {
-            ensure_crossover_steam_ready(Path::new(&instance.path), &context)?;
+            ensure_mac_wine_steam_ready(Path::new(&instance.path), &context)?;
         }
         launch_runtime_game(&specification, &context, game_dir, false)
     })
@@ -8220,6 +8276,10 @@ pub async fn launch_profile(
             "finalizing",
             if instance.store == Store::Epic {
                 "Waiting for Epic authentication and Among Us startup. Complete sign-in in EpicGamesStarter if prompted."
+            } else if instance.runtime.is_metalsharp() && instance.store == Store::Steam {
+                "Starting Steam and Among Us through MetalSharp. Sign in to Steam if prompted."
+            } else if instance.runtime.is_metalsharp() {
+                "Starting Among Us through MetalSharp. The first start can take up to five minutes."
             } else if cfg!(target_os = "macos")
                 && instance.runtime == Runtime::Crossover
                 && instance.store == Store::Steam
@@ -8257,6 +8317,10 @@ pub async fn launch_vanilla(
             "finalizing",
             if instance.store == Store::Epic {
                 "Waiting for Epic authentication and vanilla Among Us startup. Complete sign-in in EpicGamesStarter if prompted."
+            } else if instance.runtime.is_metalsharp() && instance.store == Store::Steam {
+                "Starting Steam and vanilla Among Us through MetalSharp. Sign in to Steam if prompted."
+            } else if instance.runtime.is_metalsharp() {
+                "Starting vanilla Among Us through MetalSharp. The first start can take up to five minutes."
             } else if cfg!(target_os = "macos")
                 && instance.runtime == Runtime::Crossover
                 && instance.store == Store::Steam
@@ -9019,10 +9083,10 @@ mod tests {
         };
 
         assert_eq!(
-            crossover_steam_client(&source_game_dir, &context).unwrap(),
+            mac_wine_steam_client(&source_game_dir, &context).unwrap(),
             steam_client
         );
-        let specification = crossover_steam_launch_spec(&steam_client, &context).unwrap();
+        let specification = mac_wine_steam_launch_spec(&steam_client, &context).unwrap();
         assert_eq!(
             &specification.args[..6],
             [
@@ -9066,7 +9130,7 @@ mod tests {
         let mut wrapper_exit = None;
         let deadline = Instant::now() + Duration::from_secs(2);
         while wrapper_exit.is_none() {
-            poll_crossover_steam_wrapper(&mut launcher, &mut wrapper_exit).unwrap();
+            poll_mac_wine_steam_wrapper(&mut launcher, &mut wrapper_exit).unwrap();
             assert!(
                 Instant::now() < deadline,
                 "successful wrapper exit was not observed"
@@ -9075,7 +9139,7 @@ mod tests {
         }
 
         assert!(wrapper_exit.as_ref().unwrap().success());
-        poll_crossover_steam_wrapper(&mut launcher, &mut wrapper_exit).unwrap();
+        poll_mac_wine_steam_wrapper(&mut launcher, &mut wrapper_exit).unwrap();
     }
 
     #[test]
@@ -11616,13 +11680,13 @@ mod tests {
         for (name, timeout, stability) in [
             (
                 "Steam",
-                CROSSOVER_STEAM_START_TIMEOUT,
-                CROSSOVER_STEAM_STABILITY,
+                MAC_WINE_STEAM_START_TIMEOUT,
+                MAC_WINE_STEAM_STABILITY,
             ),
             (
                 "Among Us",
-                CROSSOVER_GAME_START_TIMEOUT,
-                CROSSOVER_GAME_STABILITY,
+                MAC_WINE_GAME_START_TIMEOUT,
+                MAC_WINE_GAME_STABILITY,
             ),
         ] {
             let now = Cell::new(Duration::ZERO);
@@ -11701,12 +11765,108 @@ mod tests {
             launcher: None,
             launcher_args: vec![],
         };
-        assert!(crossover_steam_client(&outside, &context).is_err());
+        assert!(mac_wine_steam_client(&outside, &context).is_err());
+    }
+
+    #[test]
+    fn metalsharp_uses_prefix_steam_without_the_modded_game_override() {
+        let temp = tempfile::tempdir().unwrap();
+        let prefix = fs::canonicalize(temp.path()).unwrap();
+        let steam = prefix.join("drive_c/Program Files (x86)/Steam/Steam.exe");
+        fs::create_dir_all(steam.parent().unwrap()).unwrap();
+        fs::write(&steam, b"client").unwrap();
+        fs::write(prefix.join("user.reg"), b"WINE REGISTRY Version 2\n").unwrap();
+        let external = prefix.join("other/steamapps/common/Among Us");
+        fs::create_dir_all(&external).unwrap();
+        fs::write(prefix.join("other/steam.exe"), b"unrelated").unwrap();
+        let context = compat::RuntimeContext {
+            host: compat::HostPlatform::Macos,
+            runtime: Runtime::MetalsharpFex,
+            prefix: Some(prefix.clone()),
+            launcher: Some(std::env::current_exe().unwrap()),
+            launcher_args: Vec::new(),
+        };
+        let client = mac_wine_steam_client(&external, &context).unwrap();
+        assert_eq!(
+            fs::canonicalize(&client).unwrap(),
+            fs::canonicalize(&steam).unwrap()
+        );
+        let spec = mac_wine_steam_launch_spec(&client, &context).unwrap();
+        assert_eq!(
+            spec.args,
+            [client.as_os_str(), std::ffi::OsStr::new("-silent")]
+        );
+        let command = mac_wine_command(&spec, context.runtime, false).unwrap();
+        let env = command
+            .get_envs()
+            .collect::<std::collections::HashMap<_, _>>();
+        assert_eq!(
+            env[std::ffi::OsStr::new("WINEPREFIX")],
+            Some(prefix.as_os_str())
+        );
+        assert_eq!(
+            env[std::ffi::OsStr::new("GRAPHICS_BACKEND")],
+            Some(std::ffi::OsStr::new("dxmt"))
+        );
+        for key in [
+            "WINEDLLOVERRIDES",
+            "WINEDLLPATH",
+            "WINELOADER",
+            "WINESERVER",
+            "CX_BOTTLE",
+            "CX_BOTTLE_PATH",
+            "CX_ROOT",
+        ] {
+            assert_eq!(env[std::ffi::OsStr::new(key)], None);
+        }
+        configure_runtime_override(&context).unwrap();
+        assert_eq!(
+            fs::read(prefix.join("user.reg")).unwrap(),
+            b"WINE REGISTRY Version 2\n"
+        );
+    }
+
+    #[test]
+    fn metalsharp_waits_for_the_exact_game_after_clean_launcher_handoff() {
+        const ROLE: &str = "PERFECT_SYNC_METALSHARP_CHILD";
+        const TEST: &str =
+            "commands::tests::metalsharp_waits_for_the_exact_game_after_clean_launcher_handoff";
+        if let Ok(role) = std::env::var(ROLE) {
+            if role == "game" {
+                std::thread::sleep(Duration::from_secs(6));
+            }
+            return;
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let game = temp.path().join(process::GAME_EXE);
+        fs::copy(std::env::current_exe().unwrap(), &game).unwrap();
+        let mut launcher = process::command(std::env::current_exe().unwrap())
+            .env(ROLE, "launcher")
+            .args(["--exact", TEST])
+            .spawn()
+            .unwrap();
+        assert!(launcher.wait().unwrap().success());
+        let mut game_process = process::command(&game)
+            .env(ROLE, "game")
+            .args(["--exact", TEST])
+            .spawn()
+            .unwrap();
+        let result = supervise_mac_wine_launch_with_readiness(
+            launcher,
+            temp.path(),
+            Runtime::MetalsharpFex,
+            Duration::from_secs(10),
+            process::try_is_executable_running,
+        );
+        let _ = game_process.kill();
+        game_process.wait().unwrap();
+        result.unwrap();
+        assert!(!process::try_is_executable_running(&game).unwrap());
     }
 
     #[test]
     fn crossover_allows_five_minutes_for_cold_bottle_startup() {
-        assert_eq!(CROSSOVER_GAME_START_TIMEOUT, Duration::from_secs(5 * 60));
+        assert_eq!(MAC_WINE_GAME_START_TIMEOUT, Duration::from_secs(5 * 60));
     }
 
     #[test]
@@ -11747,9 +11907,10 @@ mod tests {
             }
         });
 
-        supervise_crossover_launch_with_readiness(
+        supervise_mac_wine_launch_with_readiness(
             launcher,
             &game_dir,
+            Runtime::Crossover,
             Duration::from_secs(10),
             process::try_is_executable_running,
         )
@@ -11795,9 +11956,10 @@ mod tests {
             }
         });
 
-        let error = supervise_crossover_launch_with_readiness(
+        let error = supervise_mac_wine_launch_with_readiness(
             launcher,
             &game_dir,
+            Runtime::Crossover,
             Duration::from_secs(5),
             process::try_is_executable_running,
         )
@@ -11846,7 +12008,7 @@ mod tests {
             ],
             error: None,
         };
-        let launcher = crossover_command(&specification, true)
+        let launcher = mac_wine_command(&specification, Runtime::Crossover, true)
             .unwrap()
             .spawn()
             .unwrap();
@@ -11862,9 +12024,10 @@ mod tests {
             }
         });
 
-        supervise_crossover_launch_with_readiness(
+        supervise_mac_wine_launch_with_readiness(
             launcher,
             &game_dir,
+            Runtime::Crossover,
             Duration::from_secs(10),
             process::try_is_executable_running,
         )
@@ -11889,7 +12052,7 @@ mod tests {
             io::stdout().flush().unwrap();
             eprintln!(
                 "Authorization: Bearer {}private-fragment",
-                "x".repeat(CROSSOVER_OUTPUT_BYTES_PER_STREAM * 2)
+                "x".repeat(MAC_WINE_OUTPUT_BYTES_PER_STREAM * 2)
             );
             eprintln!("bottle configuration missing");
             io::stderr().flush().unwrap();
@@ -11906,21 +12069,26 @@ mod tests {
             env: vec![(CHILD.into(), "1".into())],
             error: None,
         };
-        let launcher = crossover_command(&specification, false)
+        let launcher = mac_wine_command(&specification, Runtime::Crossover, false)
             .unwrap()
             .spawn()
             .unwrap();
 
         let started = Instant::now();
-        let error =
-            supervise_crossover_launch(launcher, &game_dir, Duration::from_secs(3)).unwrap_err();
+        let error = supervise_mac_wine_launch(
+            launcher,
+            &game_dir,
+            Runtime::Crossover,
+            Duration::from_secs(3),
+        )
+        .unwrap_err();
         assert!(error.contains("attached wrapper exited with"));
         assert!(error.contains("23"));
         assert!(error
             .contains("before the exact managed Among Us process presented a usable game window"));
-        assert!(error.contains("CrossOver stdout"));
+        assert!(error.contains("Wine stdout"));
         assert!(error.contains("wrapper dispatch detail"));
-        assert!(error.contains("CrossOver stderr"));
+        assert!(error.contains("Wine stderr"));
         assert!(error.contains("earlier output omitted"));
         assert!(error.contains("bottle configuration missing"));
         assert!(!error.contains("private-fragment"));
@@ -11950,19 +12118,24 @@ mod tests {
             env: vec![(CHILD.into(), "1".into())],
             error: None,
         };
-        let launcher = crossover_command(&specification, false)
+        let launcher = mac_wine_command(&specification, Runtime::Crossover, false)
             .unwrap()
             .spawn()
             .unwrap();
 
         let started = Instant::now();
-        let error =
-            supervise_crossover_launch(launcher, &game_dir, Duration::from_secs(1)).unwrap_err();
+        let error = supervise_mac_wine_launch(
+            launcher,
+            &game_dir,
+            Runtime::Crossover,
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
         assert!(error.contains("within 1 second"));
         assert!(error.contains("attached wrapper remained alive"));
         assert!(error.contains("was stopped"));
         assert!(error.contains("launch is no longer pending"));
-        assert!(error.contains("CrossOver stderr"));
+        assert!(error.contains("Wine stderr"));
         assert!(error.contains("wrapper remained attached"));
         assert!(started.elapsed() < Duration::from_secs(3));
     }
@@ -11981,7 +12154,7 @@ mod tests {
 
             assert_eq!(
                 spawn_launch("repeat-profile", || {
-                    wait_for_crossover_process(
+                    wait_for_mac_wine_process(
                         &game_dir.join(process::GAME_EXE),
                         "Among Us",
                         Duration::from_secs(1),
@@ -12005,7 +12178,7 @@ mod tests {
                     assert!(stop_profile_session("repeat-profile").is_err());
                     assert!(spawn_launch("repeat-profile", || Ok(())).is_err());
                     assert!(launch_pending("repeat-profile").unwrap());
-                    if wait_for_crossover_process(
+                    if wait_for_mac_wine_process(
                         &game_dir.join(process::GAME_EXE),
                         "Among Us",
                         Duration::ZERO,

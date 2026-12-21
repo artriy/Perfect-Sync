@@ -87,6 +87,9 @@ fn unavailable_runtime_or_prefix_stops_before_starting_game_or_helper() {
         Runtime::Crossover,
         Runtime::Bottles,
         Runtime::Proton,
+        Runtime::Metalsharp,
+        Runtime::MetalsharpFex,
+        Runtime::MetalsharpRosetta,
     ] {
         let mut ctx = compat::RuntimeContext {
             host: compat::HostPlatform::Other,

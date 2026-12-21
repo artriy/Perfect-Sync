@@ -57,7 +57,7 @@ export function touBundleFiles(tag: string): string[] {
   const plugins = ["TownOfUsMira.dll", "MiraAPI.dll", "Reactor.dll", "Mini.RegionInstall.dll"];
   if (/^v?1\.(?:7\.9-beta[12]|8\.0)$/iu.test(tag)) {
     plugins.push("CorsacCosmetics.dll", "AchievementsAPI.dll", "Il2CppInteropGcFix.dll", "Corsac cosmetics bundles");
-    if (/^v?1\.8\.0$/iu.test(tag)) plugins.push("ThetaHalo splash screen (except CrossOver)");
+    if (/^v?1\.8\.0$/iu.test(tag)) plugins.push("ThetaHalo splash screen (except CrossOver and MetalSharp)");
   } else if (/^v?1\.(?:[0-6]\.|7\.[0-3](?:\D|$))/iu.test(tag)) {
     plugins.push("touhats.bundle", "touhats.catalog");
   }

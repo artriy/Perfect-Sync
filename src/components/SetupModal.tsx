@@ -5,7 +5,8 @@ import logo from "../../docs/assets/logo-mark.svg";
 import { inspectGame, listTouSetupOptions, pickFolder } from "../lib/bridge";
 import { touAssetMatches, touBundleFiles } from "../lib/bundles";
 import { displayPath } from "../lib/displayPath";
-import { gamePathKey } from "../lib/gamePath";
+import { gamePathKey, runtimeName } from "../lib/gamePath";
+import { RuntimeSelect } from "./RuntimeSelect";
 import { useModalFocus } from "../lib/useModalFocus";
 import type { GameInstall, ModInstallOption, Runtime, Store } from "../lib/types";
 
@@ -20,6 +21,7 @@ interface SetupModalProps {
   profileName?: string;
   profileUsesTou?: boolean;
   detected: GameInstall[];
+  savedGames: GameInstall[];
   activeStoragePath: string;
   defaultStoragePath: string;
   storageWarning?: string;
@@ -149,7 +151,7 @@ export function SetupModal(props: SetupModalProps) {
 }
 
 function SetupSession({
-  migrationRequired, reconfigure, profileName, profileUsesTou, detected,
+  migrationRequired, reconfigure, profileName, profileUsesTou, detected, savedGames,
   activeStoragePath, defaultStoragePath, storageWarning, onMoveStorage, onFinish, onDismiss,
 }: SetupModalProps) {
   const reduce = useReducedMotion();
@@ -207,7 +209,7 @@ function SetupSession({
     listTouSetupOptions(game.arch, store, runtime).then((available) => {
       if (!active) return;
       const options = available.filter((option) => option.tag.trim() && touAssetMatches(option.assetName, game.arch, store, runtime));
-      setReleases({ target, options, error: options.length ? undefined : `No compatible release for ${STORES[store]} · ${game.arch} · ${runtime}.` });
+      setReleases({ target, options, error: options.length ? undefined : `No compatible release for ${STORES[store]} · ${game.arch} · ${runtimeName(runtime)}.` });
     }).catch((reason: unknown) => {
       if (active) setReleases({ target, options: [], error: `Could not load releases. ${errorMessage(reason)}` });
     });
@@ -229,11 +231,13 @@ function SetupSession({
       if ((source.arch !== "x86" && source.arch !== "x64") || !source.runtime) {
         throw new Error("Could not identify the game architecture or runtime. Choose a supported Windows x86 or x64 copy of Among Us.");
       }
-      const same = game && gamePathKey(game.path) === gamePathKey(source.path) && game.arch === source.arch && game.runtime === source.runtime;
+      const pathKey = gamePathKey(source.path);
+      const same = game && gamePathKey(game.path) === pathKey && game.arch === source.arch;
+      const previous = same ? game.runtime : savedGames.find((entry) => gamePathKey(entry.path) === pathKey)?.runtime;
       setStore(source.store !== "manual" ? source.store : same ? store : candidate?.store ?? "manual");
       setReleases(null);
       setCandidate(candidate ?? null);
-      setGame(source);
+      setGame(previous && source.runtimeOptions?.includes(previous) ? { ...source, runtime: previous } : source);
       setStep(1);
     } catch (reason) {
       setError(`Could not use this folder. ${errorMessage(reason)} Choose the original folder containing Among Us.exe.`);
@@ -313,7 +317,7 @@ function SetupSession({
                       <span className="min-w-0 flex-1">
                         <span className="flex flex-wrap items-baseline gap-x-2">
                           <span className={LABEL}>{STORES[candidate.store]}</span>
-                          <span className="text-[14px] text-ink-muted">{candidate.arch} · {candidate.runtime ?? "Runtime unchecked"}{candidate.build ? ` · ${candidate.build}` : ""}</span>
+                          <span className="text-[14px] text-ink-muted">{candidate.arch} · {candidate.runtime ? runtimeName(candidate.runtime) : "Runtime unchecked"}{candidate.build ? ` · ${candidate.build}` : ""}</span>
                         </span>
                         <span className={PATH}>{displayPath(candidate.path)}</span>
                       </span>
@@ -327,8 +331,15 @@ function SetupSession({
             ) : game && (
               <>
                 <div className="mt-3 border-b border-line pb-3">
-                  <p className="font-semibold text-ink-dim">{STORES[store]} · {game.arch} · {game.runtime} · {game.build ? `Build ${game.build}` : "Build unknown"}</p>
+                  <p className="font-semibold text-ink-dim">{STORES[store]} · {game.arch} · {runtimeName(game.runtime)} · {game.build ? `Build ${game.build}` : "Build unknown"}</p>
                   <span className={PATH}>{displayPath(game.path)}</span>
+                  {step === 1 && game.runtime && (
+                    <RuntimeSelect value={game.runtime} options={game.runtimeOptions} disabled={!!busy} onChange={(runtime) => {
+                      setGame({ ...game, runtime });
+                      setReleases(null);
+                      setError("");
+                    }} />
+                  )}
                   {step === 1 && game.store === "manual" && (
                     <label className="mt-2 flex flex-wrap items-center justify-between gap-2">
                       <span className={LABEL}>Store for this copy</span>

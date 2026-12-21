@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { runtimeName } from "../lib/gamePath";
 import { motion, useReducedMotion } from "motion/react";
 import { ArrowRight, FileArrowDown, Warning, X } from "@phosphor-icons/react";
 import { listInstallOptions } from "../lib/bridge";
@@ -160,7 +161,7 @@ function ReleaseFiles({
           <div className="space-y-2 py-4">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <strong><bdi>{target}</bdi></strong>
-              {instance && <span className="text-sm text-ink-dim">{instance.store} · {instance.arch} · {instance.runtime ?? "native"}</span>}
+              {instance && <span className="text-sm text-ink-dim">{instance.store} · {instance.arch} · {runtimeName(instance.runtime)}</span>}
             </div>
             <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
               <bdi className="font-mono text-[13px] text-ink-dim">{repo}</bdi>
