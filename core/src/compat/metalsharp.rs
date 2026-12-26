@@ -153,6 +153,10 @@ fn standalone_prefixes() -> Vec<PathBuf> {
 }
 
 pub(crate) fn prefixes() -> Vec<(PathBuf, Store, Runtime)> {
+    prefix_candidates(standalone())
+}
+
+fn prefix_candidates(standalone: Option<Runtime>) -> Vec<(PathBuf, Store, Runtime)> {
     let mut result = Vec::new();
     if let Some(home) = managed_home() {
         for (store, name) in MANAGED {
@@ -162,7 +166,7 @@ pub(crate) fn prefixes() -> Vec<(PathBuf, Store, Runtime)> {
             }
         }
     }
-    if let Some(runtime) = standalone() {
+    if let Some(runtime) = standalone {
         for prefix in standalone_prefixes() {
             let runtime = default_for_prefix(&prefix, runtime);
             result.push((prefix, Store::Manual, runtime));
@@ -172,7 +176,8 @@ pub(crate) fn prefixes() -> Vec<(PathBuf, Store, Runtime)> {
 }
 
 fn default_for_prefix(prefix: &Path, standalone: Runtime) -> Runtime {
-    if prefix.ends_with("Games/steam")
+    if standalone == Runtime::Wine
+        || prefix.ends_with("Games/steam")
         || prefix.ends_with("Games/epic")
         || prefix.ends_with("Games/my-prefix")
         || absolute_env("WINE").is_some_and(|path| path.ends_with(FEX) || path.ends_with(ROSETTA))
@@ -184,32 +189,41 @@ fn default_for_prefix(prefix: &Path, standalone: Runtime) -> Runtime {
     }
 }
 
-fn external_prefix(game: &Path, store: Store, runtime: Runtime) -> Option<(Runtime, PathBuf)> {
-    let candidates = prefixes();
-    let mut matches = candidates.into_iter().filter(|(prefix, kind, engine)| {
-        if runtime.is_metalsharp()
-            && (runtime == Runtime::Metalsharp) != (*engine == Runtime::Metalsharp)
-        {
-            return false;
-        }
+pub(super) enum Selection {
+    Default,
+    Bound(Runtime, PathBuf),
+    Rejected,
+}
+
+fn external_prefix(game: &Path, store: Store, runtime: Runtime) -> Selection {
+    let Ok(game) = game.canonicalize() else {
+        return Selection::Default;
+    };
+    let candidates = prefix_candidates(Some(standalone().unwrap_or(Runtime::Wine)));
+    let mut matches = candidates.into_iter().filter(|(prefix, kind, _)| {
         [Store::Steam, Store::Epic].into_iter().any(|target| {
             (*kind == Store::Manual || *kind == target)
                 && (store == Store::Manual || store == target)
-                && game::metalsharp::registered(prefix, target, game)
+                && game::metalsharp::registered(prefix, target, &game)
         })
     });
-    let (prefix, _, engine) = matches.next()?;
-    if matches.next().is_some() {
-        return None;
+    let Some((prefix, _, engine)) = matches.next() else {
+        return Selection::Default;
+    };
+    if matches.any(|(other, _, _)| other != prefix)
+        || runtime.is_metalsharp()
+            && (runtime == Runtime::Metalsharp) != (engine == Runtime::Metalsharp)
+    {
+        return Selection::Rejected;
     }
-    Some((
+    Selection::Bound(
         if runtime.is_metalsharp() {
             runtime
         } else {
             engine
         },
         prefix,
-    ))
+    )
 }
 
 pub(super) fn select(
@@ -217,24 +231,34 @@ pub(super) fn select(
     store: Store,
     runtime: Runtime,
     prefix: Option<&Path>,
-) -> Option<(Runtime, Option<PathBuf>)> {
+) -> Selection {
     if let Some(prefix) = prefix {
         if runtime.is_metalsharp() {
+            let store = if store == Store::Manual {
+                game::store_for_path(game, store)
+            } else {
+                store
+            };
             let allowed = if runtime == Runtime::Metalsharp {
                 managed_store(prefix)
                     .is_some_and(|target| store == Store::Manual || store == target)
             } else {
                 !is_managed_prefix(prefix) && runtime_from_bottle_path(prefix) == Runtime::Wine
             };
-            return Some((runtime, allowed.then(|| prefix.to_path_buf())));
+            return if allowed {
+                Selection::Bound(runtime, prefix.to_path_buf())
+            } else {
+                Selection::Rejected
+            };
         }
         if initialized(prefix) {
-            let detected = default_for_prefix(prefix, standalone()?);
-            return Some((detected, Some(prefix.to_path_buf())));
+            if let Some(engine) = standalone() {
+                return Selection::Bound(default_for_prefix(prefix, engine), prefix.to_path_buf());
+            }
         }
-        return None;
+        return Selection::Default;
     }
-    external_prefix(game, store, runtime).map(|(engine, prefix)| (engine, Some(prefix)))
+    external_prefix(game, store, runtime)
 }
 
 pub(super) fn options(game: &Path, store: Store, current: Runtime) -> Vec<Runtime> {
@@ -243,7 +267,7 @@ pub(super) fn options(game: &Path, store: Store, current: Runtime) -> Vec<Runtim
             return Vec::new();
         }
         is_managed_prefix(&prefix)
-    } else if let Some((engine, _)) = external_prefix(game, store, current) {
+    } else if let Selection::Bound(engine, _) = external_prefix(game, store, current) {
         engine == Runtime::Metalsharp
     } else {
         return Vec::new();
@@ -393,10 +417,9 @@ mod tests {
             assert!(spec
                 .env
                 .contains(&("WINEPREFIX".into(), prefix.as_os_str().to_owned())));
-            assert!(spec.env.contains(&(
-                "WINEDLLOVERRIDES".into(),
-                "d3d11=n,b;winhttp=b;winhttp=n,b".into()
-            )));
+            assert!(spec
+                .env
+                .contains(&("WINEDLLOVERRIDES".into(), "d3d11=n,b;winhttp=n,b".into())));
             assert!(spec
                 .env
                 .contains(&("GRAPHICS_BACKEND".into(), "dxvk".into())));
@@ -474,6 +497,99 @@ mod tests {
         assert!(game::locate_all().iter().any(|game| game.path == source
             && game.store == Store::Epic
             && game.runtime == Runtime::Metalsharp));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_epic_requires_one_distinct_registered_prefix() {
+        use std::os::unix::fs::symlink;
+        let Some(home) = isolated_home() else { return };
+        let fallback = home.join(".wine");
+        init_prefix(&fallback);
+        install(&home.join("bin/wine"));
+        install(&home.join("Applications").join(FEX));
+        let library = home.join("External");
+        let game = library.join("Crew");
+        make_game(&game);
+        let alias = home.join("Library");
+        symlink(&library, &alias).unwrap();
+        let resolve = |path: &Path, hint| compat::resolve_for_host(path, HostPlatform::Macos, hint);
+        assert_eq!(resolve(&game, None).prefix, Some(fallback));
+        let register = |prefix: &Path| {
+            init_prefix(prefix);
+            let devices = prefix.join("dosdevices");
+            fs::create_dir(&devices).unwrap();
+            symlink(&library, devices.join("y:")).unwrap();
+            let manifests =
+                prefix.join("drive_c/ProgramData/Epic/EpicGamesLauncher/Data/Manifests");
+            fs::create_dir_all(&manifests).unwrap();
+            fs::write(
+                manifests.join("au.item"),
+                r#"{"DisplayName":"Among Us","InstallLocation":"Y:\\Crew"}"#,
+            )
+            .unwrap();
+        };
+        let first = home.join("Games/my-prefix");
+        register(&first);
+        symlink(&first, home.join("Games/epic")).unwrap();
+        let alias = alias.join("Crew");
+        assert_eq!(resolve(&alias, None).prefix, Some(first));
+        register(&home.join("Games/another"));
+        let helper = game.join("EpicGamesStarter.exe");
+        for path in [&game, &alias] {
+            for hint in [None, Some(Runtime::Wine), Some(Runtime::MetalsharpFex)] {
+                let ctx = resolve(path, hint);
+                assert!(ctx.prefix.is_none());
+                assert!(compat::build_program_spec(&helper, &game, &ctx)
+                    .error
+                    .is_some());
+                assert!(options(path, Store::Epic, ctx.runtime).is_empty());
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn external_steam_rejects_competing_managed_and_wine_libraries() {
+        use std::os::unix::fs::symlink;
+        let Some(home) = isolated_home() else { return };
+        init_prefix(&home.join(".wine"));
+        install(&home.join("bin/wine"));
+        let root = home.join("MetalSharp data 家");
+        install(&root.join("runtime/wine/bin/wine"));
+        let library = home.join("Library");
+        let apps = library.join("steamapps");
+        let game = apps.join("common/Crew");
+        make_game(&game);
+        fs::write(
+            apps.join("appmanifest_945360.acf"),
+            r#""installdir" "Crew""#,
+        )
+        .unwrap();
+        let managed = root.join("prefix-steam");
+        let wine = home.join("Games/steam");
+        for prefix in [&managed, &wine] {
+            init_prefix(prefix);
+            let devices = prefix.join("dosdevices");
+            fs::create_dir(&devices).unwrap();
+            symlink(&library, devices.join("y:")).unwrap();
+            let apps = prefix.join("drive_c/Program Files (x86)/Steam/steamapps");
+            fs::create_dir_all(&apps).unwrap();
+            fs::write(apps.join("libraryfolders.vdf"), r#""path" "Y:\\""#).unwrap();
+        }
+        for hint in [None, Some(Runtime::Wine), Some(Runtime::Metalsharp)] {
+            let ctx = compat::resolve_install(&game, HostPlatform::Macos, hint, Store::Steam);
+            assert!(ctx.prefix.is_none());
+            assert!(compat::build_launch_spec(&game, &ctx).error.is_some());
+        }
+        fs::remove_file(
+            wine.join("drive_c/Program Files (x86)/Steam/steamapps/libraryfolders.vdf"),
+        )
+        .unwrap();
+        assert_eq!(
+            compat::resolve_for_host(&game, HostPlatform::Macos, None).prefix,
+            Some(managed)
+        );
     }
 
     #[cfg(unix)]

@@ -1,5 +1,15 @@
 # Changelog
 
+## Unreleased
+
+- On macOS, refuse to launch an external game registered in multiple prefixes
+  and recheck the game window after releasing the sign-in helper.
+
+- On Linux, use Steam's registered libraries to find the selected Proton tool,
+  game prefix and required Steam Linux Runtime, even on separate drives.
+- Keep the selected Wine prefix across restarts and check the registered Bottles
+  folder before launching an isolated profile.
+
 ## v0.1.8 (experimental)
 
 **New**

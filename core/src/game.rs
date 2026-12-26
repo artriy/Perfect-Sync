@@ -21,9 +21,14 @@ pub(crate) enum SteamClient {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct SteamRoot {
-    path: PathBuf,
-    client: SteamClient,
+pub(crate) struct SteamRoot {
+    pub path: PathBuf,
+    pub client: SteamClient,
+}
+
+pub(crate) struct SteamRegistration<'a> {
+    pub root: &'a SteamRoot,
+    pub libraries: Vec<PathBuf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -160,17 +165,21 @@ fn unescape_vdf(s: &str) -> String {
 
 /// Extract every library `path` from a Steam `libraryfolders.vdf`.
 pub fn parse_libraryfolders(vdf: &str) -> Vec<PathBuf> {
-    let re = regex::Regex::new(r#""path"\s*"([^"]*)""#).unwrap();
-    re.captures_iter(vdf)
+    static PATH: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r#"(?i)"path"\s*"([^"]*)""#).unwrap());
+    PATH.captures_iter(vdf)
         .map(|c| PathBuf::from(unescape_vdf(&c[1])))
         .collect()
 }
 
 /// Extract the `installdir` from a Steam `appmanifest_*.acf`.
 pub fn parse_acf_installdir(acf: &str) -> Option<String> {
-    let re = regex::Regex::new(r#""installdir"\s*"([^"]*)""#).unwrap();
-    let name = unescape_vdf(&re.captures(acf)?[1]);
-    if name.is_empty()
+    static INSTALL_DIR: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r#"(?i)"installdir"\s*"([^"]*)""#).unwrap());
+    let mut names = INSTALL_DIR.captures_iter(acf);
+    let name = unescape_vdf(&names.next()?[1]);
+    if names.next().is_some()
+        || name.is_empty()
         || name.ends_with(['.', ' '])
         || name.contains(['/', '\\', ':'])
         || name.chars().any(char::is_control)
@@ -180,7 +189,7 @@ pub fn parse_acf_installdir(acf: &str) -> Option<String> {
     Some(name)
 }
 
-fn same_path(left: &Path, right: &Path) -> bool {
+pub(crate) fn same_path(left: &Path, right: &Path) -> bool {
     match (fs::canonicalize(left), fs::canonicalize(right)) {
         (Ok(left), Ok(right)) => left == right,
         _ if cfg!(windows) => normalized_path(left) == normalized_path(right),
@@ -198,6 +207,22 @@ fn push_unique_path(paths: &mut Vec<PathBuf>, candidate: PathBuf) {
     }
 }
 
+pub(crate) fn steamapps(library: &Path) -> PathBuf {
+    let apps = library.join("steamapps");
+    if !apps.is_dir() && library.join("SteamApps").is_dir() {
+        library.join("SteamApps")
+    } else {
+        apps
+    }
+}
+
+fn absolute_steam_path(path: &Path) -> bool {
+    path.is_absolute()
+        && !path
+            .components()
+            .any(|part| part == std::path::Component::ParentDir)
+}
+
 fn steam_library_roots(steam_root: &Path) -> Option<Vec<PathBuf>> {
     let root = if cfg!(unix)
         && (steam_root.ends_with(".steam/steam") || steam_root.ends_with(".steam/root"))
@@ -206,16 +231,33 @@ fn steam_library_roots(steam_root: &Path) -> Option<Vec<PathBuf>> {
     } else {
         steam_root.to_path_buf()
     };
-    let steamapps = root.join("steamapps");
-    crate::profile::reject_reparse(&steamapps).ok()?;
-    let vdf = fs::read_to_string(steamapps.join("libraryfolders.vdf")).ok()?;
+    let apps = steamapps(&root);
+    let folders = apps.join("libraryfolders.vdf");
+    crate::profile::reject_reparse(&apps).ok()?;
+    crate::profile::reject_reparse(&folders).ok()?;
+    let vdf = fs::read_to_string(folders).ok()?;
     let mut libraries = vec![root];
     for library in parse_libraryfolders(&vdf) {
-        if library.is_absolute() {
+        if absolute_steam_path(&library)
+            && crate::profile::reject_reparse(&library).is_ok()
+            && crate::profile::reject_reparse(&steamapps(&library)).is_ok()
+        {
             push_unique_path(&mut libraries, library);
         }
     }
     Some(libraries)
+}
+
+fn registered_game(library: &Path) -> Option<PathBuf> {
+    let apps = steamapps(library);
+    let common = apps.join("common");
+    let acf = apps.join(format!("appmanifest_{STEAM_APP_ID}.acf"));
+    for directory in [library, &apps, &common, &acf] {
+        crate::profile::reject_reparse(directory).ok()?;
+    }
+    let game = common.join(parse_acf_installdir(&fs::read_to_string(acf).ok()?)?);
+    crate::profile::reject_reparse(&game).ok()?;
+    Some(game)
 }
 
 /// Locate every registered Among Us install reachable from one Steam root.
@@ -224,23 +266,10 @@ pub fn locate_steam_all(steam_root: &Path) -> Vec<GameInstall> {
         return Vec::new();
     };
     let mut found = Vec::new();
-    for library in libraries {
-        let steamapps = library.join("steamapps");
-        let common = steamapps.join("common");
-        if crate::profile::reject_reparse(&library).is_err()
-            || crate::profile::reject_reparse(&steamapps).is_err()
-            || crate::profile::reject_reparse(&common).is_err()
-        {
-            continue;
-        }
-        let acf = steamapps.join(format!("appmanifest_{STEAM_APP_ID}.acf"));
-        let Ok(acf_text) = fs::read_to_string(&acf) else {
-            continue;
-        };
-        let Some(installdir) = parse_acf_installdir(&acf_text) else {
-            continue;
-        };
-        let game = common.join(installdir);
+    for game in libraries
+        .iter()
+        .filter_map(|library| registered_game(library))
+    {
         if game.join(crate::process::GAME_EXE).is_file()
             && !found
                 .iter()
@@ -344,9 +373,50 @@ fn locate_msstore_all() -> Vec<GameInstall> {
     Vec::new()
 }
 
+fn linux_steam_root(candidate: &Path) -> Option<SteamRoot> {
+    if !absolute_steam_path(candidate) {
+        return None;
+    }
+    let path = candidate.canonicalize().ok()?;
+    let flatpak = |p: &Path| p.iter().any(|part| part == "com.valvesoftware.Steam");
+    let client = if flatpak(candidate) || flatpak(&path) {
+        SteamClient::Flatpak
+    } else {
+        SteamClient::Native
+    };
+    Some(SteamRoot { path, client })
+}
+
+pub(crate) fn linux_steam_roots() -> Vec<SteamRoot> {
+    let explicit = std::env::var_os("STEAM_COMPAT_CLIENT_INSTALL_PATH").map(PathBuf::from);
+    let installed = home_dir().into_iter().flat_map(|home| {
+        [
+            ".steam/steam",
+            ".steam/root",
+            ".local/share/Steam",
+            ".var/app/com.valvesoftware.Steam/data/Steam",
+        ]
+        .into_iter()
+        .map(move |directory| home.join(directory))
+    });
+    let mut roots = Vec::new();
+    for candidate in explicit.into_iter().chain(installed) {
+        let Some(root) = linux_steam_root(&candidate) else {
+            continue;
+        };
+        if !roots.contains(&root) {
+            roots.push(root);
+        }
+    }
+    roots
+}
+
 /// Candidate Steam roots for the current host, retaining whether each belongs
 /// to the native client or its Flatpak sandbox.
 fn steam_roots() -> Vec<SteamRoot> {
+    if cfg!(target_os = "linux") {
+        return linux_steam_roots();
+    }
     let mut roots = Vec::new();
     let mut push = |path: PathBuf, client: SteamClient| {
         if !roots
@@ -372,16 +442,8 @@ fn steam_roots() -> Vec<SteamRoot> {
         for path in [r"C:\Program Files (x86)\Steam", r"C:\Program Files\Steam"] {
             push(PathBuf::from(path), SteamClient::Native);
         }
-    } else if let Some(home) = home_dir() {
-        if cfg!(target_os = "linux") {
-            for relative in [".steam/steam", ".steam/root", ".local/share/Steam"] {
-                push(home.join(relative), SteamClient::Native);
-            }
-            push(
-                home.join(".var/app/com.valvesoftware.Steam/data/Steam"),
-                SteamClient::Flatpak,
-            );
-        } else if cfg!(target_os = "macos") {
+    } else if cfg!(target_os = "macos") {
+        if let Some(home) = home_dir() {
             push(
                 home.join("Library/Application Support/Steam"),
                 SteamClient::Native,
@@ -431,32 +493,70 @@ fn steam_client_for_install_from(
     client
 }
 
-#[cfg(test)]
-fn steam_root_for_install_from<'a>(
+pub(crate) fn steam_registration<'a>(
     roots: &'a [SteamRoot],
     game_dir: &Path,
-) -> Option<&'a SteamRoot> {
-    let mut registration = None;
-    for root in roots {
-        if !locate_steam_all(&root.path)
+    saved: Option<&'a SteamRoot>,
+) -> Result<Option<SteamRegistration<'a>>, String> {
+    if !absolute_steam_path(game_dir) {
+        return Ok(None);
+    }
+    let restored = saved.filter(|root| {
+        !roots.contains(root) && linux_steam_root(&root.path).as_ref() == Some(*root)
+    });
+    let mut registration: Option<SteamRegistration<'a>> = None;
+    let mut offline = None;
+    for root in roots.iter().chain(restored) {
+        let Some(libraries) = steam_library_roots(&root.path) else {
+            continue;
+        };
+        let mut registered = false;
+        let mut other_registration = false;
+        let mut other_install = false;
+        for path in libraries
             .iter()
-            .any(|install| same_path(&install.path, game_dir))
+            .filter_map(|library| registered_game(library))
         {
+            if same_path(&path, game_dir) {
+                registered = true;
+            } else {
+                other_registration = true;
+                other_install |= path.join(crate::process::GAME_EXE).is_file();
+            }
+        }
+        if !registered {
+            if saved == Some(root) && matches!(game_dir.try_exists(), Ok(false)) {
+                if other_registration {
+                    return Err("The saved Steam client now registers a different Among Us installation. Reconnect the original library or select the new installation.".into());
+                }
+                if restored.is_none() {
+                    offline = Some(SteamRegistration { root, libraries });
+                }
+            }
             continue;
         }
-        match registration {
-            None => registration = Some(root),
-            Some(existing)
-                if existing.client == root.client && same_path(&existing.path, &root.path) => {}
-            Some(_) => return None,
+        if other_install {
+            return Err("This Steam client registers multiple Among Us installations. Keep only the intended installation in Steam before selecting its Proton prefix.".into());
+        }
+        if let Some(existing) = &registration {
+            if existing.root.client == root.client && same_path(&existing.root.path, &root.path) {
+                continue;
+            }
+            return Err("More than one Steam client registers this Among Us folder. Use a library registered with only the intended client, then select it again.".into());
+        }
+        registration = Some(SteamRegistration { root, libraries });
+    }
+    if let (Some(selected), Some(current)) = (saved, &registration) {
+        if selected != current.root {
+            return Err("The Steam client for this installation changed. Select the original Among Us folder again.".into());
         }
     }
-    registration
+    Ok(registration.or(offline))
 }
 
 #[cfg(test)]
 fn native_steam_client_for_install_from(roots: &[SteamRoot], game_dir: &Path) -> Option<PathBuf> {
-    let root = steam_root_for_install_from(roots, game_dir)?;
+    let root = steam_registration(roots, game_dir, None).ok()??.root;
     if root.client != SteamClient::Native {
         return None;
     }
@@ -1066,7 +1166,7 @@ HKEY_LOCAL_MACHINE\SOFTWARE\Microsoft\GamingServices\PackageRepository\Root\two
             },
         ];
 
-        assert!(steam_root_for_install_from(&roots, &game).is_none());
+        assert!(steam_registration(&roots, &game, None).is_err());
         assert!(native_steam_client_for_install_from(&roots, &game).is_none());
         assert!(steam_client_for_install_from(&steam_installs_from_roots(&roots), &game).is_none());
     }

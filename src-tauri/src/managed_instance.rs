@@ -145,7 +145,6 @@ struct WorkspaceValidationRecord {
 #[derive(Debug, Clone)]
 pub struct ManagedSource {
     pub record: SourceRecord,
-    pub source_dir: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -1016,10 +1015,7 @@ fn source_matches_instance(record: &SourceRecord, instance: &GameInstance) -> bo
 }
 
 fn managed_source(record: SourceRecord) -> ManagedSource {
-    ManagedSource {
-        source_dir: PathBuf::from(&record.path),
-        record,
-    }
+    ManagedSource { record }
 }
 
 fn load_source_record(instance: &GameInstance) -> Result<Option<ManagedSource>, String> {
@@ -3052,6 +3048,7 @@ mod tests {
                 .into_owned(),
             executable_identity: None,
             source_fingerprint: None,
+            linux: None,
             source_file_count: None,
             source_byte_count: None,
             arch: Arch::X86,
@@ -3255,7 +3252,6 @@ mod tests {
         assert!(observed_build_matches(&record, Some("2026.8.4")));
         assert!(!observed_build_matches(&record, Some("2026.8.5")));
         let unavailable = ManagedSource {
-            source_dir: PathBuf::from("missing-source"),
             record: SourceRecord {
                 path: source.path().join("missing").to_string_lossy().into_owned(),
                 ..record

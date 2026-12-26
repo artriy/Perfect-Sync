@@ -595,57 +595,63 @@ fn macos_window_metadata(
     })
 }
 
+#[cfg(target_os = "macos")]
+pub fn try_usable_window_owner(executable: &Path) -> io::Result<Option<u32>> {
+    use core_foundation::base::{CFType, TCFType};
+    use core_foundation::dictionary::CFDictionary;
+    use core_graphics::window::{
+        copy_window_info, kCGNullWindowID, kCGWindowListExcludeDesktopElements,
+        kCGWindowListOptionOnScreenOnly,
+    };
+
+    let managed_pids = unix_game_pids_from_system(executable)?;
+    if managed_pids.is_empty() {
+        return Ok(None);
+    }
+    let windows = copy_window_info(
+        kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
+        kCGNullWindowID,
+    )
+    .ok_or_else(|| io::Error::other("unable to enumerate on-screen windows"))?;
+    let mut qualifying_windows = Vec::new();
+    for window in &windows {
+        let window = unsafe { CFType::wrap_under_get_rule((*window).cast()) };
+        let Some(dictionary) = window.downcast_into::<CFDictionary>() else {
+            continue;
+        };
+        let Some(metadata) = macos_window_metadata(&dictionary) else {
+            continue;
+        };
+        if !has_usable_geometry(&metadata) {
+            continue;
+        }
+        if is_usable_window(&managed_pids, &[], &metadata) {
+            return Ok(Some(metadata.owner_pid));
+        }
+        qualifying_windows.push(metadata);
+    }
+    let mut owner_candidates = Vec::new();
+    for window in &qualifying_windows {
+        if !managed_pids.contains(&window.owner_pid)
+            && !owner_candidates.contains(&window.owner_pid)
+        {
+            owner_candidates.push(window.owner_pid);
+        }
+    }
+    if owner_candidates.is_empty() {
+        return Ok(None);
+    }
+    let exact_file_owner_pids = macos_processes_with_exact_file(executable, &owner_candidates)?;
+    Ok(qualifying_windows
+        .iter()
+        .find(|window| is_usable_window(&managed_pids, &exact_file_owner_pids, window))
+        .map(|window| window.owner_pid))
+}
+
 pub fn try_has_usable_window(executable: &Path) -> io::Result<bool> {
     #[cfg(target_os = "macos")]
     {
-        use core_foundation::base::{CFType, TCFType};
-        use core_foundation::dictionary::CFDictionary;
-        use core_graphics::window::{
-            copy_window_info, kCGNullWindowID, kCGWindowListExcludeDesktopElements,
-            kCGWindowListOptionOnScreenOnly,
-        };
-
-        let managed_pids = unix_game_pids_from_system(executable)?;
-        if managed_pids.is_empty() {
-            return Ok(false);
-        }
-        let windows = copy_window_info(
-            kCGWindowListOptionOnScreenOnly | kCGWindowListExcludeDesktopElements,
-            kCGNullWindowID,
-        )
-        .ok_or_else(|| io::Error::other("unable to enumerate on-screen windows"))?;
-        let mut qualifying_windows = Vec::new();
-        for window in &windows {
-            let window = unsafe { CFType::wrap_under_get_rule((*window).cast()) };
-            let Some(dictionary) = window.downcast_into::<CFDictionary>() else {
-                continue;
-            };
-            let Some(metadata) = macos_window_metadata(&dictionary) else {
-                continue;
-            };
-            if !has_usable_geometry(&metadata) {
-                continue;
-            }
-            if is_usable_window(&managed_pids, &[], &metadata) {
-                return Ok(true);
-            }
-            qualifying_windows.push(metadata);
-        }
-        let mut owner_candidates = Vec::new();
-        for window in &qualifying_windows {
-            if !managed_pids.contains(&window.owner_pid)
-                && !owner_candidates.contains(&window.owner_pid)
-            {
-                owner_candidates.push(window.owner_pid);
-            }
-        }
-        if owner_candidates.is_empty() {
-            return Ok(false);
-        }
-        let exact_file_owner_pids = macos_processes_with_exact_file(executable, &owner_candidates)?;
-        Ok(qualifying_windows
-            .iter()
-            .any(|window| is_usable_window(&managed_pids, &exact_file_owner_pids, window)))
+        Ok(try_usable_window_owner(executable)?.is_some())
     }
     #[cfg(not(target_os = "macos"))]
     {
@@ -1224,10 +1230,7 @@ pub fn launch(spec: &LaunchSpec) -> io::Result<GameLauncher> {
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    cmd.args(&spec.args);
-    for (k, v) in &spec.env {
-        cmd.env(k, v);
-    }
+    apply_launch_spec(&mut cmd, spec);
     spawn_launcher(cmd)
 }
 
@@ -1245,11 +1248,17 @@ pub fn launch_interactive(spec: &LaunchSpec) -> io::Result<GameLauncher> {
     cmd.current_dir(win32_conventional_path(&spec.cwd));
     #[cfg(not(windows))]
     cmd.current_dir(&spec.cwd);
+    apply_launch_spec(&mut cmd, spec);
+    spawn_launcher(cmd)
+}
+
+fn apply_launch_spec(cmd: &mut Command, spec: &LaunchSpec) {
+    #[cfg(target_os = "linux")]
+    cmd.env_remove("WINEPREFIX");
     cmd.args(&spec.args);
     for (key, value) in &spec.env {
         cmd.env(key, value);
     }
-    spawn_launcher(cmd)
 }
 
 #[cfg(test)]

@@ -149,6 +149,7 @@ export interface GameInstance extends GameInstall {
   /** stable executable identity used to recover a renamed game folder */
   executableIdentity?: string;
   runtime: Runtime;
+  linux?: { kind: "proton"; client: string } | { kind: "wine" | "bottles"; prefix: string };
 }
 
 export interface UnmanagedPlugin {

@@ -94,6 +94,34 @@ Linux/macOS game integration still requires representative real-host end-to-end
 validation. A protected native Microsoft Store / Game Pass copy under `WindowsApps`
 must be copied to a normal writable folder before Perfect Sync can manage that copy.
 
+### Linux game sources
+
+Use native Steam for Proton. Start the original game once with the Proton version
+you selected for Among Us, then close it. Perfect Sync reads Steam's library
+registrations, per-game compatibility setting, and initialized prefix. The game,
+prefix, Proton tool, and required Steam Linux Runtime can be in separate libraries.
+For a custom Proton build, register it in Steam's `compatibilitytools.d` folder.
+`STEAM_COMPAT_CLIENT_INSTALL_PATH` can identify an additional native client.
+`STEAM_COMPAT_TOOL_PATHS` can identify an installed tool with a valid manifest.
+Neither overrides a conflicting registration or per-game selection.
+
+Play starts the isolated profile executable directly. Keep the client, tool,
+runtime, and prefix available even when the original game's drive is offline.
+If multiple clients claim the same folder, remove the duplicate registration
+and select the source again. Flatpak Steam is unsupported because Perfect Sync
+cannot verify access to the isolated copy inside that sandbox.
+
+For Wine, select the original game inside its prefix's `drive_c`. For a game
+outside a prefix, start Perfect Sync with `WINEPREFIX` set to the initialized
+prefix before saving the source. Otherwise it uses `~/.wine`. The saved source
+keeps that choice across restarts and **Check original**. To switch prefixes,
+set `WINEPREFIX`, select the game folder again and save.
+
+For Bottles, select the game inside a registered bottle. Allow the bottle to
+inherit `WINEDLLOVERRIDES` or set `winhttp` to native, builtin in Bottles.
+Flatpak Bottles must have access to the profile workspace. Perfect Sync passes
+the loader override to the game process without editing the prefix registry.
+
 ### MetalSharp on Apple silicon
 
 Install the Windows version of Among Us through Steam or Epic and launch it once

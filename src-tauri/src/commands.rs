@@ -956,13 +956,18 @@ fn supervise_mac_wine_launch(
     runtime: Runtime,
     timeout: Duration,
 ) -> Result<(), String> {
-    supervise_mac_wine_launch_with_readiness(
-        launcher,
-        game_dir,
-        runtime,
-        timeout,
-        process::try_has_usable_window,
-    )
+    #[cfg(target_os = "macos")]
+    let mut owner = None;
+    #[cfg(target_os = "macos")]
+    let probe = |executable: &Path| {
+        let Some(current) = process::try_usable_window_owner(executable)? else {
+            return Ok(false);
+        };
+        Ok(*owner.get_or_insert(current) == current)
+    };
+    #[cfg(not(target_os = "macos"))]
+    let probe = process::try_has_usable_window;
+    supervise_mac_wine_launch_with_readiness(launcher, game_dir, runtime, timeout, probe)
 }
 
 fn supervise_mac_wine_launch_with_readiness(
@@ -970,7 +975,7 @@ fn supervise_mac_wine_launch_with_readiness(
     game_dir: &Path,
     runtime: Runtime,
     timeout: Duration,
-    readiness: impl FnMut(&Path) -> io::Result<bool>,
+    mut readiness: impl FnMut(&Path) -> io::Result<bool>,
 ) -> Result<(), String> {
     let started = Instant::now();
     log::info!(
@@ -987,7 +992,7 @@ fn supervise_mac_wine_launch_with_readiness(
         "Among Us",
         timeout,
         MAC_WINE_GAME_STABILITY,
-        readiness,
+        &mut readiness,
         || {
             wrapper_exit = launcher
                 .try_wait()
@@ -1002,6 +1007,7 @@ fn supervise_mac_wine_launch_with_readiness(
 
     match launch_result {
         Ok(true) => {
+            let interactive = launcher.stdin.is_some();
             if let Err(error) = submit_mac_wine_enter(&mut launcher) {
                 let cleanup_error = stop_mac_wine_attempt(&mut launcher, game_dir).err();
                 let message = with_mac_wine_output(
@@ -1012,6 +1018,24 @@ fn supervise_mac_wine_launch_with_readiness(
                     Some(cleanup_error) => format!("{message} {cleanup_error}"),
                     None => message,
                 });
+            }
+            if interactive {
+                let error = match readiness(&game_dir.join(process::GAME_EXE)) {
+                    Ok(true) => None,
+                    Ok(false) => Some(
+                        "Lost the selected game window while releasing Wine's interactive helper."
+                            .to_string(),
+                    ),
+                    Err(error) => Some(format!(
+                        "Could not recheck the selected game window: {error}"
+                    )),
+                };
+                if let Some(message) = error {
+                    let cleanup = stop_mac_wine_launcher(&mut launcher);
+                    let message = with_mac_wine_output(message, output.finish());
+                    cleanup.map_err(|error| format!("{message} {error}"))?;
+                    return Err(message);
+                }
             }
             let startup_diagnostic = output.snapshot();
             if !startup_diagnostic.is_empty() {
@@ -2611,7 +2635,10 @@ fn refresh_game_instance(
     instance.executable_identity = game_executable_identity(canonical);
     instance.arch = game::exe_arch(&canonical.join(process::GAME_EXE))
         .ok_or("Among Us executable architecture is unsupported")?;
-    instance.runtime = compat::resolve_source(canonical, instance.store, instance.runtime).runtime;
+    if !cfg!(target_os = "linux") {
+        instance.runtime =
+            compat::resolve_source(canonical, instance.store, instance.runtime).runtime;
+    }
     if path_changed {
         instance.source_fingerprint = None;
         instance.source_file_count = None;
@@ -2730,6 +2757,93 @@ fn repair_moved_game_instances(saved: &mut Settings) -> Result<(bool, Vec<String
     Ok((changed, repaired))
 }
 
+fn migrate_linux_runtime(instance: &mut settings::GameInstance) -> bool {
+    if instance.linux.is_some() || instance.source_fingerprint.is_none() {
+        return false;
+    }
+    let source = Path::new(&instance.path);
+    if instance.runtime == Runtime::Wine
+        && compat::wine_prefix_from_game(source).is_none()
+        && !source.join(process::GAME_EXE).is_file()
+    {
+        return false;
+    }
+    let Ok(selection) = compat::LinuxSource::capture(source) else {
+        return false;
+    };
+    if selection.runtime() != instance.runtime {
+        return false;
+    }
+    instance.linux = Some(selection);
+    true
+}
+
+fn checked_runtime(context: compat::RuntimeContext) -> Result<compat::RuntimeContext, String> {
+    if context.host == compat::HostPlatform::Macos && context.prefix.is_none() {
+        return Err("Could not identify a unique Wine prefix for this game. Select the game in a single bottle or remove duplicate registrations.".into());
+    }
+    Ok(context)
+}
+
+fn select_runtime(
+    instance: &mut settings::GameInstance,
+    host: compat::HostPlatform,
+    previous: Option<&settings::GameInstance>,
+) -> Result<(), String> {
+    let source = Path::new(&instance.path);
+    if host == compat::HostPlatform::Linux {
+        if let Some(requested) = &instance.linux {
+            let saved = previous.and_then(|old| old.linux.as_ref());
+            if saved != Some(requested) {
+                return Err("The saved Linux runtime changed. Reopen Game sources and select the game folder again.".into());
+            }
+            instance.runtime = requested.runtime();
+            return Ok(());
+        }
+        let linux = compat::LinuxSource::capture(source)?;
+        instance.runtime = linux.runtime();
+        instance.linux = Some(linux);
+    } else {
+        let context = checked_runtime(compat::resolve_source(
+            source,
+            instance.store,
+            instance.runtime,
+        ))?;
+        if instance.runtime.is_metalsharp() {
+            compat::validate_metalsharp(&context)?;
+        }
+        instance.runtime = context.runtime;
+        instance.linux = None;
+    }
+    Ok(())
+}
+
+fn instance_runtime(
+    instance: &settings::GameInstance,
+    host: compat::HostPlatform,
+) -> Result<compat::RuntimeContext, String> {
+    let source = Path::new(&instance.path);
+    if host == compat::HostPlatform::Linux {
+        let linux = instance.linux.as_ref().filter(|linux| linux.runtime() == instance.runtime)
+            .ok_or("Open Game sources and select the original game again to confirm its Linux runtime.")?;
+        return linux.resolve(source);
+    }
+    checked_runtime(compat::resolve_source(
+        source,
+        instance.store,
+        instance.runtime,
+    ))
+}
+
+fn prepare_runtime(instance: &settings::GameInstance) -> Option<String> {
+    if cfg!(target_os = "linux") {
+        return None;
+    }
+    let source = fs::canonicalize(&instance.path).ok()?;
+    let context = compat::resolve_source(&source, instance.store, instance.runtime);
+    configure_runtime_override(&context).err()
+}
+
 fn configure_runtime_override(ctx: &compat::RuntimeContext) -> Result<(), String> {
     if ctx.runtime == Runtime::Native {
         return Ok(());
@@ -2741,16 +2855,10 @@ fn configure_runtime_override(ctx: &compat::RuntimeContext) -> Result<(), String
         "No Wine prefix could be derived for this game folder. Select the real folder inside the Wine/CrossOver/Whisky/Bottles prefix.".to_string()
     })?;
     compat::register_winhttp_override(prefix).map_err(|e| {
-        if ctx.runtime == Runtime::Proton && e.kind() == std::io::ErrorKind::NotFound {
-            format!(
-                "Steam has not created the Among Us Proton prefix yet. Launch Among Us once without mods, close it, then retry. Folder setup is already safe to run. ({e})"
-            )
-        } else {
-            format!(
-                "Could not configure BepInEx's winhttp override in {}: {e}",
-                prefix.display()
-            )
-        }
+        format!(
+            "Could not configure BepInEx's winhttp override in {}: {e}",
+            prefix.display()
+        )
     })
 }
 
@@ -2833,8 +2941,10 @@ fn ensure_or_refresh_source(
     refreshed.source_fingerprint = None;
     refreshed.source_file_count = None;
     refreshed.source_byte_count = None;
-    refreshed.runtime =
-        compat::resolve_source(&canonical, instance.store, instance.runtime).runtime;
+    if !cfg!(target_os = "linux") {
+        refreshed.runtime =
+            compat::resolve_source(&canonical, instance.store, instance.runtime).runtime;
+    }
     refreshed.build = build;
     refreshed.writable = game::is_writable_game_dir(&canonical);
     let source = managed_instance::record_source(&refreshed)?;
@@ -2991,9 +3101,13 @@ pub async fn inspect_game(game_path: String) -> Result<GameInstallView, String> 
         let canonical = canonical_game_path(Path::new(&game_path))?;
         let arch = game::exe_arch(&canonical.join(process::GAME_EXE))
             .ok_or("Among Us executable architecture is unsupported")?;
-        let context = compat::resolve(&canonical);
-        let store = compat::source_store(&canonical, &context);
-        let runtime = context.runtime;
+        let (store, runtime) = if cfg!(target_os = "linux") {
+            let runtime = compat::classify_runtime(&canonical, compat::HostPlatform::Linux, None).0;
+            (game::store_for_path(&canonical, Store::Manual), runtime)
+        } else {
+            let context = checked_runtime(compat::resolve(&canonical))?;
+            (compat::source_store(&canonical, &context), context.runtime)
+        };
         game_install_view(game::GameInstall {
             path: canonical.clone(),
             store,
@@ -3034,6 +3148,9 @@ pub async fn get_settings() -> Result<SettingsView, String> {
                     instance.source_byte_count = Some(source.record.byte_count);
                     changed = true;
                 }
+            }
+            if cfg!(target_os = "linux") {
+                changed |= migrate_linux_runtime(instance);
             }
         }
         let (metadata_changed, repaired) = repair_moved_game_instances(&mut view.settings)?;
@@ -3144,11 +3261,7 @@ pub async fn save_settings(
                     return Err("This Wine runtime is no longer available for this source. Check the original folder and choose an installed runtime in Game sources.".into());
                 }
             }
-            let context = compat::resolve_source(&canonical, instance.store, runtime);
-            if runtime.is_metalsharp() {
-                compat::validate_metalsharp(&context)?;
-            }
-            instance.runtime = context.runtime;
+            select_runtime(instance, compat::current_host(), previous)?;
             instance.build = game::detect_build(&canonical);
             instance.writable = game::is_writable_game_dir(&canonical);
             let source = managed_instance::record_source(instance)?;
@@ -7339,16 +7452,20 @@ pub async fn loader_status(game_path: String, profile_id: String) -> Result<Load
             Ok(count)
         };
         let source = Path::new(&instance.path);
-        let context = compat::resolve_source(source, instance.store, instance.runtime);
-        let runtime_ready = if context.runtime.is_metalsharp() {
-            compat::validate_metalsharp(&context).is_ok()
-        } else {
-            context.runtime == Runtime::Native
-                || context
-                    .prefix
-                    .as_deref()
-                    .is_some_and(compat::has_winhttp_override)
-        };
+        let host = compat::current_host();
+        let runtime_ready = instance_runtime(&instance, host).is_ok_and(|context| {
+            if host == compat::HostPlatform::Linux {
+                true
+            } else if context.runtime.is_metalsharp() {
+                compat::validate_metalsharp(&context).is_ok()
+            } else {
+                context.runtime == Runtime::Native
+                    || context
+                        .prefix
+                        .as_deref()
+                        .is_some_and(compat::has_winhttp_override)
+            }
+        });
         let (revision, material_revision) = managed_instance::profile_revisions(&profile_root)?;
         let workspace = managed_instance::workspace_game_dir(&profile_id)?;
         let workspace_ready = cached_profile_ready(
@@ -7377,7 +7494,7 @@ pub async fn loader_status(game_path: String, profile_id: String) -> Result<Load
                 .map(|game| count_dll(game.join("BepInEx").join("plugins")))
                 .transpose()?
                 .unwrap_or(0),
-            runtime: context.runtime,
+            runtime: instance.runtime,
             runtime_ready,
             workspace_ready,
             workspace_path: workspace_ready.then(|| workspace.to_string_lossy().into_owned()),
@@ -7615,11 +7732,7 @@ fn prepare_profile_with_guard(
             profile.mods.len(),
             0,
         );
-        let warning = fs::canonicalize(&instance.path).ok().and_then(|source| {
-            let context = compat::resolve_source(&source, instance.store, instance.runtime);
-            configure_runtime_override(&context).err()
-        });
-        return Ok(warning);
+        return Ok(prepare_runtime(&instance));
     }
     if let Some(reporter) = reporter {
         reporter.stage("verifying", "Checking the original Among Us files");
@@ -7741,9 +7854,7 @@ fn prepare_profile_with_guard(
             &material_revision,
             profile_id,
         )?;
-        let context =
-            compat::resolve_source(&source_record.source_dir, instance.store, instance.runtime);
-        Ok(configure_runtime_override(&context).err())
+        Ok(prepare_runtime(&instance))
     })();
     if result.is_err() && stage.exists() {
         let _ = managed_instance::discard_workspace(&stage, profile_id);
@@ -8162,16 +8273,24 @@ fn launch_runtime_game(
     result
 }
 
+fn prepared_runtime(
+    game_dir: &Path,
+    instance: &settings::GameInstance,
+    workspace_id: &str,
+    host: compat::HostPlatform,
+) -> Result<compat::RuntimeContext, String> {
+    validate_managed_launch_target(game_dir, workspace_id)?;
+    instance_runtime(instance, host)
+}
+
 fn launch_prepared_game(
     game_dir: &Path,
     instance: &settings::GameInstance,
     workspace_id: &str,
 ) -> Result<(), String> {
     workspace_is_stopped(workspace_id)?;
-    validate_managed_launch_target(game_dir, workspace_id)?;
     let store = instance.store;
-    let context =
-        compat::resolve_source(Path::new(&instance.path), instance.store, instance.runtime);
+    let context = prepared_runtime(game_dir, instance, workspace_id, compat::current_host())?;
     let launcher = context
         .launcher
         .as_deref()
@@ -9043,6 +9162,8 @@ pub async fn export_support_bundle(
 mod tests {
     use super::*;
 
+    mod linux;
+
     #[test]
     fn crossover_launch_error_names_the_current_wine_launcher() {
         let context = compat::RuntimeContext {
@@ -9051,6 +9172,7 @@ mod tests {
             prefix: Some(PathBuf::from("/CrossOver/Bottles/AU")),
             launcher: None,
             launcher_args: vec!["--bottle".into(), "AU".into(), "--".into()],
+            steam: None,
         };
         let message = launch_err_msg(
             &context,
@@ -9080,6 +9202,7 @@ mod tests {
                 "/Applications/CrossOver.app/Contents/SharedSupport/CrossOver/bin/wine",
             )),
             launcher_args: vec!["--bottle".into(), "AU".into(), "--".into()],
+            steam: None,
         };
 
         assert_eq!(
@@ -9320,6 +9443,7 @@ mod tests {
             path: format!("C:/{name}/Among Us"),
             executable_identity: None,
             source_fingerprint: None,
+            linux: None,
             source_file_count: None,
             source_byte_count: None,
             arch,
@@ -10613,6 +10737,7 @@ mod tests {
             path: original.to_string_lossy().into_owned(),
             executable_identity: Some(identity.clone()),
             source_fingerprint: None,
+            linux: None,
             source_file_count: None,
             source_byte_count: None,
             arch: Arch::X86,
@@ -10655,6 +10780,7 @@ mod tests {
             path: game_dir.to_string_lossy().into_owned(),
             executable_identity: None,
             source_fingerprint: None,
+            linux: None,
             source_file_count: None,
             source_byte_count: None,
             arch: Arch::X64,
@@ -10702,6 +10828,7 @@ mod tests {
             path: selected.to_string_lossy().into_owned(),
             executable_identity: Some("stale-fingerprint".into()),
             source_fingerprint: None,
+            linux: None,
             source_file_count: None,
             source_byte_count: None,
             arch: Arch::X64,
@@ -11245,6 +11372,7 @@ mod tests {
                 prefix: Some(prefix),
                 launcher: None,
                 launcher_args: Vec::new(),
+                steam: None,
             };
 
             prepare_epic_auth_stores(&game_dir, &context).unwrap();
@@ -11268,6 +11396,7 @@ mod tests {
             prefix: None,
             launcher: None,
             launcher_args: Vec::new(),
+            steam: None,
         };
 
         prepare_epic_auth_stores(&game_dir, &context).unwrap();
@@ -11310,6 +11439,7 @@ mod tests {
             path: source.to_string_lossy().into_owned(),
             executable_identity: None,
             source_fingerprint: None,
+            linux: None,
             source_file_count: None,
             source_byte_count: None,
             arch: Arch::X86,
@@ -11764,6 +11894,7 @@ mod tests {
             prefix: Some(prefix),
             launcher: None,
             launcher_args: vec![],
+            steam: None,
         };
         assert!(mac_wine_steam_client(&outside, &context).is_err());
     }
@@ -11785,6 +11916,7 @@ mod tests {
             prefix: Some(prefix.clone()),
             launcher: Some(std::env::current_exe().unwrap()),
             launcher_args: Vec::new(),
+            steam: None,
         };
         let client = mac_wine_steam_client(&external, &context).unwrap();
         assert_eq!(

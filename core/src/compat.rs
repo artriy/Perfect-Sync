@@ -8,13 +8,16 @@
 
 use crate::process::{LaunchSpec, GAME_EXE};
 use crate::types::{Runtime, Store};
+use serde::{Deserialize, Serialize};
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+mod bottles;
 pub(crate) mod metalsharp;
+mod proton;
 
 /// Among Us Steam app id (its Proton prefix lives at `compatdata/<id>/pfx`).
 pub const STEAM_APP_ID: &str = "945360";
@@ -52,6 +55,100 @@ pub struct RuntimeContext {
     pub launcher: Option<PathBuf>,
     /// Arguments which select the launcher/bottle, before the game-specific args.
     pub launcher_args: Vec<OsString>,
+    pub steam: Option<SteamEnvironment>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SteamEnvironment {
+    client: PathBuf,
+    tool: PathBuf,
+    dependency: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum LinuxSource {
+    Proton { client: PathBuf },
+    Wine { prefix: PathBuf },
+    Bottles { prefix: PathBuf },
+}
+
+impl LinuxSource {
+    pub fn capture(source: &Path) -> Result<Self, String> {
+        let (runtime, prefix) = classify_runtime(source, HostPlatform::Linux, None);
+        if runtime == Runtime::Proton {
+            let roots = crate::game::linux_steam_roots();
+            let steam = proton::registration(&roots, source, None)?;
+            return Ok(Self::Proton {
+                client: steam.root.path.clone(),
+            });
+        }
+        let prefix = prefix
+            .or_else(default_wine_prefix)
+            .filter(|path| path.is_absolute())
+            .ok_or("Select an absolute Wine prefix for this game.")?;
+        match runtime {
+            Runtime::Wine => Ok(Self::Wine { prefix }),
+            Runtime::Bottles => Ok(Self::Bottles { prefix }),
+            _ => Err("Select a game in a Linux Wine, Bottles or Proton installation.".into()),
+        }
+    }
+
+    pub fn runtime(&self) -> Runtime {
+        match self {
+            Self::Proton { .. } => Runtime::Proton,
+            Self::Wine { .. } => Runtime::Wine,
+            Self::Bottles { .. } => Runtime::Bottles,
+        }
+    }
+
+    pub fn resolve(&self, source: &Path) -> Result<RuntimeContext, String> {
+        let prefix = match self {
+            Self::Proton { client } => return proton::resolve(source, Some(client)),
+            Self::Wine { prefix } | Self::Bottles { prefix } => prefix,
+        };
+        if wine_prefix_from_game(source).is_some_and(|path| !crate::game::same_path(&path, prefix))
+        {
+            return Err(
+                "The game no longer belongs to the saved Wine prefix. Select it again.".into(),
+            );
+        }
+        resolve_linux_wine(self.runtime(), prefix)
+    }
+}
+
+fn resolve_linux_wine(runtime: Runtime, prefix: &Path) -> Result<RuntimeContext, String> {
+    if !prefix.is_absolute()
+        || !prefix.join("drive_c").is_dir()
+        || !prefix.join("user.reg").is_file()
+    {
+        return Err(format!("The selected Wine prefix is missing or not initialized: {}. Restore it before playing.", prefix.display()));
+    }
+    let (launcher, launcher_args) = if runtime == Runtime::Bottles {
+        if !prefix.join("bottle.yml").is_file() {
+            return Err(
+                "The selected Bottles configuration is missing. Restore the bottle and try again."
+                    .into(),
+            );
+        }
+        bottles::resolve(
+            prefix,
+            find_binary(&["bottles-cli"]),
+            find_binary(&["flatpak"]),
+        )?
+    } else {
+        let wine = find_binary(&["wine", "wine64"])
+            .ok_or("Could not find Wine. Install Wine, then retry.")?;
+        (wine, Vec::new())
+    };
+    Ok(RuntimeContext {
+        host: HostPlatform::Linux,
+        runtime,
+        prefix: Some(prefix.to_owned()),
+        launcher: Some(launcher),
+        launcher_args,
+        steam: None,
+    })
 }
 
 fn normalized(path: &Path) -> String {
@@ -104,7 +201,11 @@ pub fn classify_runtime(
         }
     }
     if let Some(prefix) = prefix {
-        let detected = runtime_from_bottle_path(structural);
+        let detected = if host == HostPlatform::Linux && prefix.join("bottle.yml").is_file() {
+            Runtime::Bottles
+        } else {
+            runtime_from_bottle_path(structural)
+        };
         let runtime = hint.filter(|r| is_bottle_runtime(*r)).unwrap_or(detected);
         return (runtime, Some(prefix));
     }
@@ -156,34 +257,53 @@ fn resolve_install(
     store: Store,
 ) -> RuntimeContext {
     let (mut runtime, mut prefix) = classify_runtime(game_dir, host, hint);
-    if host == HostPlatform::Macos
+    let selection = if host == HostPlatform::Macos
         && (runtime.is_metalsharp()
             || runtime == Runtime::Wine && (hint.is_none() || prefix.is_none()))
     {
-        let store = if store == Store::Manual {
-            crate::game::store_for_path(game_dir, store)
-        } else {
-            store
-        };
-        if let Some((selected, selected_prefix)) =
-            metalsharp::select(game_dir, store, runtime, prefix.as_deref())
-        {
+        metalsharp::select(game_dir, store, runtime, prefix.as_deref())
+    } else {
+        metalsharp::Selection::Default
+    };
+    match selection {
+        metalsharp::Selection::Bound(selected, selected_prefix) => {
             if hint.is_none() {
                 runtime = selected;
             }
-            prefix = selected_prefix;
+            prefix = Some(selected_prefix);
         }
+        metalsharp::Selection::Rejected => prefix = None,
+        metalsharp::Selection::Default if runtime == Runtime::Wine && prefix.is_none() => {
+            prefix = default_wine_prefix();
+        }
+        metalsharp::Selection::Default => {}
     }
-    if runtime == Runtime::Wine && prefix.is_none() {
-        prefix = default_wine_prefix();
+    if host == HostPlatform::Linux {
+        let result = match runtime {
+            Runtime::Proton => proton::resolve(game_dir, None),
+            Runtime::Wine | Runtime::Bottles => prefix
+                .as_deref()
+                .ok_or_else(|| "No Wine prefix selected.".to_string())
+                .and_then(|path| resolve_linux_wine(runtime, path)),
+            _ => Err("Unsupported Linux runtime.".into()),
+        };
+        return result.unwrap_or(RuntimeContext {
+            host,
+            runtime,
+            prefix: None,
+            launcher: None,
+            launcher_args: Vec::new(),
+            steam: None,
+        });
     }
-    let (launcher, launcher_args) = find_launcher(game_dir, runtime, prefix.as_deref());
+    let (launcher, launcher_args) = find_launcher(runtime, prefix.as_deref());
     RuntimeContext {
         host,
         runtime,
         prefix,
         launcher,
         launcher_args,
+        steam: None,
     }
 }
 
@@ -191,67 +311,14 @@ fn resolve_install(
 /// `<lib>/steamapps/common/<game>` -> `<lib>/steamapps/compatdata/945360/pfx`.
 pub fn proton_prefix_from_game(game_dir: &Path) -> Option<PathBuf> {
     for anc in game_dir.ancestors() {
-        if anc.file_name().and_then(|n| n.to_str()) == Some("steamapps") {
+        if anc
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("steamapps"))
+        {
             return Some(anc.join("compatdata").join(STEAM_APP_ID).join("pfx"));
         }
     }
     None
-}
-
-fn steam_client_roots() -> impl Iterator<Item = PathBuf> {
-    let explicit = std::env::var_os("STEAM_COMPAT_CLIENT_INSTALL_PATH").map(PathBuf::from);
-    let installed = home_dir().into_iter().flat_map(|home| {
-        [
-            ".steam/steam",
-            ".steam/root",
-            ".local/share/Steam",
-            ".var/app/com.valvesoftware.Steam/data/Steam",
-        ]
-        .into_iter()
-        .map(move |dir| home.join(dir))
-    });
-    explicit
-        .into_iter()
-        .chain(installed)
-        .filter(|path| path.is_absolute())
-        .filter_map(|path| path.canonicalize().ok())
-}
-
-fn proton_config(prefix: &Path) -> Option<(PathBuf, PathBuf)> {
-    let config = fs::read_to_string(prefix.parent()?.join("config_info")).ok()?;
-    let mut lines = config.lines();
-    let lib = Path::new(lines.nth(2)?);
-    let steam = Path::new(lines.next()?);
-    let tool = lib.parent()?.parent()?;
-    if !tool.is_absolute() || !steam.is_absolute() {
-        return None;
-    }
-    let client = steam.canonicalize().ok()?;
-    steam_client_roots()
-        .any(|root| root == client)
-        .then(|| (tool.to_owned(), client))
-}
-
-fn registered_steam_library(steam: &Path, library: &Path) -> bool {
-    steam == library
-        || fs::read_to_string(steam.join("steamapps/libraryfolders.vdf")).is_ok_and(|vdf| {
-            crate::game::parse_libraryfolders(&vdf).iter().any(|root| {
-                root.is_absolute() && root.canonicalize().is_ok_and(|path| path == library)
-            })
-        })
-}
-
-fn steam_root_from_prefix(prefix: &Path) -> Option<PathBuf> {
-    if prefix.parent()?.join("config_info").try_exists().ok()? {
-        return proton_config(prefix).map(|(_, steam)| steam);
-    }
-    let library = prefix
-        .ancestors()
-        .find(|ancestor| ancestor.ends_with("steamapps"))?
-        .parent()?
-        .canonicalize()
-        .ok()?;
-    steam_client_roots().find(|steam| registered_steam_library(steam, &library))
 }
 
 /// Wine prefix (the dir containing `drive_c`) for a game dir inside a bottle.
@@ -276,13 +343,27 @@ fn default_wine_prefix() -> Option<PathBuf> {
         .or_else(|| home_dir().map(|home| home.join(".wine")))
 }
 
+fn executable(path: &Path) -> bool {
+    let Ok(metadata) = path.metadata() else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if metadata.permissions().mode() & 0o111 == 0 {
+            return false;
+        }
+    }
+    metadata.is_file()
+}
+
 /// First existing binary across PATH plus common GUI-app-safe system locations.
 fn find_binary(names: &[&str]) -> Option<PathBuf> {
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path).filter(|dir| dir.is_absolute()) {
             for name in names {
                 let candidate = dir.join(name);
-                if candidate.is_file() {
+                if executable(&candidate) {
                     return Some(candidate);
                 }
             }
@@ -291,7 +372,7 @@ fn find_binary(names: &[&str]) -> Option<PathBuf> {
     for dir in ["/usr/bin", "/usr/local/bin", "/opt/homebrew/bin"] {
         for name in names {
             let candidate = Path::new(dir).join(name);
-            if candidate.is_file() {
+            if executable(&candidate) {
                 return Some(candidate);
             }
         }
@@ -323,50 +404,6 @@ pub fn runtime_options(game_dir: &Path, store: Store, current: Runtime) -> Vec<R
         return Vec::new();
     }
     metalsharp::options(game_dir, store, current)
-}
-
-fn find_flatpak() -> Option<PathBuf> {
-    find_binary(&["flatpak"])
-}
-
-fn proton_tool_library(tool: &Path) -> Option<&Path> {
-    let parent = tool.parent()?;
-    if parent.ends_with("steamapps/common") {
-        parent.parent()?.parent()
-    } else if parent.ends_with("compatibilitytools.d") {
-        parent.parent()
-    } else {
-        None
-    }
-}
-
-fn proton_launcher(prefix: &Path) -> Option<PathBuf> {
-    let explicit = std::env::var_os("STEAM_COMPAT_TOOL_PATHS");
-    let mut tools = explicit
-        .as_deref()
-        .into_iter()
-        .flat_map(std::env::split_paths)
-        .filter(|dir| dir.is_absolute());
-    let Some((tool, steam)) = proton_config(prefix) else {
-        if prefix.parent()?.join("config_info").try_exists().ok()? {
-            return None;
-        }
-        return tools
-            .map(|dir| dir.join("proton"))
-            .find(|path| path.is_file());
-    };
-    let resolved = tool.canonicalize().ok()?;
-    if !tools.any(|dir| dir.canonicalize().is_ok_and(|path| path == resolved))
-        && !registered_steam_library(&steam, proton_tool_library(&resolved)?)
-    {
-        return None;
-    }
-    let program = resolved.join("proton");
-    (program.is_file()
-        && program.canonicalize().ok()? == program
-        && (resolved.join("toolmanifest.vdf").is_file()
-            || resolved.join("compatibilitytool.vdf").is_file()))
-    .then_some(program)
 }
 
 const CROSSOVER_WINE_RELATIVE_PATH: &str = "Contents/SharedSupport/CrossOver/bin/wine";
@@ -451,14 +488,9 @@ fn bottle_name(prefix: Option<&Path>) -> Option<OsString> {
     prefix?.file_name().map(OsString::from)
 }
 
-fn find_launcher(
-    game_dir: &Path,
-    runtime: Runtime,
-    prefix: Option<&Path>,
-) -> (Option<PathBuf>, Vec<OsString>) {
+fn find_launcher(runtime: Runtime, prefix: Option<&Path>) -> (Option<PathBuf>, Vec<OsString>) {
     match runtime {
-        Runtime::Native => (None, Vec::new()),
-        Runtime::Proton => (prefix.and_then(proton_launcher), vec!["run".into()]),
+        Runtime::Native | Runtime::Proton | Runtime::Bottles => (None, Vec::new()),
         Runtime::Wine => (find_binary(&["wine", "wine64"]), Vec::new()),
         Runtime::Metalsharp | Runtime::MetalsharpFex | Runtime::MetalsharpRosetta => {
             (metalsharp::launcher(runtime), Vec::new())
@@ -471,29 +503,6 @@ fn find_launcher(
             (find_crossover_wine(), args)
         }
         Runtime::Whisky => (find_whisky_wine(), vec!["start".into(), "/unix".into()]),
-        Runtime::Bottles => {
-            let Some(name) = bottle_name(prefix) else {
-                return (None, Vec::new());
-            };
-            if normalized(game_dir).contains("com.usebottles.bottles") {
-                return (
-                    find_flatpak(),
-                    vec![
-                        "run".into(),
-                        "--command=bottles-cli".into(),
-                        "com.usebottles.bottles".into(),
-                        "run".into(),
-                        "-b".into(),
-                        name,
-                        "-e".into(),
-                    ],
-                );
-            }
-            (
-                find_binary(&["bottles-cli"]),
-                vec!["run".into(), "-b".into(), name, "-e".into()],
-            )
-        }
     }
 }
 
@@ -540,22 +549,79 @@ pub fn crossover_bottle_environment(ctx: &RuntimeContext) -> io::Result<Vec<(OsS
     ])
 }
 
+fn is_winhttp(name: &str) -> bool {
+    let module = name.trim_start_matches('*');
+    module.eq_ignore_ascii_case("winhttp") || module.eq_ignore_ascii_case("winhttp.dll")
+}
+
+fn native_winhttp(inherited: Option<OsString>) -> OsString {
+    let Some(existing) = inherited else {
+        return "winhttp=n,b".into();
+    };
+    let bytes = existing.as_encoded_bytes();
+    let mut merged = Vec::with_capacity(bytes.len() + 12);
+    for group in bytes
+        .split(|b| *b == b';')
+        .filter(|group| !group.is_empty())
+    {
+        let Some(equal) = group.iter().position(|b| *b == b'=') else {
+            merged.extend_from_slice(group);
+            merged.push(b';');
+            continue;
+        };
+        let start = merged.len();
+        for name in group[..equal]
+            .split(|b| matches!(*b, b',' | b' ' | b'\t'))
+            .filter(|name| !name.is_empty())
+        {
+            if std::str::from_utf8(name).is_ok_and(is_winhttp) {
+                continue;
+            }
+            if merged.len() > start {
+                merged.push(b',');
+            }
+            merged.extend_from_slice(name);
+        }
+        if merged.len() > start {
+            merged.extend_from_slice(&group[equal..]);
+            merged.push(b';');
+        }
+    }
+    merged.extend_from_slice(b"winhttp=n,b");
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        OsString::from_vec(merged)
+    }
+    #[cfg(not(unix))]
+    {
+        match String::from_utf8(merged) {
+            Ok(text) => text.into(),
+            Err(_) => {
+                let mut merged = existing;
+                merged.push(";winhttp=n,b");
+                merged
+            }
+        }
+    }
+}
+
 fn wine_environment(
     ctx: &RuntimeContext,
     inherited_override: Option<OsString>,
 ) -> Vec<(OsString, OsString)> {
     let mut env = Vec::new();
-    let mut overrides = inherited_override.unwrap_or_default();
-    let wildcard = overrides
-        .as_encoded_bytes()
-        .split(|b| matches!(*b, b';' | b',' | b'=' | b' ' | b'\t'))
-        .any(|name| {
-            name.eq_ignore_ascii_case(b"*winhttp") || name.eq_ignore_ascii_case(b"*winhttp.dll")
+    let wildcard = ctx.host == HostPlatform::Macos
+        && inherited_override.as_ref().is_some_and(|value| {
+            value
+                .as_encoded_bytes()
+                .split(|b| matches!(*b, b';' | b',' | b'=' | b' ' | b'\t'))
+                .any(|name| {
+                    name.eq_ignore_ascii_case(b"*winhttp")
+                        || name.eq_ignore_ascii_case(b"*winhttp.dll")
+                })
         });
-    if !overrides.is_empty() {
-        overrides.push(";");
-    }
-    overrides.push("winhttp=n,b");
+    let mut overrides = native_winhttp(inherited_override);
     if wildcard {
         overrides.push(";*winhttp=n,b");
     }
@@ -567,25 +633,6 @@ fn wine_environment(
     }
     if ctx.runtime.is_metalsharp() {
         env.extend(metalsharp::environment(ctx, false));
-    }
-    if ctx.runtime == Runtime::Proton {
-        if let Some(compatdata) = ctx.prefix.as_deref().and_then(Path::parent) {
-            env.push((
-                "STEAM_COMPAT_DATA_PATH".into(),
-                compatdata.as_os_str().to_owned(),
-            ));
-        }
-        if let Some(steam_root) = ctx.prefix.as_deref().and_then(steam_root_from_prefix) {
-            env.push((
-                "STEAM_COMPAT_CLIENT_INSTALL_PATH".into(),
-                steam_root.as_os_str().to_owned(),
-            ));
-        }
-        env.extend([
-            ("SteamAppId".into(), STEAM_APP_ID.into()),
-            ("SteamGameId".into(), STEAM_APP_ID.into()),
-            ("STEAM_COMPAT_APP_ID".into(), STEAM_APP_ID.into()),
-        ]);
     }
     env
 }
@@ -601,37 +648,8 @@ pub fn build_program_spec(program: &Path, cwd: &Path, ctx: &RuntimeContext) -> L
             env: Vec::new(),
             error: None,
         },
-        Runtime::Proton => {
-            let mut args = ctx.launcher_args.clone();
-            args.push(program.as_os_str().to_owned());
-            let env = wine_environment(ctx, std::env::var_os("WINEDLLOVERRIDES"));
-            let error = if ctx.launcher.is_none() {
-                Some(
-                    "Could not find the Proton tool for this Steam installation; select Proton in Steam once, then retry."
-                        .to_string(),
-                )
-            } else if ctx.prefix.is_none() {
-                Some("Steam has not created the Among Us Proton prefix yet.".to_string())
-            } else if !env
-                .iter()
-                .any(|(name, _)| name == "STEAM_COMPAT_CLIENT_INSTALL_PATH")
-            {
-                Some("Could not locate the Steam client files required by Proton.".to_string())
-            } else {
-                None
-            };
-            LaunchSpec {
-                program: ctx
-                    .launcher
-                    .clone()
-                    .unwrap_or_else(|| PathBuf::from(runtime_fallback(ctx.runtime))),
-                args,
-                cwd: cwd.to_path_buf(),
-                env,
-                error,
-            }
-        }
-        Runtime::Wine
+        Runtime::Proton
+        | Runtime::Wine
         | Runtime::Crossover
         | Runtime::Whisky
         | Runtime::Bottles
@@ -640,8 +658,29 @@ pub fn build_program_spec(program: &Path, cwd: &Path, ctx: &RuntimeContext) -> L
         | Runtime::MetalsharpRosetta => {
             let mut env = wine_environment(ctx, std::env::var_os("WINEDLLOVERRIDES"));
             let mut args = ctx.launcher_args.clone();
+            if ctx.runtime == Runtime::Bottles
+                && args
+                    .get(1)
+                    .is_some_and(|arg| arg == "--command=bottles-cli")
+            {
+                let mut directory = OsString::from("--cwd=");
+                directory.push(cwd);
+                args.insert(1, directory);
+                if let Some((_, value)) = env.iter().find(|(key, _)| key == "WINEDLLOVERRIDES") {
+                    let mut option = OsString::from("--env=WINEDLLOVERRIDES=");
+                    option.push(value);
+                    args.insert(1, option);
+                }
+            }
             args.push(program.as_os_str().to_owned());
-            let error = if ctx.runtime.is_metalsharp() {
+            let error = if ctx.runtime == Runtime::Proton {
+                match (&ctx.steam, ctx.prefix.as_deref().and_then(Path::parent), &ctx.launcher) {
+                    (Some(steam), Some(data), Some(_)) => steam.environment(data, cwd, &mut env).err(),
+                    _ => Some("No registered Proton tool and prefix could be resolved for this Among Us installation.".into()),
+                }
+            } else if ctx.runtime == Runtime::Bottles && ctx.launcher_args.is_empty() {
+                Some("Select an initialized Bottles folder with a named bottle.".into())
+            } else if ctx.runtime.is_metalsharp() {
                 validate_metalsharp(ctx).err()
             } else if ctx.launcher.is_none() {
                 Some(match ctx.runtime {
@@ -1003,6 +1042,7 @@ mod tests {
             prefix: None,
             launcher: Some(PathBuf::from(launcher)),
             launcher_args: Vec::new(),
+            steam: None,
         }
     }
 
@@ -1182,6 +1222,15 @@ mod tests {
     }
 
     #[test]
+    fn linux_winhttp_overrides_conflicts_without_replacing_other_modules() {
+        let inherited = "dxgi,WINHTTP.dll,abc=b;*winhttp=;version=n;winhttp=b,n";
+        let merged = native_winhttp(Some(inherited.into()));
+        assert_eq!(merged, "dxgi,abc=b;version=n;winhttp=n,b");
+        assert_eq!(native_winhttp(Some(merged.clone())), merged);
+        assert_eq!(native_winhttp(None), "winhttp=n,b");
+    }
+
+    #[test]
     fn inherited_winhttp_does_not_disable_the_managed_loader() {
         for runtime in [
             Runtime::Wine,
@@ -1194,17 +1243,22 @@ mod tests {
             let inherited = OsString::from("custom,WINHTTP.dll=b;other=n");
             let env = wine_environment(&ctx, Some(inherited));
             assert!(env.iter().any(|(key, value)| {
-                key == "WINEDLLOVERRIDES" && value == "custom,WINHTTP.dll=b;other=n;winhttp=n,b"
+                key == "WINEDLLOVERRIDES" && value == "custom=b;other=n;winhttp=n,b"
             }));
         }
     }
 
     #[test]
     fn inherited_wildcard_does_not_prefer_builtin_winhttp() {
-        let ctx = context(Runtime::Wine, "wine");
+        let mut ctx = context(Runtime::Wine, "wine");
         let env = wine_environment(&ctx, Some("custom,*WinHTTP.dll=b".into()));
+        assert!(env
+            .iter()
+            .any(|(key, value)| { key == "WINEDLLOVERRIDES" && value == "custom=b;winhttp=n,b" }));
+        ctx.host = HostPlatform::Macos;
+        let env = wine_environment(&ctx, Some("custom,*WinHTTP.dll=b;winhttp=d".into()));
         assert!(env.iter().any(|(key, value)| {
-            key == "WINEDLLOVERRIDES" && value == "custom,*WinHTTP.dll=b;winhttp=n,b;*winhttp=n,b"
+            key == "WINEDLLOVERRIDES" && value == "custom=b;winhttp=n,b;*winhttp=n,b"
         }));
     }
 
@@ -1358,13 +1412,44 @@ mod tests {
 
     #[test]
     fn bottles_spec_selects_the_detected_bottle() {
-        let game = Path::new("/bottles/bottles/AU/drive_c/Games/Among Us");
+        let game = Path::new("/storage/Managed Copy 雪");
+        let exe = game.join("Among Us.exe");
         let mut ctx = context(Runtime::Bottles, "/usr/bin/bottles-cli");
         ctx.prefix = Some(PathBuf::from("/bottles/bottles/AU"));
-        ctx.launcher_args = vec!["run".into(), "-b".into(), "AU".into(), "-e".into()];
-        let spec = build_launch_spec(game, &ctx);
-        assert!(Path::new(&spec.args[4]).ends_with("Among Us.exe"));
-        assert!(!spec.env.iter().any(|(key, _)| key == "WINEPREFIX"));
+        ctx.launcher_args = vec!["run".into(), "-b".into(), "Crew 雪".into(), "-e".into()];
+        let native = build_launch_spec(game, &ctx);
+        assert_eq!(&native.args[..4], ["run", "-b", "Crew 雪", "-e"]);
+        assert_eq!(native.args[4], exe);
+        assert_eq!(native.cwd, game);
+        assert!(!native.env.iter().any(|(key, _)| key == "WINEPREFIX"));
+
+        ctx.launcher = Some("/usr/bin/flatpak".into());
+        ctx.launcher_args.splice(
+            ..0,
+            [
+                "run".into(),
+                "--command=bottles-cli".into(),
+                "com.usebottles.bottles".into(),
+            ],
+        );
+        let sandbox = build_launch_spec(game, &ctx);
+        assert_eq!(sandbox.program, Path::new("/usr/bin/flatpak"));
+        assert_eq!(sandbox.cwd, game);
+        assert_eq!(sandbox.args[0], "run");
+        let mut overrides = OsString::from("--env=WINEDLLOVERRIDES=");
+        let (_, value) = native
+            .env
+            .iter()
+            .find(|(key, _)| key == "WINEDLLOVERRIDES")
+            .unwrap();
+        overrides.push(value);
+        assert_eq!(sandbox.args[1], overrides);
+        assert_eq!(sandbox.args[2], "--cwd=/storage/Managed Copy 雪");
+        assert_eq!(
+            &sandbox.args[3..5],
+            ["--command=bottles-cli", "com.usebottles.bottles"]
+        );
+        assert_eq!(sandbox.args[5..], native.args);
     }
 
     #[test]

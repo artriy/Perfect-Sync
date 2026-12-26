@@ -68,6 +68,8 @@ pub struct GameInstance {
     pub store: Store,
     pub runtime: Runtime,
     #[serde(skip_serializing_if = "Option::is_none", default)]
+    pub linux: Option<compat::LinuxSource>,
+    #[serde(skip_serializing_if = "Option::is_none", default)]
     pub build: Option<String>,
     #[serde(default = "default_true")]
     pub writable: bool,
@@ -241,6 +243,7 @@ fn migrate_legacy_game(text: &str) -> Option<GameInstance> {
         path,
         executable_identity: None,
         source_fingerprint: None,
+        linux: None,
         source_file_count: None,
         source_byte_count: None,
         arch,
@@ -929,6 +932,7 @@ pub fn update_game_instance_source(
         || instance.arch != expected.arch
         || instance.store != expected.store
         || instance.runtime != expected.runtime
+        || instance.linux != expected.linux
         || instance.build != expected.build
         || instance.source_fingerprint != expected.source_fingerprint
         || instance.source_file_count != expected.source_file_count
@@ -1115,6 +1119,7 @@ mod tests {
                     .into(),
                 executable_identity: Some("identity".into()),
                 source_fingerprint: None,
+                linux: None,
                 source_file_count: None,
                 source_byte_count: None,
                 arch: Arch::X86,

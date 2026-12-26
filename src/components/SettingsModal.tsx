@@ -282,6 +282,7 @@ function SettingsSession({
       ...game,
       id: target?.id ?? `game-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 7)}`,
       name, store, runtime: existing && game.runtimeOptions?.includes(existing.runtime) ? existing.runtime : game.runtime,
+      linux: mode === "refresh" ? selected.linux : undefined,
       sourceFingerprint: undefined, sourceByteCount: undefined, sourceFileCount: undefined,
     };
     setSourceDraft(target ? instances.map((instance) => instance.id === target.id ? refreshed : instance) : [...instances, refreshed]);
